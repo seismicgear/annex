@@ -1,0 +1,458 @@
+{
+  "schema": "annex.clock-compatibility-baseline.v1",
+  "baseline": {
+    "package": "chrono",
+    "version": "0.4.45",
+    "operationId": "ec5d23f4-3b9d-4ed3-b36b-be176e97e3ed",
+    "rust": "1.96.0",
+    "sourceSha256": "65e7fa8c1669cd9329ede68604f96f59050d6dc32c2e7467de61f2ce44845b20",
+    "lockSha256": "d984e839ea3ec643e15dbf3bd5343e110c37c3920475e6e989dbf0e5e7242b4d",
+    "stdoutSha256": "991c9d9c3981dbdc02b422c11d0002b5fe50f43db49e690b6ddf6c7f34049352"
+  },
+  "observations": [
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "default": "2026-05-12T12:34:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.100Z",
+        "default": "2026-05-12T12:34:56.100+00:00",
+        "nanos": 100000000,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.1Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.123400Z",
+        "default": "2026-05-12T12:34:56.123400+00:00",
+        "nanos": 123400000,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.123400Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.123456789Z",
+        "default": "2026-05-12T12:34:56.123456789+00:00",
+        "nanos": 123456789,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.123456789Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.000001Z",
+        "default": "2026-05-12T12:34:56.000001+00:00",
+        "nanos": 1000,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.000001Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.000000001Z",
+        "default": "2026-05-12T12:34:56.000000001+00:00",
+        "nanos": 1,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.000000001Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T10:04:56Z",
+        "default": "2026-05-12T10:04:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778580296,
+        "sqlite": "2026-05-12 10:04:56"
+      },
+      "input": "2026-05-12T12:34:56+02:30",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T20:34:56Z",
+        "default": "2026-05-12T20:34:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778618096,
+        "sqlite": "2026-05-12 20:34:56"
+      },
+      "input": "2026-05-12T12:34:56-08:00",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "default": "2026-05-12T12:34:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12t12:34:56z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "default": "2026-05-12T12:34:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12 12:34:56Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2016-12-31T23:59:60Z",
+        "default": "2016-12-31T23:59:60+00:00",
+        "nanos": 1000000000,
+        "ok": true,
+        "seconds": 1483228799,
+        "sqlite": "2016-12-31 23:59:60"
+      },
+      "input": "2016-12-31T23:59:60Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2016-12-31T23:59:60.500Z",
+        "default": "2016-12-31T23:59:60.500+00:00",
+        "nanos": 1500000000,
+        "ok": true,
+        "seconds": 1483228799,
+        "sqlite": "2016-12-31 23:59:60"
+      },
+      "input": "2016-12-31T23:59:60.5Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:60Z",
+        "default": "2026-05-12T12:34:60+00:00",
+        "nanos": 1000000000,
+        "ok": true,
+        "seconds": 1778589299,
+        "sqlite": "2026-05-12 12:34:60"
+      },
+      "input": "2026-05-12T12:34:60Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "0000-01-01T00:00:00Z",
+        "default": "0000-01-01T00:00:00+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": -62167219200,
+        "sqlite": "0000-01-01 00:00:00"
+      },
+      "input": "0000-01-01T00:00:00Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "9999-12-31T23:59:59Z",
+        "default": "9999-12-31T23:59:59+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 253402300799,
+        "sqlite": "9999-12-31 23:59:59"
+      },
+      "input": "9999-12-31T23:59:59Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "input contains invalid characters",
+        "ok": false
+      },
+      "input": "+10000-01-01T00:00:00Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "input contains invalid characters",
+        "ok": false
+      },
+      "input": "-0001-01-01T00:00:00Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56.123456789Z",
+        "default": "2026-05-12T12:34:56.123456789+00:00",
+        "nanos": 123456789,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56.1234567890Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "input is out of range",
+        "ok": false
+      },
+      "input": "2026-05-12T12:34:56+24:00",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "input is out of range",
+        "ok": false
+      },
+      "input": "2026-05-12T12:60:56Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "default": "2026-05-12T12:34:56+00:00",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296,
+        "sqlite": "2026-05-12 12:34:56"
+      },
+      "input": "2026-05-12T12:34:56-00:00",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "input contains invalid characters",
+        "ok": false
+      },
+      "input": " 2026-05-12T12:34:56Z",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "trailing input",
+        "ok": false
+      },
+      "input": "2026-05-12T12:34:56Z ",
+      "kind": "rfc3339"
+    },
+    {
+      "chrono": {
+        "error": "premature end of input",
+        "ok": false
+      },
+      "input": "not-a-date",
+      "kind": "rfc3339"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "chronoStrict": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "input": "2026-05-12 12:34:56",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-02T01:02:03Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1777683723
+      },
+      "chronoStrict": {
+        "autoZ": "2026-05-02T01:02:03Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1777683723
+      },
+      "input": "2026-5-2 1:2:3",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "chronoStrict": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "input": " 2026-05-12 12:34:56",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "error": "trailing input",
+        "ok": false
+      },
+      "chronoStrict": {
+        "error": "trailing input",
+        "ok": false
+      },
+      "input": "2026-05-12 12:34:56 ",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "chronoStrict": {
+        "autoZ": "2026-05-12T12:34:56Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "input": "2026-05-12   12:34:56",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-12T12:34:56.123400Z",
+        "nanos": 123400000,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "chronoStrict": {
+        "error": "trailing input",
+        "ok": false
+      },
+      "input": "2026-05-12 12:34:56.123400",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2026-05-12T12:34:56.123456789Z",
+        "nanos": 123456789,
+        "ok": true,
+        "seconds": 1778589296
+      },
+      "chronoStrict": {
+        "error": "trailing input",
+        "ok": false
+      },
+      "input": "2026-05-12 12:34:56.1234567890",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "2016-12-31T23:59:60Z",
+        "nanos": 1000000000,
+        "ok": true,
+        "seconds": 1483228799
+      },
+      "chronoStrict": {
+        "autoZ": "2016-12-31T23:59:60Z",
+        "nanos": 1000000000,
+        "ok": true,
+        "seconds": 1483228799
+      },
+      "input": "2016-12-31 23:59:60",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "0000-01-01T00:00:00Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": -62167219200
+      },
+      "chronoStrict": {
+        "autoZ": "0000-01-01T00:00:00Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": -62167219200
+      },
+      "input": "0000-01-01 00:00:00",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "autoZ": "+10000-01-01T00:00:00Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 253402300800
+      },
+      "chronoStrict": {
+        "autoZ": "+10000-01-01T00:00:00Z",
+        "nanos": 0,
+        "ok": true,
+        "seconds": 253402300800
+      },
+      "input": "+10000-01-01 00:00:00",
+      "kind": "sqlite"
+    },
+    {
+      "chronoFractional": {
+        "error": "input contains invalid characters",
+        "ok": false
+      },
+      "chronoStrict": {
+        "error": "input contains invalid characters",
+        "ok": false
+      },
+      "input": "2030-01-01T00:00:00Z",
+      "kind": "sqlite"
+    },
+    {
+      "chrono": 0,
+      "input": "2026-05-12T12:34:55.900Z",
+      "kind": "whole_seconds"
+    },
+    {
+      "chrono": 0,
+      "input": "2026-05-12T12:34:56.900Z",
+      "kind": "whole_seconds"
+    },
+    {
+      "chrono": -1,
+      "input": "2026-05-12T12:34:57.900Z",
+      "kind": "whole_seconds"
+    },
+    {
+      "chrono": 1,
+      "input": "2026-05-12T12:34:54.900Z",
+      "kind": "whole_seconds"
+    }
+  ]
+}

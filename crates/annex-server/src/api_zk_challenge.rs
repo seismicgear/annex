@@ -294,7 +294,7 @@ pub async fn issue_challenge_handler(
     annex_identity::zk::parse_fr_from_hex(&payload.commitment)
         .map_err(|_| ApiError::BadRequest("commitment is not a valid field element".to_string()))?;
 
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     let resp = tokio::task::spawn_blocking(move || -> Result<ChallengeResponse, ApiError> {
         let mut conn = state
             .pool

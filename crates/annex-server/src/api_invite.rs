@@ -221,12 +221,12 @@ pub(crate) const INVITE_EXPIRES_AT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 ///
 /// That meant any row whose `expires_at` was written in a different format
 /// (operator-issued `INSERT ... VALUES (..., '2026-12-31T23:59:59Z')`,
-/// chrono format drift in a future migration, or simple manual repair after
+/// timestamp format drift in a future migration, or simple manual repair after
 /// corruption) silently became a never-expiring invite. The honest behaviour
 /// is "I can't tell when this expired, so reject it" — same wire-shape as a
 /// genuinely-expired invite ("Invalid or expired invite code").
-pub(crate) fn invite_expires_at_is_past(expires_at: &str, now: chrono::NaiveDateTime) -> bool {
-    match chrono::NaiveDateTime::parse_from_str(expires_at, INVITE_EXPIRES_AT_FORMAT) {
+pub(crate) fn invite_expires_at_is_past(expires_at: &str, now: annex_types::clock::Timestamp) -> bool {
+    match annex_types::clock::Timestamp::parse_sqlite(expires_at) {
         Ok(exp_dt) => exp_dt < now,
         Err(_) => {
             tracing::warn!(
@@ -302,22 +302,22 @@ pub async fn create_invite_handler(
     let expires_at = payload
         .expires_in_hours
         .map(|hours| {
-            let duration = chrono::Duration::try_hours(hours)
+            let duration = annex_types::clock::checked_hours_seconds(hours)
                 .filter(|_| hours > 0)
                 .ok_or_else(|| {
                     ApiError::BadRequest(
                         "expiresInHours must be a positive, representable duration".into(),
                     )
                 })?;
-            let expires = chrono::Utc::now()
-                .checked_add_signed(duration)
-                .filter(|date| (0..=9999).contains(&chrono::Datelike::year(date)))
+            let expires = annex_types::clock::Timestamp::now()
+                .checked_add_seconds(duration)
+                .filter(|date| (0..=9999).contains(&date.year()))
                 .ok_or_else(|| {
                     ApiError::BadRequest(
                         "invite expiration is outside the supported date range".into(),
                     )
                 })?;
-            Ok::<_, ApiError>(expires.format(INVITE_EXPIRES_AT_FORMAT).to_string())
+            Ok::<_, ApiError>(expires.to_sqlite())
         })
         .transpose()?;
 
@@ -558,7 +558,7 @@ pub async fn redeem_invite_handler(
         // Check expiration. A malformed `expires_at` is rejected as expired
         // — see `invite_expires_at_is_past` for the rationale.
         if let Some(ref exp) = expires_at {
-            let now = chrono::Utc::now().naive_utc();
+            let now = annex_types::clock::Timestamp::now();
             if invite_expires_at_is_past(exp, now) {
                 return Err(ApiError::BadRequest(
                     "Invalid or expired invite code".to_string(),
@@ -935,30 +935,21 @@ mod tests {
 
     #[test]
     fn invite_expires_at_in_the_future_is_not_past() {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 5, 12)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
+        let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
         assert!(!invite_expires_at_is_past("2026-05-12 12:00:01", now));
         assert!(!invite_expires_at_is_past("2030-01-01 00:00:00", now));
     }
 
     #[test]
     fn invite_expires_at_in_the_past_is_past() {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 5, 12)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
+        let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
         assert!(invite_expires_at_is_past("2026-05-12 11:59:59", now));
         assert!(invite_expires_at_is_past("2020-01-01 00:00:00", now));
     }
 
     #[test]
     fn invite_expires_at_at_now_is_not_past() {
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 5, 12)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
+        let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
         // exp_dt < now is the production condition; equality is not "past".
         assert!(!invite_expires_at_is_past("2026-05-12 12:00:00", now));
     }
@@ -969,10 +960,7 @@ mod tests {
         // "not expired", which let any operator-issued non-canonical
         // expires_at value silently produce a never-expiring invite.
         // Defence in depth: malformed expires_at is rejected.
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 5, 12)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap();
+        let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
         // RFC3339-like value (operator-pasted ISO 8601 with `T` and `Z`)
         assert!(invite_expires_at_is_past("2030-01-01T00:00:00Z", now));
         // Date-only (operator typo)
@@ -981,34 +969,21 @@ mod tests {
         assert!(invite_expires_at_is_past("", now));
         // Garbage
         assert!(invite_expires_at_is_past("not-a-date", now));
-        // Trailing fractional seconds — chrono's strict parse rejects this
+        // Trailing fractional seconds — the strict stored-expiry parser rejects this
         // for the `%Y-%m-%d %H:%M:%S` format.
         assert!(invite_expires_at_is_past("2030-01-01 00:00:00.123", now));
     }
 
     #[test]
     fn invite_expires_at_format_is_what_create_handler_writes() {
-        // Round-trip: format a chrono::DateTime<Utc> the same way
+        // Round-trip: format the shared UTC timestamp the same way
         // create_invite_handler does, and confirm the helper accepts it.
-        let written = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-            chrono::NaiveDate::from_ymd_opt(2030, 1, 1)
-                .unwrap()
-                .and_hms_opt(12, 34, 56)
-                .unwrap(),
-            chrono::Utc,
-        )
-        .format(INVITE_EXPIRES_AT_FORMAT)
-        .to_string();
+        let written = annex_types::clock::Timestamp::from_ymd_hms(2030, 1, 1, 12, 34, 56).unwrap()
+        .to_sqlite();
         assert_eq!(written, "2030-01-01 12:34:56");
-        let now_before = chrono::NaiveDate::from_ymd_opt(2026, 5, 12)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
+        let now_before = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 0, 0, 0).unwrap();
         assert!(!invite_expires_at_is_past(&written, now_before));
-        let now_after = chrono::NaiveDate::from_ymd_opt(2030, 1, 2)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap();
+        let now_after = annex_types::clock::Timestamp::from_ymd_hms(2030, 1, 2, 0, 0, 0).unwrap();
         assert!(invite_expires_at_is_past(&written, now_after));
     }
 

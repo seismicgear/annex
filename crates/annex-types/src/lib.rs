@@ -8,6 +8,8 @@
 //! cross-cutting type definitions. This keeps the dependency graph clean and
 //! prevents circular dependencies.
 
+pub mod clock;
+
 use serde::{Deserialize, Serialize};
 
 /// Participant role codes as defined by the VRP identity model.

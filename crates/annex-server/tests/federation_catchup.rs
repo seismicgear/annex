@@ -108,7 +108,7 @@ async fn authority_adoption_refuses_legacy_http_and_data_channel_mutations_atomi
     let client = reqwest::Client::new();
     let key = hex::encode(origin.state.signing_key.verifying_key().to_bytes());
     let mut original = enqueue(&origin, "before-authority", "preserved original");
-    original.created_at = chrono::Utc::now().to_rfc3339();
+    original.created_at = annex_types::clock::Timestamp::now().to_rfc3339();
     original.signature = hex::encode(
         origin
             .state
@@ -186,7 +186,7 @@ async fn authority_adoption_refuses_legacy_http_and_data_channel_mutations_atomi
         edited_by: "remote-author".into(),
         attestation_ref: original.attestation_ref.clone(),
         signature: String::new(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
     };
     edit.signature = hex::encode(
         origin
@@ -205,7 +205,7 @@ async fn authority_adoption_refuses_legacy_http_and_data_channel_mutations_atomi
         redaction_reason: "deleted".into(),
         attestation_ref: original.attestation_ref.clone(),
         signature: String::new(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
     };
     deletion.signature = hex::encode(
         origin
@@ -447,7 +447,7 @@ async fn data_channel_dispatch_preserves_message_versions_edit_redaction_and_cur
     for (id, version) in [("dc-v1", None), ("dc-v2", Some("v2".to_string()))] {
         let mut envelope = enqueue(&origin, id, "initial content");
         envelope.envelope_version = version;
-        envelope.created_at = chrono::Utc::now().to_rfc3339();
+        envelope.created_at = annex_types::clock::Timestamp::now().to_rfc3339();
         envelope.signature = hex::encode(
             origin
                 .state
@@ -490,7 +490,7 @@ async fn data_channel_dispatch_preserves_message_versions_edit_redaction_and_cur
         edited_by: "remote-author".into(),
         attestation_ref: format!("annex:server:v1:{COMMITMENT}"),
         signature: String::new(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
     };
     edit.signature = hex::encode(
         origin
@@ -589,7 +589,7 @@ async fn data_channel_dispatch_preserves_message_versions_edit_redaction_and_cur
         redaction_reason: "deleted".into(),
         attestation_ref: format!("annex:server:v1:{COMMITMENT}"),
         signature: String::new(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
     };
     redaction.signature = hex::encode(
         origin
@@ -652,7 +652,7 @@ async fn configured_data_channel_failure_never_falls_back_to_available_http_rece
     ));
     assert!(origin.state.federation_transport.set(transport).is_ok());
     let mut envelope = enqueue(&origin, "dc-no-fallback", "must not use available HTTP");
-    envelope.created_at = chrono::Utc::now().to_rfc3339();
+    envelope.created_at = annex_types::clock::Timestamp::now().to_rfc3339();
     envelope.signature = hex::encode(
         origin
             .state
@@ -722,7 +722,7 @@ fn request(source: &Server, receiver: &Server) -> CatchupRequest {
         after_seq: 0,
         max_envelopes: 64,
         nonce: uuid::Uuid::new_v4().to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
         signature: String::new(),
     };
     request.signature = hex::encode(
@@ -1014,7 +1014,7 @@ async fn deleted_content_is_scrubbed_never_restored_and_later_tombstone_advances
     // Even an original message held in another delivery lane before deletion
     // cannot arrive later and resurrect it. Re-sign a fresh legitimate retry.
     let mut delayed = original;
-    delayed.created_at = chrono::Utc::now().to_rfc3339();
+    delayed.created_at = annex_types::clock::Timestamp::now().to_rfc3339();
     delayed.signature = hex::encode(
         origin
             .state

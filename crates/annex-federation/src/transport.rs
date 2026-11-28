@@ -302,7 +302,7 @@ impl FederationTransport {
     }
 
     fn drain_auth(&self, tag: &str) -> DrainAuth {
-        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = annex_types::clock::Timestamp::now().timestamp_millis();
         let input = DrainAuth::canonical_signing_input(tag, timestamp_ms);
         DrainAuth {
             drain_pubkey_hex: self.local_public_key_hex.clone(),
@@ -659,7 +659,7 @@ impl FederationTransport {
             session_id,
             sdp_type: kind.to_owned(),
             sdp: seal_sdp(sdp, &recipient)?,
-            sent_at_ms: chrono::Utc::now().timestamp_millis(),
+            sent_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             from_pubkey_hex: self.local_public_key_hex.clone(),
             vrp_signature: String::new(),
         };
@@ -691,7 +691,7 @@ impl FederationTransport {
             self.own_tag(bucket + 1),
         ]
         .contains(&payload.rendezvous_tag)
-            || chrono::Utc::now()
+            || annex_types::clock::Timestamp::now()
                 .timestamp_millis()
                 .abs_diff(payload.sent_at_ms)
                 > 60_000
@@ -1156,7 +1156,7 @@ impl FederationTransport {
                     request_hash: hash,
                     success,
                     body,
-                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    created_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
                     signature: String::new(),
                 };
                 response.sign(&this.local_signing_key);
@@ -1203,7 +1203,7 @@ impl FederationTransport {
             request_hash: String::new(),
             success: true,
             body: body.into(),
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             signature: String::new(),
         };
         packet.sign(&self.local_signing_key);
@@ -1537,7 +1537,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4().to_string(),
             sdp_type: "offer".into(),
             sdp: seal_sdp("not an SDP", &b.local_signing_key.verifying_key()).unwrap(),
-            sent_at_ms: chrono::Utc::now().timestamp_millis(),
+            sent_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             from_pubkey_hex: a.local_public_key_hex.clone(),
             vrp_signature: String::new(),
         };

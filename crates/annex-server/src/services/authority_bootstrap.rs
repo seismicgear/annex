@@ -448,7 +448,7 @@ pub fn materialize_message(
     {
         return Err(Error::Forbidden("invalid retained history import".into()));
     }
-    chrono::NaiveDateTime::parse_from_str(&message.created_at, "%Y-%m-%d %H:%M:%S")
+    annex_types::clock::Timestamp::parse_sqlite(&message.created_at)
         .map_err(|_| Error::Forbidden("invalid imported creation timestamp".into()))?;
     annex_channels::create_message(
         tx,
@@ -491,7 +491,7 @@ pub fn materialize_edit(
         return Err(Error::Forbidden("invalid retained edit import".into()));
     }
     let parse = |s: &str| {
-        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        annex_types::clock::Timestamp::parse_sqlite(s)
             .map_err(|_| Error::Forbidden("invalid retained edit time".into()))
     };
     let time = parse(at)?;

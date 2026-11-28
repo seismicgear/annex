@@ -79,7 +79,7 @@ fn request(
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         ),
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: annex_types::clock::Timestamp::now().timestamp(),
         signature: String::new(),
     };
     request.signature = hex::encode(

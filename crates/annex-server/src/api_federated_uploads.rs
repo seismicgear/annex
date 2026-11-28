@@ -66,7 +66,7 @@ pub fn generate_device_grant(
             "invalid device upload grant identity or lifetime".into(),
         ));
     }
-    let expires = chrono::Utc::now()
+    let expires = annex_types::clock::Timestamp::now()
         .timestamp()
         .checked_add(ttl as i64)
         .ok_or_else(|| TransferError::BadRequest("grant expiry overflow".into()))?;
@@ -99,7 +99,7 @@ pub fn verify_device_grant(token: &str, secret: &[u8; 32]) -> Option<DeviceGrant
     }
     let epoch: i64 = fields[2].parse().ok()?;
     let expires: i64 = fields[4].parse().ok()?;
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     if epoch < 0
         || epoch.to_string() != fields[2]
         || expires.to_string() != fields[4]
