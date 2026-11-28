@@ -1,0 +1,183 @@
+{
+  "repository": "seismicgear/annex",
+  "id": "1155523157",
+  "defaultBranch": "main",
+  "source": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+  "tree": "0aa239d85e0b83036fa0e8a3a7d219079bca734a",
+  "heads": [
+    {
+      "sha": "626e4dbf6e212e6c543a822e8f0d4faf8d90b1a5",
+      "ref": "refs/heads/brand/official-app-icons-20261109"
+    },
+    {
+      "sha": "b7785a324650055ede6eda7d7e7ceb7744a7d799",
+      "ref": "refs/heads/codex/annex-signing-budget"
+    },
+    {
+      "sha": "6ae2100dcf660a2d2097fc35a0841b187a9bf719",
+      "ref": "refs/heads/codex/annex-ui-baseline-recording-20261108"
+    },
+    {
+      "sha": "3e845c3e03bbe56bb4eab83d4bd5a620ae2a2b5b",
+      "ref": "refs/heads/codex/array-annex-dependency-repair-20261108"
+    },
+    {
+      "sha": "7d0558a32bf6acb119039c1a90253f38a6f79985",
+      "ref": "refs/heads/codex/portfolio-legal-20261107"
+    },
+    {
+      "sha": "8cb456ca92330641b6a029123f5c3f66be578b76",
+      "ref": "refs/heads/docs/claude-owner-control-20261128"
+    },
+    {
+      "sha": "1e969cad3bddcd6412900eb673ea65a1f91a5573",
+      "ref": "refs/heads/feat/array-release-runner-onboarding-20261108"
+    },
+    {
+      "sha": "76b1299ed61410e22f62d150ec11ed8e86fe5b7a",
+      "ref": "refs/heads/fix/annex-commercial-release-20261020"
+    },
+    {
+      "sha": "0423f1d5e03673c50a78a1cc7ed5f0a2767e7d15",
+      "ref": "refs/heads/fix/transparent-app-icons-20261108"
+    },
+    {
+      "sha": "bea5df267e7a92ef8e55fd666c61def87373e8e0",
+      "ref": "refs/heads/kqrs/adopt-v0.4.1-20261111"
+    },
+    {
+      "sha": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+      "ref": "refs/heads/main"
+    },
+    {
+      "sha": "bbc40f056cb788dcbf88658434a66253da2c6ae7",
+      "ref": "refs/heads/monty/array-managed-products-20261107"
+    },
+    {
+      "sha": "7c06f0bdfa8a0234c697c6706e113302d07c5e3c",
+      "ref": "refs/heads/monty/release-database-env-20261108"
+    },
+    {
+      "sha": "eaee2d47c0abc190b458702efbb1e19627740bde",
+      "ref": "refs/heads/release/transparent-icons-20261108"
+    }
+  ],
+  "openPullRequests": [
+    {
+      "number": 339,
+      "head": "76b1299ed61410e22f62d150ec11ed8e86fe5b7a",
+      "scope": "commercial release; independent draft workstream"
+    },
+    {
+      "number": 347,
+      "head": "eaee2d47c0abc190b458702efbb1e19627740bde",
+      "scope": "Linux AppImage preparation; independent release workstream"
+    },
+    {
+      "number": 349,
+      "head": "bea5df267e7a92ef8e55fd666c61def87373e8e0",
+      "scope": "KQRS adoption; independent draft workstream"
+    }
+  ],
+  "policyReadback": {
+    "path": "CONTRIBUTING.md",
+    "blob": "4501a16942a79e4c43b9fe46c32670ef8bac9cf7",
+    "refs": [
+      "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+      "76b1299ed61410e22f62d150ec11ed8e86fe5b7a",
+      "eaee2d47c0abc190b458702efbb1e19627740bde",
+      "bea5df267e7a92ef8e55fd666c61def87373e8e0"
+    ],
+    "revertedClausePresent": false,
+    "exactRepairToCurrentComparison": {
+      "repair": "1794e2d95d374cd39fbdbcfab140db31e357d2de",
+      "current": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+      "unchangedPaths": [
+        "CONTRIBUTING.md",
+        "CONTRIBUTOR_ASSIGNMENT.md",
+        "LICENSE.md",
+        "docs/licensing.md",
+        ".github/PULL_REQUEST_TEMPLATE.md"
+      ],
+      "commandExit": 0
+    }
+  },
+  "historyCoverage": {
+    "path": "scripts/e2e-server.sh",
+    "pages": 2,
+    "commits": 9,
+    "patchesReviewed": [
+      "cd1757f8d4163ea11c05865a87916017c4549a5d",
+      "ceec1df8ccfad1ee257103ca3b705050f3fe5bb3",
+      "207f690fa1d2e13636fa1341cdd165865a2476eb"
+    ]
+  },
+  "currentTreeInventory": {
+    "entries": 2122,
+    "blobs": 1901,
+    "truncated": false,
+    "meaning": "Inventory only; unrelated file bodies and all other histories not fully reviewed."
+  },
+  "findings": [
+    {
+      "id": "ANNEX-OPS-01",
+      "category": "verified defect",
+      "fingerprint": "e2e-stop-port-as-ownership-and-unvalidated-dbdir-removal",
+      "affected": [
+        "scripts/e2e-server.sh",
+        "scripts/tests/e2e-server-port.test.sh",
+        "CLAUDE.md",
+        "scripts/ui-audit.sh"
+      ],
+      "baseline": "baseline-operational-interference.json",
+      "intendedEvidence": "Owner recursive audit sections1,4,9: operate only on owned processes or jobs covered by current authority and actual leases."
+    }
+  ],
+  "updatedAt": "2026-11-28T20:10:25.240357+00:00",
+  "delivery": {
+    "state": "verified locally; independent review accepted; remote publication next",
+    "branch": "audit/e2e-owned-processes-20261128",
+    "checks": "18 lifecycle controls passed; bash syntax, Python AST and diff whitespace checks passed",
+    "receipt": "ownership-regression-final.json",
+    "independentReview": "independent-review-corrections.json",
+    "runtimeSourceUnchangedAfterReview": true
+  },
+  "workflow": {
+    "source": "CONTRIBUTING.md, .github/workflows/ci.yml at captured main",
+    "path": "feature branch from current main, PR to main, relevant-surface checks",
+    "genericReleaseOrPreviewBranchPresent": false,
+    "remoteMainRefreshed": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+    "mainProtectedInBranchMetadata": false,
+    "rulesets": [],
+    "branchProtectionAdminRead": "403 Resource not accessible by integration; branch metadata and merge endpoint remain available"
+  },
+  "followOnQueue": [
+    {
+      "id": "ANNEX-CONSUMER-02",
+      "parent": "ANNEX-OPS-01",
+      "category": "verified defect by source; runtime reproduction pending",
+      "fingerprint": "voice-test-arbitrary-dbdir-permissions-write",
+      "source": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+      "paths": [
+        "client/e2e-puppeteer/voice-video.mjs",
+        "client/e2e-puppeteer/voice-multi.mjs"
+      ],
+      "observation": "Both resolve /tmp/annex-e2e-server.dbdir and execute UPDATE platform_identities SET can_voice=1 without checking launch ownership or associating the database with the requested server URL.",
+      "nextAction": "Reproduce exact resolver and SQL against a temp database only; add shared ownership-validated database access and use it in both callers, preserving legitimate voice fixture setup."
+    },
+    {
+      "id": "ANNEX-SMOKE-03",
+      "parent": "ANNEX-OPS-01",
+      "category": "unresolved candidate",
+      "fingerprint": "smoke-numeric-pid-cleanup-and-foreign-health",
+      "source": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+      "paths": [
+        "scripts/smoke-server.sh",
+        "scripts/smoke-federation.sh"
+      ],
+      "observation": "Smoke helpers use bare numeric child PIDs for cleanup and accept any successful health response at the configured port while the child is still alive.",
+      "nextAction": "Use owned fixture listeners/children to reproduce foreign-health acceptance and trace actual downstream writes before a separate coherent repair."
+    }
+  ],
+  "remainingCoverage": "Repository inventory is complete for the captured 14 branch heads; this is not a full current-source or history review. Review continues through the linked follow-on paths and remaining current implementation/history."
+}

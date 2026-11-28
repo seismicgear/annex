@@ -10,13 +10,35 @@ set -euo pipefail
 # BASH_SOURCE, not $0: under `source` $0 is the CALLER's path, so this would
 # resolve the repo root relative to whoever sourced it and cd somewhere else
 # entirely.
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
 PID_FILE="/tmp/annex-e2e-server.pid"
 LOG_FILE="/tmp/annex-e2e-server.log"
 DB_DIR_FILE="/tmp/annex-e2e-server.dbdir"
 PORT=3000
+
+# The historical pid/dbdir paths remain readable by the browser consumers.
+# Only the launch receipt, not either pointer by itself, permits cleanup.
+owner_record() {
+    python3 "$REPO_ROOT/scripts/e2e-server-owner.py" "$@" \
+        --repository "$REPO_ROOT" --pid-file "$PID_FILE" --dbdir-file "$DB_DIR_FILE"
+}
+
+# Serialize lifecycle changes with Python's POSIX flock binding, available on
+# Linux and macOS without requiring a separate flock executable.
+with_server_lock() {
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v lsof >/dev/null 2>&1; then
+        echo "[e2e] ERROR: python3 and lsof are required for owned E2E server lifecycle"
+        return 1
+    fi
+    owner_record lock --command "$1" --port "$PORT" --log-file "$LOG_FILE"
+}
+
+start_server() { with_server_lock start_server_locked; }
+stop_server() { with_server_lock stop_server_locked; }
+restart_server() { with_server_lock restart_server_locked; }
+restart_server_locked() { refuse_during_audit && stop_server_locked && start_server_locked; }
 
 # The pids LISTENING on $PORT — not everything with a socket on it.
 #
@@ -59,14 +81,14 @@ refuse_during_audit() {
     if audit_run_in_progress; then
         echo "[e2e] ERROR: a UI audit run holds ${TMPDIR:-/tmp}/annex-ui-audit.lock"
         echo "[e2e] refusing to touch port $PORT — it would kill that run mid-capture."
-        echo "[e2e] wait for it to finish (record AND verify), or set ANNEX_AUDIT_CHILD=1"
-        echo "[e2e] if you are certain the lock is stale."
+        echo "[e2e] wait for its owner to finish (record AND verify)."
+        echo "[e2e] ANNEX_AUDIT_CHILD is reserved for that audit's own server calls."
         return 1
     fi
     return 0
 }
 
-start_server() {
+start_server_locked() {
     refuse_during_audit || return 1
 
     # Every port decision below goes through lsof. Without it listener_pids
@@ -77,8 +99,8 @@ start_server() {
         return 1
     fi
 
-    # Stop any existing server
-    stop_server 2>/dev/null || true
+    # A port number or legacy PID pointer does not establish process ownership.
+    stop_server_locked || return 1
 
     # And refuse to build for ten minutes if that did not work. Everything
     # below assumes this process ends up owning the port.
@@ -104,7 +126,10 @@ start_server() {
     # Use a fresh DB for each E2E run
     local db_dir
     db_dir=$(mktemp -d /tmp/annex-e2e-XXXXXX)
-    echo "$db_dir" > "$DB_DIR_FILE"
+    db_dir=$(cd "$db_dir" && pwd -P)
+    local launch_token directory_identity
+    launch_token=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    directory_identity=$(python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}")' "$db_dir")
 
     echo "[e2e] Starting server (db: $db_dir, log: $LOG_FILE)..."
 
@@ -159,10 +184,16 @@ start_server() {
     ANNEX_WEBRTC_URL="${ANNEX_WEBRTC_URL:-ws://127.0.0.1:$PORT}" \
     ANNEX_WEBRTC_API_KEY="${ANNEX_WEBRTC_API_KEY:-audit}" \
     ANNEX_WEBRTC_API_SECRET="${ANNEX_WEBRTC_API_SECRET:-audit-secret}" \
-    cargo run -p annex-server -- "$empty_config" > "$LOG_FILE" 2>&1 &
+    ANNEX_E2E_OWNER_TOKEN="$launch_token" \
+    ANNEX_E2E_REPOSITORY="$REPO_ROOT" \
+    cargo run -p annex-server -- "$empty_config" > "$LOG_FILE" 2>&1 9>&- &
 
     local pid=$!
-    echo "$pid" > "$PID_FILE"
+    if ! ANNEX_E2E_OWNER_TOKEN="$launch_token" owner_record record --pid "$pid" --database-dir "$db_dir" --directory-identity "$directory_identity"; then
+        # The helper checks the launch token/start identity and the directory
+        # captured before launch when unwinding any partial metadata writes.
+        return 1
+    fi
 
     # Wait for ready — and for the server that is ready to be OURS.
     #
@@ -178,6 +209,7 @@ start_server() {
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "[e2e] ERROR: server process $pid exited during startup"
             tail -20 "$LOG_FILE"
+            stop_server_locked || true
             return 1
         fi
         if [ "$(listener_pids)" = "$pid" ] &&
@@ -190,71 +222,18 @@ start_server() {
 
     echo "[e2e] ERROR: Server failed to start within 90s"
     cat "$LOG_FILE"
+    stop_server_locked || true
     return 1
 }
 
-stop_server() {
-    if [ -f "$PID_FILE" ]; then
-        local pid
-        pid=$(cat "$PID_FILE")
-        if kill -0 "$pid" 2>/dev/null; then
-            echo "[e2e] Stopping server (PID $pid)..."
-            kill "$pid" 2>/dev/null || true
-            # Wait for graceful shutdown
-            for i in $(seq 1 10); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 1
-            done
-            kill -9 "$pid" 2>/dev/null || true
-        fi
-        rm -f "$PID_FILE"
-    fi
-
-    # Clean up temp database directory
-    if [ -f "$DB_DIR_FILE" ]; then
-        local db_dir
-        db_dir=$(cat "$DB_DIR_FILE")
-        if [ -d "$db_dir" ]; then
-            rm -rf "$db_dir"
-        fi
-        rm -f "$DB_DIR_FILE"
-    fi
-
-    # Also kill any stray server still listening on the E2E port — a run
-    # whose pidfile was lost, or a server started by hand.
-    #
-    # This used to read `lsof -ti :$PORT` and pass the result to `kill` as one
-    # word. With any client connected the value is multi-line, and `kill`
-    # rejects such a string outright ("arguments must be process or job IDs")
-    # without signalling anything; the message above still printed. The stray
-    # then survived, `start_server` could not bind, and its readiness curl was
-    # answered by the survivor — so the run proceeded against a database it
-    # had not created, which surfaces much later as "founder must be the
-    # earliest registrant".
-    local stray p
-    stray=$(listener_pids)
-    if [ -n "$stray" ]; then
-        echo "[e2e] Killing stray process on port $PORT (PID $(echo $stray | tr '\n' ' '))"
-        for p in $stray; do
-            kill "$p" 2>/dev/null || true
-        done
-        for _ in $(seq 1 10); do
-            if [ -z "$(listener_pids)" ]; then
-                break
-            fi
-            sleep 1
-        done
-        stray=$(listener_pids)
-        if [ -n "$stray" ]; then
-            for p in $stray; do
-                kill -9 "$p" 2>/dev/null || true
-            done
-            sleep 1
-        fi
-    fi
-
-    if [ -n "$(listener_pids)" ]; then
-        echo "[e2e] ERROR: port $PORT is still held after stop"
+stop_server_locked() {
+    refuse_during_audit || return 1
+    owner_record stop || return 1
+    local held
+    held=$(listener_pids)
+    if [ -n "$held" ]; then
+        echo "[e2e] ERROR: port $PORT is still held by unowned PID(s) $held"
+        echo "[e2e] preserve that process; resolve the collision with its actual owner before starting this harness."
         return 1
     fi
     return 0
@@ -266,8 +245,8 @@ stop_server() {
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     case "${1:-}" in
         start)   start_server ;;
-        stop)    refuse_during_audit && stop_server ;;
-        restart) refuse_during_audit && stop_server && start_server ;;
+        stop)    stop_server ;;
+        restart) restart_server ;;
         *)
             echo "Usage: $0 {start|stop|restart}"
             exit 1

@@ -104,13 +104,14 @@ invalidating one:
 - **Never start a run while another is still going.** `scripts/ui-audit.sh`
   now takes an exclusive `flock` and refuses with a clear message rather than
   trusting anyone to remember this, because writing the rule down here did not
-  stop it happening a second time. `e2e-server.sh start`
-  stops whatever is on port 3000 before starting its own server, so a second
-  run silently kills the first one's server mid-capture and the two then fight
-  over the port. It does not look like a collision from either side: the
-  victim reports ordinary capture failures, and the new run fails its founder
-  setup with "founder must be the earliest registrant" because it is talking
-  to a database that is not the one it created. Launching record+verify as one
+  stop it happening a second time. Before the November 28 ownership repair,
+  `e2e-server.sh start` stopped any listener on port 3000, so a second run could
+  kill another run's server mid-capture. The victim reported ordinary capture
+  failures, and the new run failed its founder setup with "founder must be the
+  earliest registrant" while talking to a database it had not created. It now
+  stops only its recorded launch; an unowned listener causes an immediate,
+  explicit collision failure. The audit lock also prevents a second run from
+  restarting this checkout's owned server during captures. Launching record+verify as one
   background command is not enough — wait for the VERIFY to finish, not just
   the record.
 - **A retry is not a second sample — it is a second write.** The audit runs
@@ -397,14 +398,31 @@ causes, each silent:
   multi-line — and `kill` rejects such a string whole ("arguments must be
   process or job IDs") without signalling anyone. Verified: with one
   connection open the list was `<server> <client>` and the kill was a no-op.
-  Use `lsof -ti tcp:$PORT -sTCP:LISTEN`, and signal each pid separately.
+  The August repair used `lsof -ti tcp:$PORT -sTCP:LISTEN` to distinguish
+  listeners from clients. That identified the socket, not authority to stop it.
+  The November 28 correction preserves unowned listeners and signals only the
+  process identified by its launch receipt, start identity and run token.
 - **`curl /health` cannot tell your server from someone else's.** Liveness of
   the pid you launched is not enough either: a server still starting up is
   alive while the stranger answers. `cargo run` uses `exec_replace` on Unix,
   so `$!` *is* the server — compare it against the listening pid.
 
-Pinned by `scripts/tests/e2e-server-port.test.sh`, which is in
-`scripts/test-all.sh` and in the `Check (Server)` CI job. Two things that
+Current lifecycle checks are in `scripts/tests/e2e-server-port.test.sh`, invoked
+by `scripts/test-all.sh` and the `Check (Server)` CI job. They allocate their own
+ports, keep their own process handles, preserve unrelated listeners/clients and
+reject stale or altered PID/database pointers. A recorded checkout, process
+start identity, run token, database path and directory identity must agree before
+shutdown or cleanup. Legacy pointers alone are preserved for their original
+owner to resolve; they are never a reason to kill a process or delete a directory.
+The launch receipt is `/tmp/annex-e2e-server.pid.owner.json`; the existing PID and
+database pointers remain available to the browser consumers. Lifecycle commands
+use Python 3's `fcntl` locking and the existing `lsof` dependency; a separate
+`flock` executable is not required for ordinary start/stop/restart. The UI audit
+continues to use its existing `flock` executable. A failed launch removes only
+its own unchanged metadata writes and its pre-launch database directory, after
+checking the same process identity and token used for normal shutdown.
+
+Two things that
 test taught, both of which made it lie before they were fixed: a killed
 background child is a **zombie** until the shell reaps it and `kill -0`
 succeeds on a zombie (read the state field of `/proc/<pid>/stat` instead),
