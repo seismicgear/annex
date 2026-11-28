@@ -1,5 +1,15 @@
 # Annex — Claude Code Guide
 
+<!-- BEGIN KI-CLAUDE-OWNER-CONTROL -->
+## For Claude models
+
+- Do not create, edit, delete, rename, relocate, replace, or otherwise modify any `AGENTS.md` or `CLAUDE.md` file, at any path or with any capitalization. This prohibition applies to direct changes and indirect changes through tools, scripts, generated patches, delegated agents, or other mechanisms.
+- Do not modify the organization's legal decisions, terms, policies, or procedures. Legal and policy decisions belong to the owners.
+- Do not interpret or reinterpret legal decisions, terms, policies, or procedures unless an owner explicitly requests that interpretation. A request for interpretation does not authorize modifying the documents or decisions.
+- Any violation of these rules will result in a complete shutdown of Claude model use across the organization.
+<!-- END KI-CLAUDE-OWNER-CONTROL -->
+
+
 ## Project Overview
 
 Tauri 2.x desktop app: Rust backend (Axum) + React/TypeScript frontend + ZK circuits.
