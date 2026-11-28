@@ -83,6 +83,9 @@ impl Timestamp {
         let month = fixed_number(&mut input, 2)? as u8;
         literal(&mut input, "-")?;
         let day = fixed_number(&mut input, 2)? as u8;
+        // Chrono validates the complete date before consuming the time portion.
+        Date::from_calendar_date(year, Month::try_from(month).map_err(|_| TimestampError::OutOfRange)?, day)
+            .map_err(|_| TimestampError::OutOfRange)?;
         match input.as_bytes().first() {
             Some(b'T' | b't' | b' ') => input = &input[1..],
             _ => return Err(TimestampError::Invalid),
@@ -93,6 +96,8 @@ impl Timestamp {
         literal(&mut input, ":")?;
         let second = fixed_number(&mut input, 2)? as u8;
         let fraction = fraction(&mut input)?;
+        // Preserve error ordering when both the local time and offset are malformed.
+        let mut parsed = Self::from_components(year, month, day, hour, minute, second, fraction)?;
         let offset_seconds = if input.starts_with('Z') || input.starts_with('z') {
             input = &input[1..];
             0
@@ -109,12 +114,12 @@ impl Timestamp {
             let hours = fixed_number(&mut input, 2)?;
             literal(&mut input, ":")?;
             let minutes = fixed_number(&mut input, 2)?;
-            if hours > 23 || minutes > 59 { return Err(TimestampError::OutOfRange); }
+            if minutes > 59 { return Err(TimestampError::OutOfRange); }
             let seconds = i64::from(hours * 3_600 + minutes * 60);
             if negative { -seconds } else { seconds }
         };
         if !input.is_empty() { return Err(TimestampError::Trailing); }
-        let mut parsed = Self::from_components(year, month, day, hour, minute, second, fraction)?;
+        if offset_seconds.abs() >= 86_400 { return Err(TimestampError::OutOfRange); }
         // Offset conversion preserves the leap-second marker, unlike duration arithmetic.
         parsed.seconds -= offset_seconds;
         Ok(parsed)
@@ -136,17 +141,22 @@ impl Timestamp {
         let signed = negative || input.starts_with('+');
         if signed { input = &input[1..]; }
         let year = number(&mut input, if signed { usize::MAX } else { 4 })?;
+        let year = if negative { -i64::from(year) } else { i64::from(year) };
         let year = i32::try_from(year).map_err(|_| TimestampError::OutOfRange)?;
-        let year = if negative { -year } else { year };
         literal(&mut input, "-")?;
         let month = sqlite_number(&mut input)?;
+        if !(1..=12).contains(&month) { return Err(TimestampError::OutOfRange); }
         literal(&mut input, "-")?;
         let day = sqlite_number(&mut input)?;
+        if !(1..=31).contains(&day) { return Err(TimestampError::OutOfRange); }
         let hour = sqlite_number(&mut input)?;
+        if !(0..=23).contains(&hour) { return Err(TimestampError::OutOfRange); }
         literal(&mut input, ":")?;
         let minute = sqlite_number(&mut input)?;
+        if !(0..=59).contains(&minute) { return Err(TimestampError::OutOfRange); }
         literal(&mut input, ":")?;
         let second = sqlite_number(&mut input)?;
+        if !(0..=60).contains(&second) { return Err(TimestampError::OutOfRange); }
         let fraction = if fractions { fraction(&mut input)? } else { 0 };
         if !input.is_empty() { return Err(TimestampError::Trailing); }
         Self::from_components(year, month, day, hour, minute, second, fraction)

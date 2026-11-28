@@ -1,6 +1,6 @@
 # Timestamp compatibility prerequisite — November 28, 2026
 
-Status: source candidate; not yet compiled or runtime-qualified.
+Status: source successor. The preceding candidate compiled and failed strict diagnostic compatibility; this successor is not yet runtime-qualified.
 
 The dependency-security gate at main `c89600d6ea80ecf45bcb6af448299a2be75a552a`
 reports [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
@@ -61,3 +61,36 @@ Primary implementation references used to preserve compatibility:
 [numeric/offset scanning](https://github.com/chronotope/chrono/blob/v0.4.45/src/format/scan.rs),
 [calendar bounds](https://github.com/chronotope/chrono/blob/v0.4.45/src/naive/date/mod.rs),
 and [leap-second arithmetic](https://github.com/chronotope/chrono/blob/v0.4.45/src/naive/time/mod.rs).
+
+## Preserved failed adapter comparison and correction
+
+The exact source candidate `53aab2746ef092426e1f223069acfce59dd5a019`
+was compiled with the pinned Rust 1.96.0 image and compared directly with
+Chrono 0.4.45 in host operation `5fb9011e-f3dd-4205-99f1-756fdbc7740f`.
+The bounded run finished in 2.521 seconds with 1,424 comparisons: 389 RFC inputs,
+441 SQLite inputs in both modes, 81 leap/cross-day durations, 63 additions and
+nine hour-range checks. It found zero value or acceptance differences and four
+error-message precedence differences. The strict check exited 1. This was a
+failed qualification; the owned container was removed.
+
+The complete 873-byte failed stdout is preserved unchanged at
+`crates/annex-types/testdata/clock-differential-53aab.json`, SHA-256
+`fe44304caa9a992124d5a43728b8d8a50b493466e1ee11e42b065c18c32fa78d`.
+The host receipt SHA-256 is
+`f9e17cb69c229640c34f7218f4a7c8b9430729c67808b83b695a3bec36330047`.
+Each failure combined invalid February 29, 1900 with a malformed fractional
+second. Both implementations rejected it, but Chrono reported the invalid date
+before examining the malformed fraction.
+
+The successor restores the actual validation order in
+[Chrono v0.4.45 RFC parser](https://github.com/chronotope/chrono/blob/v0.4.45/src/format/parse.rs#L192-L258)
+and [SQLite field setters](https://github.com/chronotope/chrono/blob/v0.4.45/src/format/parsed.rs).
+RFC dates are validated before the time, local time before the offset, and
+trailing input before the final offset-hour range. SQLite validates each numeric
+field before the next token while retaining whole-calendar validation after
+complete parsing. A signed i32 minimum year reaches that same later validation
+stage. No invalid date, time or offset becomes accepted. The added maintained
+regression consumes all four failed observations and checks neighboring error
+ordering. The expanded differential, maintained tests, fresh lock resolution,
+full project compilation and unchanged dependency-security gate still require
+execution against this successor.

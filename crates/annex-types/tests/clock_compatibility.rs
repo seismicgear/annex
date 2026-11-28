@@ -106,3 +106,37 @@ fn ordinary_offsets_normalize_without_losing_fraction_or_leap_marker() {
     assert_eq!(Timestamp::parse_rfc3339("2016-12-31T18:59:60.125−05:00").unwrap(), utc);
     assert_eq!(utc.to_rfc3339_z(), "2016-12-31T23:59:60.125Z");
 }
+
+#[test]
+fn malformed_timestamps_keep_recorded_and_primary_source_error_ordering() {
+    let failed: Value = serde_json::from_str(include_str!("../testdata/clock-differential-53aab.json")).unwrap();
+    let cases = failed["diagnosticDifferences"].as_array().unwrap();
+    assert_eq!(cases.len(), 4, "retain every failed differential observation");
+    for case in cases {
+        let input = case["input"].as_str().unwrap();
+        check_parsed(Timestamp::parse_rfc3339(input), &case["baseline"], input);
+    }
+    // Chrono 0.4.45 validates RFC date, local time, trailing input, then offset range.
+    for (input, error) in [
+        ("2000-02-29T23:59:00.Z", "input contains invalid characters"),
+        ("2026-05-12T24:00:00x", "input is out of range"),
+        ("2026-05-12T00:00:00+24:00x", "trailing input"),
+        ("2026-05-12T00:00:00+24:00", "input is out of range"),
+        ("2026-05-12T00:00:00+00:60x", "input is out of range"),
+    ] {
+        assert_eq!(Timestamp::parse_rfc3339(input).unwrap_err().to_string(), error, "{input:?}");
+    }
+    // SQLite numeric setters validate individual fields before consuming the next token.
+    for (input, error) in [
+        ("2026-13x", "input is out of range"),
+        ("2026-01-32x", "input is out of range"),
+        ("2026-01-01 24x", "input is out of range"),
+        ("2026-01-01 00:60x", "input is out of range"),
+        ("2026-01-01 00:00:61x", "input is out of range"),
+        ("2026-02-29 00:00:00x", "trailing input"),
+        ("-2147483648x", "input contains invalid characters"),
+    ] {
+        assert_eq!(Timestamp::parse_sqlite(input).unwrap_err().to_string(), error, "{input:?}");
+        assert_eq!(Timestamp::parse_sqlite_fractional(input).unwrap_err().to_string(), error, "{input:?}");
+    }
+}
