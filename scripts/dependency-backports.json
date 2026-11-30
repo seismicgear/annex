@@ -367,11 +367,11 @@
     },
     {
       "path": "scripts/dtls-regressions/Cargo.toml",
-      "sha256": "26bd20b9e014572686f45a70c65ffc07a209eb54359e2d3a06f9d663f14cba55"
+      "sha256": "f9efa84e30408cb0d46cb157fd6c8b8775a80897a5a83536a81c3b84aed90056"
     },
     {
       "path": "scripts/dtls-regressions/Cargo.lock",
-      "sha256": "e483debda6ffb0c36e08878f33ee06e61396c1bc5d30de9f9b3e2263a607f148"
+      "sha256": "a1d9d609af828968541e28f099863db2adbbf9318fb1862c486cb75efae3a52c"
     }
   ]
 }
