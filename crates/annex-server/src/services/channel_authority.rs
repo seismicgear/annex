@@ -328,7 +328,7 @@ pub fn append_event(
         previous_hash: bound.head_hash,
         event_kind: kind,
         payload_hash: digest(&payload),
-        created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339_millis(),
     };
     let event = AuthorityEvent {
         event_hash: header.event_hash(),
@@ -367,7 +367,7 @@ pub fn verify_event(
     if canonical_json(&event.payload).len() > MAX_EVENT_BYTES {
         return Err(AuthorityError::BadRequest("event is oversized".into()));
     }
-    chrono::DateTime::parse_from_rfc3339(&h.created_at)
+    annex_types::clock::Timestamp::parse_rfc3339(&h.created_at)
         .map_err(|_| AuthorityError::BadRequest("invalid event timestamp".into()))?;
     verify(
         &bound.authority_key_hex,
@@ -552,10 +552,10 @@ fn authenticate_request_with_access(
             "invalid authority request version, ID or nonce".into(),
         ));
     }
-    let timestamp = chrono::DateTime::parse_from_rfc3339(&request.created_at)
+    let timestamp = annex_types::clock::Timestamp::parse_rfc3339(&request.created_at)
         .map_err(|_| AuthorityError::BadRequest("invalid request timestamp".into()))?
         .timestamp();
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     if timestamp > now + 30 || timestamp < now - REQUEST_LIFETIME_SECONDS {
         return Err(AuthorityError::Forbidden(
             "authority request is stale".into(),
@@ -1512,7 +1512,7 @@ fn permit_for_intent(
     requester_signature: &str,
 ) -> Result<SignedReadPermit, AuthorityError> {
     use super::federated_upload_types as wire;
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     intent
         .validate(now)
         .map_err(|e| AuthorityError::BadRequest(e.to_string()))?;
@@ -1676,7 +1676,7 @@ pub async fn receive_read_permit(
     request: ReadPermitRequest,
 ) -> Result<SignedReadPermit, AuthorityError> {
     tokio::task::spawn_blocking(move || {
-        let now = chrono::Utc::now().timestamp();
+        let now = annex_types::clock::Timestamp::now().timestamp();
         if request.version != request.intent.accepted.descriptor.protocol_version()
             || request.version != request.intent.version
             || !super::federated_upload_types::canonical_uuid(&request.nonce)
@@ -1724,7 +1724,7 @@ pub async fn authorize_attachment_read(
 ) -> Result<SignedReadPermit, AuthorityError> {
     use super::federated_upload_types as wire;
     intent
-        .validate(chrono::Utc::now().timestamp())
+        .validate(annex_types::clock::Timestamp::now().timestamp())
         .map_err(|e| AuthorityError::BadRequest(e.to_string()))?;
     let local_identity = wire::stable_identity(&state.signing_key.verifying_key().to_bytes());
     let local_request = requester_signature.is_none();
@@ -1791,7 +1791,7 @@ pub async fn authorize_attachment_read(
         intent: intent.clone(),
         intent_signature,
         nonce: uuid::Uuid::new_v4().to_string(),
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: annex_types::clock::Timestamp::now().timestamp(),
         signature: String::new(),
     };
     request.signature = sign(&state, &request.signing_value());
@@ -1807,7 +1807,7 @@ pub async fn authorize_attachment_read(
         &permit,
         &intent,
         &bound.authority_key_hex,
-        chrono::Utc::now().timestamp(),
+        annex_types::clock::Timestamp::now().timestamp(),
     )
     .map_err(|e| AuthorityError::Forbidden(e.to_string()))?;
     Ok(permit)
@@ -2099,7 +2099,7 @@ pub async fn receive_catchup(
         } else {
             let member=before.deleted_seq.is_some() || super::e2e_service::require_member(&tx,&state,&request.channel_id,&principal.pseudonym_id).is_ok();
             let active:bool=tx.query_row("SELECT active=1 FROM platform_identities WHERE server_id=?1 AND pseudonym_id=?2",params![state.server_id,principal.pseudonym_id],|r|r.get(0))?;
-            let fresh=super::human_federation::current_remote_membership(&tx,&state,principal.peer_id,&request.channel_id,&principal.pseudonym_id,principal.device_id.as_deref(),chrono::Utc::now().timestamp())?;
+            let fresh=super::human_federation::current_remote_membership(&tx,&state,principal.peer_id,&request.channel_id,&principal.pseudonym_id,principal.device_id.as_deref(),annex_types::clock::Timestamp::now().timestamp())?;
             member && active && fresh
         };
         if !may_read {
@@ -2675,14 +2675,14 @@ fn materialize_present(
                     AuthorityError::Forbidden("accepted edit lacks timestamp".into())
                 })?;
                 let created =
-                    chrono::NaiveDateTime::parse_from_str(&message.created_at, "%Y-%m-%d %H:%M:%S")
+                    annex_types::clock::Timestamp::parse_sqlite(&message.created_at)
                         .map_err(|_| {
                             AuthorityError::Forbidden(
                                 "accepted edit has invalid original timestamp".into(),
                             )
                         })?;
                 let edited_time =
-                    chrono::NaiveDateTime::parse_from_str(edited, "%Y-%m-%d %H:%M:%S").map_err(
+                    annex_types::clock::Timestamp::parse_sqlite(edited).map_err(
                         |_| AuthorityError::Forbidden("accepted edit timestamp is invalid".into()),
                     )?;
                 if edited_time < created {

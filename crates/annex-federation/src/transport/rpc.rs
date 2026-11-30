@@ -62,7 +62,7 @@ impl Packet {
             || uuid::Uuid::parse_str(&self.id).is_err()
             || self.endpoint.len() > 128
             || self.body.len() > if self.response { MAX_BODY } else { MAX_REQUEST }
-            || chrono::Utc::now()
+            || annex_types::clock::Timestamp::now()
                 .timestamp_millis()
                 .abs_diff(self.created_at_ms)
                 > 90_000
@@ -113,7 +113,7 @@ mod tests {
             request_hash: "committed request hash".into(),
             success: true,
             body: "{}".into(),
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             signature: String::new(),
         };
         packet.sign(&key);

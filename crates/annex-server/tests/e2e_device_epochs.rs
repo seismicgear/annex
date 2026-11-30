@@ -429,7 +429,7 @@ async fn authority_bootstrap_replays_genuine_manifest_and_signed_wraps_without_r
         operation_id: uuid::Uuid::new_v4().to_string(),
         operation: json!({"type":"catch_up","after_seq":0,"limit":64}),
         nonce: "1".repeat(64),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
         signature: String::new(),
     };
     assert!(records.len() <= 64);

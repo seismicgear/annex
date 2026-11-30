@@ -180,7 +180,7 @@ fn add_sender_nullifier(pool: &DbPool) {
 }
 
 fn a_message(state: &AppState, id: &str, content: &str) -> annex_channels::Message {
-    let created_at = chrono::Utc::now().to_rfc3339();
+    let created_at = annex_types::clock::Timestamp::now().to_rfc3339();
     let conn = state.pool.get().unwrap();
     conn.execute("INSERT INTO messages(server_id,channel_id,message_id,sender_pseudonym,content,created_at) VALUES(?1,?2,?3,?4,?5,?6)",rusqlite::params![state.server_id, CHANNEL_ID,id,SENDER,state.message_cipher().encrypt(content).unwrap(),created_at]).unwrap();
     annex_channels::Message {

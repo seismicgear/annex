@@ -187,7 +187,7 @@ pub async fn receive(
     request: DirectoryRequest,
 ) -> Result<DirectoryResponse, Error> {
     tokio::task::spawn_blocking(move||{
-        let now=chrono::Utc::now().timestamp();
+        let now=annex_types::clock::Timestamp::now().timestamp();
         if request.version!=1 || request.limit==0 || request.limit>MAX_PAGE
             || request.nonce.len()!=64 || !super::e2e_service::lower_hex(&request.nonce)
             || request.created_at>now+30 || request.created_at<now-FRESH_SECONDS
@@ -268,7 +268,7 @@ pub async fn http_channels(
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         ),
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: annex_types::clock::Timestamp::now().timestamp(),
         signature: String::new(),
     };
     if request.limit == 0

@@ -852,7 +852,7 @@ fn authority_authentication_requires_current_exact_human_channel_device_attestat
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             ),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
             signature: String::new(),
         };
         request.signature = hex::encode(

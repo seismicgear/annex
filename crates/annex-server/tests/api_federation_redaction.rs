@@ -154,7 +154,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    annex_types::clock::Timestamp::now().to_rfc3339_seconds()
 }
 
 /// Builds a redaction envelope signed with `key`.
@@ -325,9 +325,8 @@ async fn moderation_redaction_by_non_sender_is_accepted() {
 #[tokio::test]
 async fn stale_created_at_is_rejected() {
     let h = build_harness(true);
-    let stale = (chrono::Utc::now() - chrono::Duration::hours(2))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    let stale = annex_types::clock::Timestamp::now().checked_add_seconds(-7_200).unwrap()
+        .to_rfc3339_seconds();
     let envelope = signed_redaction(&h.remote_key, SENDER, "deleted", &stale);
 
     let response = post_redaction(h.app.clone(), &envelope).await;

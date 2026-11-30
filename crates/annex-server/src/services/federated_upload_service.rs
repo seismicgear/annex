@@ -114,7 +114,7 @@ fn local_identity(state: &AppState) -> String {
     wire::stable_identity(&state.signing_key.verifying_key().to_bytes())
 }
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    annex_types::clock::Timestamp::now().timestamp()
 }
 fn pool_error(e: impl std::fmt::Display) -> TransferError {
     TransferError::Internal(e.to_string())

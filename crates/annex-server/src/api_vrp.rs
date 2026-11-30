@@ -377,7 +377,7 @@ pub async fn agent_handshake_handler(
                     ApiError::InternalServerError(format!("failed to serialize anchor: {e}"))
                 })?;
 
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = annex_types::clock::Timestamp::now().to_rfc3339();
 
             tx.execute(
                 "INSERT INTO agent_registrations (
