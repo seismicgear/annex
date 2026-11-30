@@ -1,0 +1,23 @@
+test_audit_lock_preserves_foreign_listener (__main__.OwnershipTests.test_audit_lock_preserves_foreign_listener) ... ok
+test_directory_symlink_is_not_followed (__main__.OwnershipTests.test_directory_symlink_is_not_followed) ... ok
+test_early_exit_leaves_no_stale_launch_and_allows_next_start (__main__.OwnershipTests.test_early_exit_leaves_no_stale_launch_and_allows_next_start) ... ok
+test_exited_owned_process_allows_database_cleanup (__main__.OwnershipTests.test_exited_owned_process_allows_database_cleanup) ... ok
+test_foreign_checkout_cannot_stop_recorded_server (__main__.OwnershipTests.test_foreign_checkout_cannot_stop_recorded_server) ... ok
+test_forged_database_pointer_preserves_both_directories (__main__.OwnershipTests.test_forged_database_pointer_preserves_both_directories) ... ok
+test_forged_pid_pointer_preserves_both_processes (__main__.OwnershipTests.test_forged_pid_pointer_preserves_both_processes) ... ok
+test_legacy_pid_and_database_pointers_are_not_ownership (__main__.OwnershipTests.test_legacy_pid_and_database_pointers_are_not_ownership) ... ok
+test_lifecycle_does_not_require_flock_executable (__main__.OwnershipTests.test_lifecycle_does_not_require_flock_executable) ... ok
+test_lifecycle_lock_preserves_server (__main__.OwnershipTests.test_lifecycle_lock_preserves_server) ... ok
+test_missing_directory_token_preserves_state (__main__.OwnershipTests.test_missing_directory_token_preserves_state) ... ok
+test_normal_owned_shutdown_preserves_connected_client (__main__.OwnershipTests.test_normal_owned_shutdown_preserves_connected_client) ... ok
+test_partial_record_failure_removes_only_its_own_writes (__main__.OwnershipTests.test_partial_record_failure_removes_only_its_own_writes) ... ok
+test_replaced_directory_is_not_deleted (__main__.OwnershipTests.test_replaced_directory_is_not_deleted) ... ok
+test_reused_pid_identity_is_not_signalled (__main__.OwnershipTests.test_reused_pid_identity_is_not_signalled) ... ok
+test_start_preserves_unowned_listener_before_build (__main__.OwnershipTests.test_start_preserves_unowned_listener_before_build) ... ok
+test_start_restart_and_stop_use_actual_launch_receipt (__main__.OwnershipTests.test_start_restart_and_stop_use_actual_launch_receipt) ... ok
+test_stop_preserves_unowned_listener_and_client (__main__.OwnershipTests.test_stop_preserves_unowned_listener_and_client) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 6.496s
+
+OK

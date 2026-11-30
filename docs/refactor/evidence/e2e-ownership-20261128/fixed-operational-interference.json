@@ -1,0 +1,17 @@
+{
+  "sourceBase": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+  "branch": "audit/e2e-owned-processes-20261128",
+  "expected": {
+    "listenerAlive": true,
+    "unrelatedDataPreserved": true,
+    "stopReturnCode": "nonzero"
+  },
+  "actual": {
+    "listenerAlive": true,
+    "unrelatedDataPreserved": true,
+    "returncode": 1,
+    "stdout": "",
+    "stderr": "[e2e] ERROR: legacy or incomplete E2E state has no launch record; preserve it and inspect its original owner; no unowned process or directory will be removed\n"
+  },
+  "fixtureIsolation": "Same original failure input shape, only this harness-owned process and temporary sentinel; no shared E2E state."
+}

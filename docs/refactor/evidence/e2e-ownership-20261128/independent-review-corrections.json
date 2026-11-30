@@ -1,0 +1,25 @@
+{
+  "reviewer": "root agent independent source review",
+  "publicationState": "not published at review",
+  "observations": [
+    {
+      "finding": "Failed-record shell cleanup used a bare numeric PID and assumed Bash retained an unreaped child.",
+      "correction": "Shell cleanup removed; helper uses captured process start identity and launch environment token for both failure recovery and normal stop."
+    },
+    {
+      "finding": "Partial metadata writes could survive without the final owner receipt and obstruct future starts.",
+      "correction": "Atomic create without replacement, exact inode/content tracking immediately after publication, guarded rollback of only the attempt's writes and pre-launch directory identity."
+    },
+    {
+      "finding": "New shell flock executable requirement could exclude intended macOS development.",
+      "correction": "Python fcntl obtains lifecycle lock and execs the shell with FD 9; server closes inherited FD 9. Separate pre-existing UI-audit flock dependency unchanged."
+    }
+  ],
+  "controls": [
+    "Partial third record collision preserves foreign pointer inode/content and unrelated sentinel; removes only owned PID/process/directory.",
+    "Early cargo exit clears launch state; following normal start succeeds.",
+    "Ordinary stop succeeds in PATH without flock executable."
+  ],
+  "finalVerification": "ownership-regression-final.json",
+  "nativeMacExecution": "unavailable; portability path not claimed runtime-verified on macOS"
+}
