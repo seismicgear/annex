@@ -51,8 +51,8 @@ export async function dispatchWindowsRelease({request, version, source, reposito
     return response.status === 204 ? null : response.json();
   }
   async function assertHead() {
-    const branch = await api('/git/ref/heads/' + branch);
-    assert.equal(branch.object?.sha, source, 'Release branch changed; receiver will reject another SHA');
+    const head = await api('/git/ref/heads/' + branch);
+    assert.equal(head.object?.sha, source, 'Release branch changed; receiver will reject another SHA');
   }
   async function matchingRuns() {
     const result = await api('/actions/runs?event=workflow_dispatch&head_sha=' + source + '&per_page=100');
