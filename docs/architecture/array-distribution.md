@@ -18,7 +18,8 @@ production publication target.
 The native release jobs run `scripts/array-release.mjs --mode capture` after
 packaging. Each produces `array-installation.json` containing the exact source
 commit, version, native identity, installer sizes/hashes and installed executable
-hashes. The final assembler requires all four target inventories, checks them
+hashes. The final assembler requires the target inventories for its declared release scope
+(all four targets for a full release, Windows only for the explicit Windows release), checks them
 against the actual staged packages and includes them in `SHA256SUMS`.
 The executable is read from the final NSIS, MSI, DEB or read-only mounted DMG,
 without running it. AppImage is itself the installed executable. Never hash the
@@ -57,15 +58,17 @@ sequence replay, product scope and native identity rejection.
 ## Connect an approved public release
 
 1. Build and qualify the release with the
-   [credential-gated native signing workflow](../native-release-signing.md).
+   [native release workflow](../native-release-signing.md).
    Draft URLs cannot be signed as stable Array releases. Preserve the original
    installers, inventory, checksums and updater signatures.
-2. Provision a separate Ed25519 Array release signing key. The approved public
-   policy must scope its key ID exclusively to product `annex`, channel
-   `stable`. Supply real artifact hosts and `productPublishers.annex`:
-   `thumbprint` for Windows and `teamId` for macOS. Array requires a valid
-   Authenticode signature or Developer ID/Gatekeeper verification respectively.
-   Ad-hoc macOS signing and Tauri updater signing do not satisfy those checks.
+2. Use the approved KI Ed25519 Array release authority. Its public policy must
+   scope the key ID to product `annex` and the intended channel, with actual
+   artifact hosts. The owner's Windows signing waiver must be explicit in that
+   protected policy; waived artifacts carry exactly
+   `{schemaVersion:1,state:"unsigned",reason:"owner-waived"}` as `codeSigning`.
+   Installer and installed-executable hashes and KI envelope verification remain
+   mandatory. Without that waiver Windows still requires the configured
+   publisher; macOS still requires Developer ID/Gatekeeper verification.
 3. Export the private PEM as `ANNEX_ARRAY_RELEASE_PRIVATE_KEY` and its policy key
    ID as `ANNEX_ARRAY_RELEASE_KEY_ID` in the signing environment. Do not put them
    in repository files, process arguments or the distributed app.
@@ -85,7 +88,7 @@ sequence replay, product scope and native identity rejection.
    ```
 
    The command hashes the actual installer again, checks key/policy agreement,
-   signs the payload, and verifies it with the real Array consumer before
+   signs the payload, and verifies it with the matching deployed Array consumer before
    writing an envelope. It never generates production keys or publisher pins.
    Windows minimum version is NT `10.0.0`; macOS 11 corresponds to Darwin
    `20.0.0`, because Array compares kernel versions.
@@ -147,7 +150,28 @@ not establish cloud synchronization or installed UI acceptance.
 The repository's updater signing credentials do not supply Authenticode,
 Developer ID/notarization or Array envelope signing authority. Array's inspected
 public policy has no trusted release keys or artifact hosts. Production Store
-publication, approved Array policy, native publisher credentials and installed
-acceptance therefore remain distinct requirements until actual evidence closes
-them. No trust check is disabled to make an unconfigured integration appear
+publication, approved Array policy, native publisher credentials for platforms without an explicit waiver, and
+installed acceptance remain distinct requirements until actual evidence closes them. No trust check is disabled to make an unconfigured integration appear
 connected.
+
+## Managed Windows signing waiver
+
+The managed `scripts/managed-array-release.mjs` adapter reads the protected
+Array policy before selecting native signing. Only
+`unsignedWindowsPolicy(policy, 'annex')` enables the waived path on the existing
+Windows x64 host. That path uses Array's credential-free test environment for
+both compilation and bundling, removes the native sign command and publisher
+certificate configuration, and never initializes Azure signing. The signed
+path remains available when the policy requires it.
+
+Before emitting `mode: "unsigned"`, both installer and installed executable
+must pass the reviewed PE parser's absent-certificate-table check and Windows
+`Get-AuthenticodeSignature` must report `NotSigned`. Actual observations are
+recorded separately from the exact three-field policy record. Source, version,
+build identity, dependency locks, executable hashes and KI envelope checks are
+preserved. Native installation and backend acceptance remain separate real
+execution gates; helper tests do not mark those complete.
+
+Do not enable or trigger Vercel preview deployments. Source integration and
+these managed packaging checks use the authorized local/remote engineering
+environment and existing public Windows Actions capacity.

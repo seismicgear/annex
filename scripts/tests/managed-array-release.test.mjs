@@ -6,7 +6,7 @@ import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {allocatedIdentity,applyAnnexVersion,prepareAnnexSource,workspaceMembers,rewriteCargoLock,dependencyLocks,sha256} from '../managed-array-source.mjs';
-import {managedTauriConfiguration,guardedSignCommand,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion} from '../managed-array-release.mjs';
+import {managedTauriConfiguration,guardedSignCommand,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion,verifyUnsignedNativeFile} from '../managed-array-release.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const version='0.1.8',buildId='annex-0.1.8-fixture',builtAt='2026-11-07T12:00:00Z';
@@ -177,4 +177,33 @@ test('metadata, backport, maintenance and portable regression failures all stop 
     assert.deepEqual(calls,labels.slice(0,labels.indexOf(failing)+1));
     if(metadata)await assert.rejects(fs.stat(path.dirname(metadata)),error=>error.code==='ENOENT');
   }
+});
+
+test('owner-waived managed Windows config removes native signing while retaining the Array update authority',()=>{
+  const config=managedTauriConfiguration({version,unsignedWindows:true});
+  assert.deepEqual(config.bundle.windows,{signCommand:null,certificateThumbprint:null,timestampUrl:null});
+  assert.equal(config.plugins.updater,null);
+  assert.equal(config.bundle.createUpdaterArtifacts,false);
+  assert.deepEqual(config.bundle.targets,['nsis']);
+  assert.throws(()=>managedTauriConfiguration({version,unsignedWindows:true,signCommand:{cmd:'sign'}}),/cannot retain/);
+});
+
+test('unsigned native evidence requires both clean PE bytes and an actual Windows NotSigned result',async()=>{
+  const calls=[],file="C:\\release's output\\Annex.exe";
+  const result=await verifyUnsignedNativeFile(file,{
+    verifyUnsignedWindowsFile:async target=>{assert.equal(target,file);calls.push('PE');},
+    powershell:async script=>{calls.push('Authenticode');assert.ok(script.includes("C:\\release''s output\\Annex.exe"));return {stdout:'{"status":"NotSigned"}'};}
+  });
+  assert.deepEqual(calls,['PE','Authenticode']);
+  assert.deepEqual(result.codeSigning,{schemaVersion:1,state:'unsigned',reason:'owner-waived'});
+  assert.deepEqual(result.observation,{authenticodeStatus:'NotSigned',peCertificateTable:false});
+  for(const status of ['Valid','UnknownError','HashMismatch','NotTrusted']){
+    await assert.rejects(verifyUnsignedNativeFile(file,{
+      verifyUnsignedWindowsFile:async()=>{},powershell:async()=>({stdout:JSON.stringify({status})})
+    }),/actually be NotSigned/);
+  }
+  const failure=Error('PE certificate table present');
+  await assert.rejects(verifyUnsignedNativeFile(file,{
+    verifyUnsignedWindowsFile:async()=>{throw failure;},powershell:async()=>{throw Error('Must not reach Windows inspection');}
+  }),error=>error===failure);
 });
