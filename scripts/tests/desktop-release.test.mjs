@@ -231,3 +231,27 @@ test('refuses version/tag mismatch and unknown source', async t => {
   await assert.rejects(stageRelease({ ...f.options, tag: 'v0.2.0' }), /tag and version disagree/);
   await assert.rejects(stageRelease({ ...f.options, sourceCommit: 'main' }), /exact source commit/);
 });
+
+test('explicit Windows release stages verified Windows bytes without replacing the shared update feed', async t => {
+  const f = await fixture(t);
+  for (const group of ['annex-linux-x86_64', 'annex-macos-aarch64', 'annex-macos-x86_64'])
+    await rm(join(f.artifacts, group), { recursive: true });
+  const result = await stageRelease({ ...f.options, windowsOnly: true });
+  assert.deepEqual(result.platforms, ['windows-x86_64']);
+  assert.equal(result.signed, true);
+  assert.equal(result.assets.includes('latest.json'), false);
+  assert.ok(result.assets.includes('annex-desktop-windows-x86_64.exe.sig'));
+  assert.ok(result.assets.includes('annex-desktop-windows-x86_64.msi.sig'));
+  const downloads = JSON.parse(await readFile(join(f.options.output, 'downloads.json')));
+  assert.equal(downloads.releaseScope, 'windows');
+  assert.deepEqual(Object.keys(downloads.platforms), ['windows-x86_64']);
+});
+
+test('Windows-only scope still rejects tampered installers and missing required Windows output', async t => {
+  const f = await fixture(t);
+  await writeFile(f.written[0], 'tampered Windows candidate');
+  await assert.rejects(stageRelease({ ...f.options, windowsOnly: true }), /invalid updater signature/);
+  const missing = await fixture(t);
+  await rm(join(missing.artifacts, 'annex-windows-x86_64'), { recursive: true });
+  await assert.rejects(stageRelease({ ...missing.options, windowsOnly: true }), /ENOENT/);
+});

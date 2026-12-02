@@ -30,6 +30,22 @@ on:
         options:
           - "false"
           - "true"
+      windows_only:
+        description: "Build, install-test, and stage only Windows; never replace the cross-platform updater feed"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      windows_unsigned_release:
+        description: "Owner-authorized Windows Authenticode waiver; updater signatures and installer checks stay required"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
       reassemble_run:
         description: Optional completed build run to recover after upload failure; does not rebuild or publish
         required: false
@@ -59,6 +75,7 @@ env:
   ANNEX_BUILD_PROFILE: production
   ANNEX_UNSIGNED_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.unsigned_dry_run || 'false' }}
   ANNEX_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+  ANNEX_WINDOWS_UNSIGNED_RELEASE: ${{ inputs.windows_unsigned_release || 'false' }}
   ANNEX_NATIVE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || inputs.native_signing || 'false' }}
 
 jobs:
@@ -147,7 +164,7 @@ jobs:
       - name: Native publisher release gate
         run: |
           node --test scripts/tests/native-release-signing.test.mjs
-          node scripts/native-release-signing.mjs --preflight
+          node scripts/native-release-signing.mjs --preflight ${{ inputs.windows_only == 'true' && '--platform win32' || '' }}
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
@@ -194,6 +211,7 @@ jobs:
   #
   # Migrations need no packaging: they are `include_str!`-ed into the binary.
   build-server:
+    if: inputs.windows_only != 'true'
     name: Build (server tarball)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -295,6 +313,7 @@ jobs:
   # builds and that the image STARTS, without publishing anything: publishing is
   # not reversible, and a dry run that pushes is not a dry run.
   build-image:
+    if: inputs.windows_only != 'true'
     name: Build (server container image)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -383,6 +402,7 @@ jobs:
 
   # Required platforms: Linux, Windows and both macOS architectures.
   build-linux:
+    if: inputs.windows_only != 'true'
     name: Build (Linux x86_64, required)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -669,7 +689,7 @@ jobs:
         run: ./scripts/tests/windows-release-certificate.test.ps1
 
       - name: Import approved Windows publisher key
-        if: env.ANNEX_NATIVE_SIGNING == 'true'
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
         run: ./scripts/windows-release-certificate.ps1 -Mode Import
         env:
@@ -706,19 +726,19 @@ jobs:
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
 
       - name: Remove build-owned Windows publisher key
-        if: always() && env.ANNEX_NATIVE_SIGNING == 'true'
+        if: always() && env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
         run: ./scripts/windows-release-certificate.ps1 -Mode Cleanup
 
       - name: Verify Windows publisher signatures and timestamps
-        if: env.ANNEX_NATIVE_SIGNING == 'true'
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
         run: ./scripts/verify-windows-release-signatures.ps1 -ReleaseDirectory target/x86_64-pc-windows-msvc/release -Output target/x86_64-pc-windows-msvc/release/windows-signature-verification.json
         env:
           WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
 
       - name: Preserve Windows publisher verification
-        if: env.ANNEX_NATIVE_SIGNING == 'true'
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: windows-signature-verification
@@ -785,6 +805,7 @@ jobs:
 
   # Both Mac architectures are advertised publicly, so both are required.
   build-macos:
+    if: inputs.windows_only != 'true'
     needs: preflight
     name: Build (macOS, required)
     strategy:
@@ -934,16 +955,36 @@ jobs:
             target/${{ matrix.target }}/release/bundle/array-installation.json
           if-no-files-found: error
 
-  # Draft assembly waits for every publicly advertised platform.
+  # Reuse the actual installer acceptance, including installed executable hashes,
+  # founder/message continuity, and native backend/WebSocket operation.
+  accept-windows:
+    if: inputs.windows_only == 'true'
+    needs: [preflight, build-windows]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-windows-acceptance.yml
+    with:
+      candidate_run: ${{ format('{0}', github.run_id) }}
+      subject_commit: ${{ github.sha }}
+
+  # Full releases retain the complete advertised platform matrix. An explicitly
+  # selected Windows release has its own manifest and does not move latest.json.
   release:
-    needs: [build-linux, build-windows, build-macos, build-server, build-image]
+    needs: [preflight, build-linux, build-windows, build-macos, build-server, build-image, accept-windows]
     runs-on: ubuntu-latest
     # A tag publishes; a dispatch with dry_run proves the pipeline without one.
     # Before this, the only way to find out whether the release job worked was
     # to push a tag — which is the one action you cannot take back.
     if: >-
-      startsWith(github.ref, 'refs/tags/') ||
-      (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')
+      always() && needs.preflight.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      ((inputs.windows_only == 'true' && needs.accept-windows.result == 'success') ||
+       (inputs.windows_only != 'true' && needs.build-linux.result == 'success' &&
+        needs.build-macos.result == 'success' && needs.build-server.result == 'success' &&
+        needs.build-image.result == 'success')) &&
+      (startsWith(github.ref, 'refs/tags/') ||
+       (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true'))
     permissions:
       contents: write
 
@@ -1013,7 +1054,7 @@ jobs:
           tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dry-run-{0}', github.sha) }}"
           node scripts/stage-desktop-release.mjs --artifacts artifacts --output release-assets \
             --version "$version" --tag "$tag" --repository "${{ github.repository }}" \
-            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance provenance --require-array-metadata true
+            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance provenance --require-array-metadata true --windows-only "${{ inputs.windows_only || 'false' }}"
 
       # The release body used to be `generate_release_notes: true` alone — a
       # list of commit subjects — while the hand-written `## [x.y.z]` section of
@@ -1028,6 +1069,12 @@ jobs:
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           python3 scripts/changelog-section.py CHANGELOG.md "${version}" > RELEASE_NOTES.md
+          if [ "${ANNEX_WINDOWS_UNSIGNED_RELEASE}" = "true" ]; then
+            printf '\nWindows installers are unsigned (no Authenticode publisher signature). The owner waived Windows code signing for this release. SHA-256 checksums and Tauri updater signatures authenticate separate release properties; they do not confer OS publisher trust. OS protections remain enabled.\n' >> RELEASE_NOTES.md
+          fi
+          if [ "${{ inputs.windows_only || 'false' }}" = "true" ]; then
+            printf '\nThis release contains Windows x64 only. Existing macOS/Linux downloads and the shared updater feed are unchanged. Publish with make_latest=false.\n' >> RELEASE_NOTES.md
+          fi
           echo "--- release body ---"
           head -30 RELEASE_NOTES.md
 

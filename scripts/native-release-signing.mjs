@@ -9,9 +9,17 @@ function required(env, name) {
   return value;
 }
 
-export function signingEnabled(env) {
+export function signingEnabled(env, platform) {
+  const waiver = env.ANNEX_WINDOWS_UNSIGNED_RELEASE ?? 'false';
+  if (!['true', 'false'].includes(waiver)) throw new Error('Invalid ANNEX_WINDOWS_UNSIGNED_RELEASE');
   const mode = required(env, 'ANNEX_NATIVE_SIGNING');
   if (!['true', 'false'].includes(mode)) throw new Error('Invalid ANNEX_NATIVE_SIGNING');
+  // The owner-authorized Windows release waiver does not waive updater signing,
+  // Apple trust, certificate verification when enabled, or OS protections.
+  if (waiver === 'true' && platform === 'win32') {
+    if (env.ANNEX_UNSIGNED_DRY_RUN === 'true') throw new Error('Windows release waiver requires updater signing');
+    return false;
+  }
   if (mode === 'false' && !(env.GITHUB_EVENT_NAME === 'workflow_dispatch'
       && env.ANNEX_DRY_RUN === 'true' && !env.GITHUB_REF?.startsWith('refs/tags/'))) {
     throw new Error('OS-unsigned packages are allowed only in an explicit branch draft');
@@ -25,7 +33,13 @@ export function signingEnabled(env) {
 export function nativeConfig(platform, env, config = {}) {
   if (!['win32', 'darwin'].includes(platform)) throw new Error('Unsupported signing platform');
   const result = structuredClone(config);
-  if (!signingEnabled(env)) return result;
+  if (!signingEnabled(env, platform)) {
+    if (platform === 'win32' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE === 'true'
+        && (result.bundle?.windows?.certificateThumbprint || result.bundle?.windows?.signCommand)) {
+      throw new Error('Unsigned Windows release conflicts with configured publisher signing');
+    }
+    return result;
+  }
   result.bundle ??= {};
   if (platform === 'win32') {
     required(env, 'WINDOWS_CERTIFICATE');
@@ -62,11 +76,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       preflight: { type: 'boolean' }, platform: { type: 'string' }, config: { type: 'string', default: '{}' },
     } });
     if (values.preflight) {
-      nativeConfig('win32', process.env);
-      nativeConfig('darwin', process.env);
-      console.log(signingEnabled(process.env)
-        ? 'Native publisher signing and notarization credentials are configured; verification remains mandatory.'
-        : 'Explicit OS-unsigned branch draft; production publisher trust is not qualified.');
+      const platforms = values.platform ? [values.platform] : ['win32', 'darwin'];
+      for (const platform of platforms) {
+        nativeConfig(platform, process.env);
+        console.log(`${platform}: ${signingEnabled(process.env, platform)
+          ? 'native publisher signing configured; verification remains mandatory'
+          : 'OS publisher unsigned; updater authentication remains separate'}`);
+      }
     } else {
       console.log(JSON.stringify(nativeConfig(values.platform, process.env, JSON.parse(values.config))));
     }

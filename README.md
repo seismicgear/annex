@@ -97,6 +97,14 @@ single-contributor Groth16 setup with a public beacon and alignment thresholds
 calibrated against a small corpus. Do not interpret a passing build as native
 customer acceptance.
 
+## Deployment cost control
+
+Vercel preview deployments must remain disabled. Do not enable previews, change
+preview settings, or trigger Vercel preview builds for verification. The owner
+prohibits their recurring cost. Verify release branches using the existing
+authorized development environments and included GitHub Actions capacity without
+new paid usage. Production promotion remains a coordinated release operation.
+
 ## For operators and developers
 
 - [Deploy a server](docs/deployment.md): production Compose, standalone Linux

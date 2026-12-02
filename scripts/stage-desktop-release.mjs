@@ -77,7 +77,7 @@ async function digest(file) {
   return hash.digest('hex');
 }
 
-export async function stageRelease({ artifacts, output, version, tag, repository = 'seismicgear/annex', publicKey, unsignedDryRun = false, sourceCommit, publishedAt = new Date().toISOString(), provenance, requireArrayMetadata = false }) {
+export async function stageRelease({ artifacts, output, version, tag, repository = 'seismicgear/annex', publicKey, unsignedDryRun = false, sourceCommit, publishedAt = new Date().toISOString(), provenance, requireArrayMetadata = false, windowsOnly = false }) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('invalid release version');
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error('invalid release repository');
   if (!/^[A-Za-z0-9_.-]+$/.test(tag) || (!tag.startsWith('dry-run-') && tag !== `v${version}`)) throw new Error('release tag and version disagree');
@@ -104,7 +104,7 @@ export async function stageRelease({ artifacts, output, version, tag, repository
     await copyFile(file, join(out, name));
     copied.set(name, file);
   }
-  for (const platform of platforms) {
+  for (const platform of windowsOnly ? platforms.filter(p => p.key === 'windows-x86_64') : platforms) {
     const files = await filesWithin(join(root, platform.group));
     const installer = exactlyOne(files, platform.installer, platform.key);
     await stage(installer, platform.name);
@@ -159,8 +159,8 @@ export async function stageRelease({ artifacts, output, version, tag, repository
       : `zk-${basename(file)}`;
     await stage(file, name);
   }
-  if (!unsignedDryRun) await writeFile(join(out, 'latest.json'), JSON.stringify({ version, notes: `Annex ${version}`, pub_date: publishedAt, platforms: updates }, null, 2) + '\n');
-  await writeFile(join(out, 'downloads.json'), JSON.stringify({ version, tag, sourceCommit, unsignedDryRun, platforms: downloads }, null, 2) + '\n');
+  if (!unsignedDryRun && !windowsOnly) await writeFile(join(out, 'latest.json'), JSON.stringify({ version, notes: `Annex ${version}`, pub_date: publishedAt, platforms: updates }, null, 2) + '\n');
+  await writeFile(join(out, 'downloads.json'), JSON.stringify({ version, tag, sourceCommit, unsignedDryRun, releaseScope: windowsOnly ? 'windows' : 'all', platforms: downloads }, null, 2) + '\n');
   const sums = [];
   for (const name of (await readdir(out)).sort()) sums.push(`${await digest(join(out, name))}  ${name}`);
   await writeFile(join(out, 'SHA256SUMS'), sums.join('\n') + '\n');
@@ -174,7 +174,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     args[process.argv[i].slice(2)] = process.argv[i + 1];
   }
   try {
-    const result = await stageRelease({ artifacts: args.artifacts ?? 'artifacts', output: args.output ?? 'release-assets', version: args.version, tag: args.tag, repository: args.repository, publicKey: process.env.TAURI_SIGNING_PUBLIC_KEY, sourceCommit: args.commit ?? process.env.GITHUB_SHA, unsignedDryRun: args['unsigned-dry-run'] === 'true', provenance: args.provenance, requireArrayMetadata: args['require-array-metadata'] === 'true' });
+    const result = await stageRelease({ artifacts: args.artifacts ?? 'artifacts', output: args.output ?? 'release-assets', version: args.version, tag: args.tag, repository: args.repository, publicKey: process.env.TAURI_SIGNING_PUBLIC_KEY, sourceCommit: args.commit ?? process.env.GITHUB_SHA, unsignedDryRun: args['unsigned-dry-run'] === 'true', provenance: args.provenance, requireArrayMetadata: args['require-array-metadata'] === 'true', windowsOnly: args['windows-only'] === 'true' });
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
     console.error(`Release staging refused: ${error.message}`);

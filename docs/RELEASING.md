@@ -4,6 +4,65 @@ This is the operator runbook. `docs/refactor/release-gates.md` lists the gates;
 this says what to do with them, in order, and names the two things only a human
 can do.
 
+## Deployment cost control
+
+Vercel preview deployments are prohibited. Keep previews disabled; do not alter
+preview settings or trigger preview builds. Validate release branches in the
+existing authorized development environments or included GitHub Actions capacity
+without introducing paid usage. This restriction is permanent until the owner
+explicitly changes it. It does not block coordinated production deployment.
+
+## Windows release without Azure signing
+
+The owner waived Windows Authenticode signing for the current release.
+Azure/Microsoft Artifact Signing availability is not a prerequisite. Keep
+operating-system protections enabled and label the distributed installer
+**unsigned**. Tauri updater signatures remain mandatory and are not OS trust.
+
+Use the existing `release-desktop.yml` workflow from the reviewed release branch
+with these explicit inputs:
+
+```json
+{
+  "dry_run": "true",
+  "unsigned_dry_run": "false",
+  "native_signing": "false",
+  "windows_only": "true",
+  "windows_unsigned_release": "true"
+}
+```
+
+This runs the source/version, production ZK, dependency, resource and packaging
+checks, builds both Windows installers, and invokes the existing actual native
+install/upgrade/recovery workflow. The native receipt binds installer and
+installed executable hashes, founder identity/message continuity, live embedded
+backend startup and WebSocket connectivity. The workflow stages a draft only
+after those checks succeed. It never enables a Vercel preview.
+
+The Windows-only manifest states its scope and deliberately contains no
+`latest.json`. Publish the verified draft with `make_latest=false` so other
+platforms keep their existing update route. Before publishing, reassemble
+`downloads.json` and `SHA256SUMS` for the final `v<version>` tag from the same
+verified installer bytes; do not relabel source commits or rebuild against a
+different commit. Pin the website's Windows links to that exact release while
+preserving the existing macOS/Linux links. Confirm anonymous download hashes and
+retain the final release ID, source SHA and native acceptance run.
+
+The signing implementation is retained. A future publisher-signed build uses
+`windows_unsigned_release=false` and `native_signing=true` with the approved
+certificate, expected thumbprint and HTTPS timestamp service. The waiver is
+Windows-only; it cannot waive Apple signing, updater authentication, production
+resources, or installer validation.
+
+The distinct managed Array path retains its existing publisher policy. Do not
+misrepresent an unsigned standalone package as satisfying Array's publisher pin.
+
+Applicable changed boundaries: KQRS-I-03 traceable delivery, Q-10 key custody,
+G-06 explicit owner-authorized signing transition, and V-01/V-02 exact evidence.
+The Windows publisher-signature property is intentionally absent and must not be
+reported as verified. The exit from this transition is a later signed release
+with verified publisher identity and installer acceptance.
+
 ## Published baseline
 
 v0.1.0 and the macOS packaging correction v0.1.1 were published on October 15,
