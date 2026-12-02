@@ -39,12 +39,12 @@ wire-negotiation tests remain mandatory.
 
 ## webrtc-util 0.9.0
 
-The only change to this published crate is in its normalized Unix manifest:
-nix 0.26 keeps `net` enabled and disables default features. Its unchanged Unix
+The normalized Unix manifest keeps nix 0.26 `net` enabled and disables
+default features. Its unchanged Unix
 interface code uses `getifaddrs`, `AddressFamily`, `SockaddrLike` and
 `SockaddrStorage`; nix's `net` feature includes `socket` and `memoffset` for those
 APIs. The unused default `aio` feature was the path to the unmaintained pin-utils
-crate. Windows dependencies and implementation are unchanged.
+crate. Windows dependencies remain unchanged.
 
 The full archive and every original source file are pinned by the existing
 reconstruction gate. Both active Cargo workspaces patch webrtc-util to this exact
@@ -52,6 +52,23 @@ source. Full resolved-graph verification requires the Unix network features and
 rejects AIO and pin-utils. The upstream `Cargo.toml.orig` remains unchanged.
 
 API reference: https://docs.rs/crate/nix/0.26.4/features
+
+The Windows adapter decoder also preserves the network-order octets in
+`IN6_ADDR.u.Byte`. Its old native-endian `u.Word` conversion reversed each IPv6
+segment on Windows: actual installed-app logs showed `::100` instead of `::1`
+and `80fe::` instead of `fe80::`, causing invalid-address UDP bind failures.
+This is corrected at the address decoder; IPv6 and diagnostic logging stay enabled.
+
+Windows ABI reference:
+https://learn.microsoft.com/en-us/windows/win32/api/in6addr/ns-in6addr-in6_addr
+
+After the native Windows build, run
+`node scripts/verify-windows-ipv6-adapters.mjs release` (or `debug` for CI).
+The harness compiles the actual vendored Windows adapter module against the
+Cargo-locked winapi and bitflags libraries, then exercises loopback, link-local,
+global and IPv4-mapped addresses and preserves the interface scope ID. Its
+receipt binds source, harness and linked-library hashes. Source reconstruction
+alone does not establish that this native test or installed-app operation passed.
 
 Advisory: https://rustsec.org/advisories/RUSTSEC-2026-0441.html
 
