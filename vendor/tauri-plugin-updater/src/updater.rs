@@ -1143,6 +1143,8 @@ impl Update {
 
         let archive = std::io::Cursor::new(bytes);
         let mut extractor = zip::ZipArchive::new(archive)?;
+        // Reject local/central header disagreement before writing any installer bytes.
+        extractor.validate_header_consistency()?;
         extractor.extract(&temp_dir)?;
 
         let paths = std::fs::read_dir(&temp_dir)?;

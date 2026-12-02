@@ -134,7 +134,7 @@ default-features = false
 package = "webrtc-util"
 
 [dependencies.x25519-dalek]
-version = "2"
+version = "3"
 features = ["static_secrets"]
 
 [dependencies.x509-parser]

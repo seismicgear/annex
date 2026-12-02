@@ -57,7 +57,10 @@ fn elliptic_curve_keypair(curve: NamedCurve) -> Result<NamedCurveKeypair> {
             )
         }
         NamedCurve::X25519 => {
-            let secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let mut secret_bytes = [0u8; 32];
+            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut secret_bytes)
+                .map_err(|error| Error::Other(format!("X25519 key generation failed: {error}")))?;
+            let secret_key = x25519_dalek::StaticSecret::from(secret_bytes);
             let public_key = x25519_dalek::PublicKey::from(&secret_key);
             (
                 public_key.as_bytes().to_vec(),
