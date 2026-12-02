@@ -14,13 +14,13 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 if (process.env.GITHUB_REPOSITORY !== repository ||
     process.env.GITHUB_REF !== 'refs/heads/release/tooling-custody' ||
     !/^[a-f0-9]{40}$/.test(process.env.GITHUB_SHA ?? '') ||
-    process.env.GITHUB_EVENT_NAME !== 'push') throw new Error('Unexpected custody source event');
+    process.env.GITHUB_EVENT_NAME !== 'push' || !process.env.GH_TOKEN) throw new Error('Unexpected custody source event');
 const intent = JSON.parse(await fs.readFile('.github/release-requests/linux-bundler-custody.json', 'utf8'));
 if (JSON.stringify(intent) !== JSON.stringify({
   schemaVersion: 1, id: 'linuxdeploy-appimage-20261201', upstreamAsset: assetId, sha256: digest,
 })) throw new Error('Custody request differs from reviewed dependency');
 const api = async url => {
-  const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30000) });
+  const response = await fetch(url, { headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + process.env.GH_TOKEN }, redirect: 'error', signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw new Error('Upstream metadata HTTP ' + response.status);
   return response.json();
 };
