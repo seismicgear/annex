@@ -1,0 +1,33 @@
+name: Preserve reviewed Linux bundler dependency
+on:
+  push:
+    branches: [release/tooling-custody]
+    paths: [.github/release-requests/linux-bundler-custody.json]
+permissions:
+  contents: write
+concurrency:
+  group: linux-bundler-custody
+  cancel-in-progress: false
+jobs:
+  preserve:
+    if: github.repository == 'seismicgear/annex'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Verify upstream bytes and preserve exact dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/preserve-linux-bundler.mjs
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: linux-bundler-custody
+          path: ${{ runner.temp }}/annex-tool-custody/provenance.json
+          if-no-files-found: warn
+          retention-days: 90

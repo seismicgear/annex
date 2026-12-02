@@ -29,6 +29,27 @@ export async function hashFile(file) {
   for await (const bytes of createReadStream(file)) hash.update(bytes);
   return { size: stat.size, sha256: hash.digest('hex') };
 }
+
+function approvedWindowsWaiver(policy) {
+  const products = policy?.unsignedWindowsProducts;
+  return Array.isArray(products) && products.length > 0 && products.length <= 2 &&
+    new Set(products).size === products.length && products.every(value => ['array', 'annex'].includes(value)) &&
+    products.includes('annex');
+}
+function unsignedRecord(value) {
+  return value && Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value).length === 3 && Object.keys(value).every(key => ['schemaVersion', 'state', 'reason'].includes(key)) &&
+    value.schemaVersion === 1 && value.state === 'unsigned' && value.reason === 'owner-waived';
+}
+export async function windowsSignatureStatus(file) {
+  check(process.platform === 'win32', 'Windows trust inventory requires the actual Windows host');
+  const literal = "'" + path.resolve(file).replaceAll("'", "''") + "'";
+  const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '$signature = Get-AuthenticodeSignature -LiteralPath ' + literal + '; $signature.Status.ToString()'],
+    { windowsHide: true, timeout: 30_000, maxBuffer: 1024 * 1024 });
+  return stdout.trim();
+}
+
 async function filesWithin(directory) {
   const files = [];
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -56,6 +77,8 @@ export function validateInventory(inventory, { sourceCommit, releaseVersion } = 
     check(Number.isSafeInteger(entry.size) && entry.size > 0 && entry.size <= 16 * 1024 ** 3, 'Invalid native installer size');
     check(/^[a-f0-9]{64}$/.test(entry.sha256) && /^[a-f0-9]{64}$/.test(entry.executableSha256), 'Invalid native installer digest');
     if (target.kind === 'appimage') check(entry.sha256 === entry.executableSha256, 'AppImage must be its own installed executable');
+    if (entry.codeSigning !== undefined) check(inventory.platform === 'win32' && unsignedRecord(entry.codeSigning) &&
+      entry.nativeSigningObservation?.authenticodeStatus === 'NotSigned', 'Unsigned inventory requires the actual Windows NotSigned observation');
   }
   return inventory;
 }
@@ -66,8 +89,9 @@ export async function packagedExecutableDigest(file, kind) {
   return JSON.parse(stdout);
 }
 export async function captureInventory({ bundle, platform, arch, releaseVersion, sourceCommit,
-  readPackagedExecutable = packagedExecutableDigest }) {
+  readPackagedExecutable = packagedExecutableDigest, windowsUnsignedRelease = false, inspectWindowsSignature = windowsSignatureStatus }) {
   version(releaseVersion); commit(sourceCommit);
+  check(typeof windowsUnsignedRelease === 'boolean' && (!windowsUnsignedRelease || platform === 'win32'), 'Windows waiver requires a Windows inventory');
   const targets = TARGETS.filter(t => t.platform === platform && t.arch === arch);
   check(targets.length, 'Unsupported Annex platform or architecture');
   const files = await filesWithin(bundle);
@@ -82,8 +106,15 @@ export async function captureInventory({ bundle, platform, arch, releaseVersion,
     const installed = target.kind === 'appimage' ? digest : await readPackagedExecutable(matches[0], target.kind);
     check(/^[a-f0-9]{64}$/.test(installed?.sha256) && Number.isSafeInteger(installed?.size) && installed.size > 0,
       'Invalid packaged executable digest');
+    let nativeSigning = {};
+    if (windowsUnsignedRelease) {
+      const status = await inspectWindowsSignature(matches[0]);
+      check(status === 'NotSigned', 'Waived Windows installer must actually be NotSigned');
+      nativeSigning = { codeSigning: { schemaVersion: 1, state: 'unsigned', reason: 'owner-waived' },
+        nativeSigningObservation: { authenticodeStatus: status } };
+    }
     artifacts.push({ kind: target.kind, name: target.name, ...digest, executable: target.executable,
-      executableSha256: installed.sha256 });
+      executableSha256: installed.sha256, ...nativeSigning });
   }
   return validateInventory({ schemaVersion: 1, product: 'annex', nativeId: 'com.annex.desktop',
     version: releaseVersion, sourceCommit, platform, arch, artifacts });
@@ -103,9 +134,10 @@ export async function createEnvelopes({ inventory, releaseDirectory, baseUrl, se
   check(base.protocol === 'https:' && !base.username && !base.password && !base.hash && !base.search &&
     (!base.port || base.port === '443') && policy.allowedArtifactHosts.includes(base.hostname), 'Release base URL is not approved');
   check(!base.pathname.split('/').some(segment => /^dry-run-/i.test(segment)), 'Draft URLs cannot be signed as stable Array releases');
-  // Native publisher verification remains mandatory in Array's existing adapter.
+  // The protected Windows waiver changes publisher trust only; KI envelope and hash checks remain mandatory.
+  const windowsWaived = inventory.platform === 'win32' && approvedWindowsWaiver(policy);
   const publisher = policy.productPublishers?.annex;
-  if (inventory.platform === 'win32') check(/^[a-fA-F0-9]{40}$/.test(publisher?.thumbprint || ''), 'Annex Authenticode publisher pin is required');
+  if (inventory.platform === 'win32' && !windowsWaived) check(/^[a-fA-F0-9]{40}$/.test(publisher?.thumbprint || ''), 'Annex Authenticode publisher pin is required');
   if (inventory.platform === 'darwin') check(/^[A-Z0-9]{10}$/.test(publisher?.teamId || ''), 'Annex Apple Team ID pin is required');
   const key = createPrivateKey(privateKey);
   check(key.asymmetricKeyType === 'ed25519', 'Array releases require an Ed25519 private key');
@@ -120,17 +152,21 @@ export async function createEnvelopes({ inventory, releaseDirectory, baseUrl, se
   check(entries.length === 1, 'Choose one supported installer kind for this release stream');
   const envelopes = [];
   for (const entry of entries) {
+    if (windowsWaived) check(unsignedRecord(entry.codeSigning) && entry.nativeSigningObservation?.authenticodeStatus === 'NotSigned',
+      'Owner-waived envelope requires actual unsigned Windows inventory');
+    else check(entry.codeSigning === undefined, 'Unsigned Windows inventory requires the protected policy waiver');
     const actual = await hashFile(path.join(releaseDirectory, entry.name));
     check(actual.sha256 === entry.sha256 && actual.size === entry.size, `Release bytes differ from installation inventory: ${entry.name}`);
     const payload = { schemaVersion: 1, product: 'annex', version: inventory.version, sequence, channel: 'stable',
-      platform: inventory.platform, arch: inventory.arch, minArrayVersion: '0.1.0', publishedAt, expiresAt,
+      platform: inventory.platform, arch: inventory.arch, minArrayVersion: windowsWaived ? '0.1.1' : '0.1.0', publishedAt, expiresAt,
       ...(inventory.platform === 'win32' ? { minOSVersion: '10.0.0' } : inventory.platform === 'darwin' ? { minOSVersion: '20.0.0' } : {}),
       artifact: { kind: entry.kind, url: new URL(entry.name, base.href.replace(/\/?$/, '/')).href,
-        size: entry.size, sha256: entry.sha256, executable: entry.executable, executableSha256: entry.executableSha256 } };
+        size: entry.size, sha256: entry.sha256, executable: entry.executable, executableSha256: entry.executableSha256,
+        ...(windowsWaived ? { codeSigning: entry.codeSigning } : {}) } };
     const bytes = Buffer.from(JSON.stringify(payload));
     const envelope = { schemaVersion: 1, keyId, payload: bytes.toString('base64'), signature: sign(null, bytes, key).toString('base64') };
     verifyRelease(envelope, { keys: policy.keys, hosts: policy.allowedArtifactHosts, product: 'annex',
-      platform: inventory.platform, arch: inventory.arch, channel: 'stable', now, runtimeOSVersion: null });
+      platform: inventory.platform, arch: inventory.arch, channel: 'stable', now, runtimeOSVersion: null, arrayVersion: windowsWaived ? '0.1.1' : '0.1.0' });
     envelopes.push({ name: `${entry.name}.envelope.json`, envelope });
   }
   return envelopes;
@@ -143,8 +179,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       'inventory', 'release-directory', 'base-url', 'sequence', 'published-at', 'expires-at', 'policy', 'kind',
     ].map(name => [name, { type: 'string' }])) });
     if (args.mode === 'capture') {
+      const waiver = process.env.ANNEX_WINDOWS_UNSIGNED_RELEASE ?? 'false';
+      check(['true', 'false'].includes(waiver), 'Invalid Windows signing waiver value');
       const inventory = await captureInventory({ bundle: args.bundle,
-        platform: args.platform, arch: args.arch, releaseVersion: args.version, sourceCommit: args.commit });
+        platform: args.platform, arch: args.arch, releaseVersion: args.version, sourceCommit: args.commit,
+        windowsUnsignedRelease: args.platform === 'win32' && waiver === 'true' });
       await fs.writeFile(args.out, JSON.stringify(inventory, null, 2) + '\n', { flag: 'wx' });
       console.log(`Recorded ${inventory.artifacts.length} actual Annex installers for ${inventory.platform}-${inventory.arch}.`);
     } else if (args.mode === 'sign') {

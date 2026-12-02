@@ -129,3 +129,44 @@ test('fails closed without production authority and native publisher pins', asyn
   const key = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
   await assert.rejects(createEnvelopes({ ...f.options, privateKey: key }), /differs from approved/);
 });
+
+test('waived Windows capture records real trust observations and binds unsigned evidence into the KI envelope', async t => {
+  const f = await fixture(t);
+  const inspected = [];
+  const inventory = await captureInventory({bundle:f.bundle,platform:'win32',arch:'x64',releaseVersion:'0.1.3',
+    sourceCommit,readPackagedExecutable:f.readPackagedExecutable,windowsUnsignedRelease:true,
+    inspectWindowsSignature:async file=>{inspected.push(path.basename(file));return 'NotSigned';}});
+  assert.deepEqual(inspected,['Annex_0.1.3_x64-setup.exe','Annex_0.1.3_x64_en-US.msi']);
+  for (const entry of inventory.artifacts) {
+    assert.deepEqual(entry.codeSigning,{schemaVersion:1,state:'unsigned',reason:'owner-waived'});
+    assert.deepEqual(entry.nativeSigningObservation,{authenticodeStatus:'NotSigned'});
+  }
+  const policy={...f.options.policy,unsignedWindowsProducts:['array','annex'],productPublishers:{}};
+  const [{envelope}]=await createEnvelopes({...f.options,inventory,policy});
+  const release=consumer(f,envelope,{arrayVersion:'0.1.1'});
+  assert.deepEqual(release.artifact.codeSigning,{schemaVersion:1,state:'unsigned',reason:'owner-waived'});
+  assert.equal(release.minArrayVersion,'0.1.1');
+  assert.equal(release.artifact.sha256,inventory.artifacts[0].sha256);
+  assert.equal(release.artifact.executableSha256,inventory.artifacts[0].executableSha256);
+  assert.throws(()=>consumer(f,envelope,{arrayVersion:'0.1.0'}));
+  const changed={...envelope,payload:Buffer.from(Buffer.from(envelope.payload,'base64').toString().replace('owner-waived','internal-build')).toString('base64')};
+  assert.throws(()=>consumer(f,changed,{arrayVersion:'0.1.1'}),{code:'BAD_SIGNATURE'});
+  await assert.rejects(createEnvelopes({...f.options,inventory}),/protected policy waiver/);
+});
+
+test('unsigned publication refuses absent observations, malformed waiver scope and contradictory Windows trust', async t => {
+  const f=await fixture(t),policy={...f.options.policy,unsignedWindowsProducts:['annex'],productPublishers:{}};
+  await assert.rejects(createEnvelopes({...f.options,policy}),/actual unsigned Windows inventory/);
+  for (const status of ['Valid','UnknownError','HashMismatch']) {
+    await assert.rejects(captureInventory({bundle:f.bundle,platform:'win32',arch:'x64',releaseVersion:'0.1.3',
+      sourceCommit,readPackagedExecutable:f.readPackagedExecutable,windowsUnsignedRelease:true,
+      inspectWindowsSignature:async()=>status}),/actually be NotSigned/);
+  }
+  for(const products of [['array'],['annex','annex'],['annex','other'],'annex']) {
+    await assert.rejects(createEnvelopes({...f.options,policy:{...policy,unsignedWindowsProducts:products}}),/Authenticode/);
+  }
+  const changed=structuredClone(f.inventory);
+  changed.artifacts[0].codeSigning={schemaVersion:1,state:'unsigned',reason:'owner-waived',provider:'pretend'};
+  changed.artifacts[0].nativeSigningObservation={authenticodeStatus:'NotSigned'};
+  assert.throws(()=>validateInventory(changed),/actual Windows NotSigned observation/);
+});
