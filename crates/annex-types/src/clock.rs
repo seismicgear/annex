@@ -220,8 +220,8 @@ impl Timestamp {
             Precision::Seconds => {}
             Precision::Millis => out.push_str(&format!(".{:03}", nanos / 1_000_000)),
             Precision::Auto if nanos == 0 => {}
-            Precision::Auto if nanos % 1_000_000 == 0 => out.push_str(&format!(".{:03}", nanos / 1_000_000)),
-            Precision::Auto if nanos % 1_000 == 0 => out.push_str(&format!(".{:06}", nanos / 1_000)),
+            Precision::Auto if nanos.is_multiple_of(1_000_000) => out.push_str(&format!(".{:03}", nanos / 1_000_000)),
+            Precision::Auto if nanos.is_multiple_of(1_000) => out.push_str(&format!(".{:06}", nanos / 1_000)),
             Precision::Auto => out.push_str(&format!(".{nanos:09}")),
         }
         out.push_str(if zulu { "Z" } else { "+00:00" });
@@ -252,7 +252,7 @@ pub fn checked_hours_seconds(hours: i64) -> Option<i64> {
     hours.checked_mul(3_600_000).map(|milliseconds| milliseconds / 1_000)
 }
 
-fn literal<'a>(input: &mut &'a str, expected: &str) -> Result<(), TimestampError> {
+fn literal(input: &mut &str, expected: &str) -> Result<(), TimestampError> {
     if input.len() < expected.len() { return Err(TimestampError::TooShort); }
     *input = input.strip_prefix(expected).ok_or(TimestampError::Invalid)?;
     Ok(())

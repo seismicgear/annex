@@ -9,13 +9,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
-const apiUrl = 'https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/320198486';
+const apiUrl = 'https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.6/cargo-deny-0.18.6-x86_64-unknown-linux-musl.tar.gz';
 const archiveName = 'cargo-deny-0.18.6-x86_64-unknown-linux-musl';
 const archiveSha256 = 'a9c3db6db22288045ad8407bd0febbb13c6339b3d948d666ae8ef634fb3f3853';
 const sourceFile = new URL('../check-dependency-security.sh', import.meta.url);
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
-test('the dependency gate verifies API archive bytes before extraction and execution', async t => {
+test('the dependency gate verifies release archive bytes before extraction and execution', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'annex-dependency-download-'));
   const servers = [];
   t.after(async () => {
@@ -143,10 +143,24 @@ fi
     const downloadedArchive = curlArgs.at(-1);
     assert.equal(path.basename(downloadedArchive), `${archiveName}.tar.gz`);
     assert.equal(path.dirname(path.dirname(downloadedArchive)), temporary);
-    assert.deepEqual(curlArgs, ['--fail', '--location', '--retry', '3', '--max-time', '120',
+    assert.deepEqual(curlArgs, ['--fail', '--location', '--retry', '3', '--max-time', '120', '--proto', '=https', '--proto-redir', '=https',
       '--header', 'Accept: application/octet-stream', localUrl, '--output', downloadedArchive]);
     assert.equal(calls.filter(c => c === 'curl').length, 1, 'curl owns its unchanged retry budget');
-    assert.equal(calls.filter(c => c.startsWith('cargo:')).length, 5);
+    const expectedCargoCalls = [
+      'cargo:metadata --locked --all-features --format-version 1',
+      'cargo:test --locked --manifest-path scripts/dtls-regressions/Cargo.toml --lib supported_group_regression',
+      'cargo:test --locked --release --manifest-path scripts/security-regressions/Cargo.toml',
+      'cargo:test --locked --release --manifest-path scripts/updater-archive-regressions/Cargo.toml',
+      'cargo:test --locked --release --manifest-path scripts/single-instance-regressions/Cargo.toml',
+    ];
+    if (!downloadFails && !verificationFails && auditExit === 0) {
+      expectedCargoCalls.push('cargo:install --locked cargo-audit --version 0.22.2', 'cargo:audit --file Cargo.lock');
+    }
+    assert.deepEqual(calls.filter(c => c.startsWith('cargo:')), expectedCargoCalls);
+    if (expectedCargoCalls.length === 7) {
+      assert.ok(calls.indexOf(expectedCargoCalls[5]) > calls.findIndex(c => c.startsWith('deny:--all-features')),
+        'the complete lockfile audit must run after the feature-graph audit succeeds');
+    }
     assert.equal(calls.filter(c => c.startsWith('node:')).length, 3);
     assert.equal(calls.filter(c => c === 'dbus').length, 1);
     const transportCalls = calls.filter(c => c === 'curl' || c === 'hash' || c === 'tar' || c.startsWith('deny:'));
