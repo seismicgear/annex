@@ -15,7 +15,10 @@ rusqlite = { workspace = true }
 # Event-log hash chain (introduced in migration 038).
 sha2 = { workspace = true }
 # Per-event Ed25519 signatures over the hash chain (ADR-0013 follow-up).
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# Ed25519 3 uses the current OS RNG traits; keep other rand 0.8 callers unchanged.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+rand_core_10 = { package = "rand_core", version = "0.10" }
 hex = "0.4"
 
 [dev-dependencies]

@@ -20,7 +20,7 @@ use tower::ServiceExt;
 
 /// Generates a remote signing key and returns both the key and the hex-encoded public key.
 fn generate_remote_key() -> (SigningKey, String) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let pub_hex = hex::encode(key.verifying_key().as_bytes());
     (key, pub_hex)
 }
@@ -69,7 +69,7 @@ async fn setup_app() -> (axum::Router, annex_db::DbPool, SigningKey) {
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
@@ -229,7 +229,7 @@ async fn test_federation_handshake_unknown_instance() {
 fn the_re_handshake_body_deserializes_as_a_handshake_request() {
     use annex_server::api_federation::HandshakeRequest;
 
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let handshake = VrpFederationHandshake {
         anchor_snapshot: VrpAnchorSnapshot::new(&["be kind".to_string()], &["no spam".to_string()])
             .unwrap(),

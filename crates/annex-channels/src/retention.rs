@@ -14,7 +14,7 @@ use crate::error::ChannelError;
 
 /// Maximum number of messages to delete in a single retention sweep.
 /// Prevents long-running write transactions from blocking readers.
-const RETENTION_BATCH_LIMIT: usize = 5_000;
+const RETENTION_BATCH_LIMIT: i64 = 5_000;
 
 /// Deletes messages that have passed their expiration time, up to
 /// [`RETENTION_BATCH_LIMIT`] rows per call. Returns the number of rows deleted.

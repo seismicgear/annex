@@ -225,7 +225,10 @@ pub(crate) const INVITE_EXPIRES_AT_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 /// corruption) silently became a never-expiring invite. The honest behaviour
 /// is "I can't tell when this expired, so reject it" — same wire-shape as a
 /// genuinely-expired invite ("Invalid or expired invite code").
-pub(crate) fn invite_expires_at_is_past(expires_at: &str, now: annex_types::clock::Timestamp) -> bool {
+pub(crate) fn invite_expires_at_is_past(
+    expires_at: &str,
+    now: annex_types::clock::Timestamp,
+) -> bool {
     match annex_types::clock::Timestamp::parse_sqlite(expires_at) {
         Ok(exp_dt) => exp_dt < now,
         Err(_) => {
@@ -978,8 +981,9 @@ mod tests {
     fn invite_expires_at_format_is_what_create_handler_writes() {
         // Round-trip: format the shared UTC timestamp the same way
         // create_invite_handler does, and confirm the helper accepts it.
-        let written = annex_types::clock::Timestamp::from_ymd_hms(2030, 1, 1, 12, 34, 56).unwrap()
-        .to_sqlite();
+        let written = annex_types::clock::Timestamp::from_ymd_hms(2030, 1, 1, 12, 34, 56)
+            .unwrap()
+            .to_sqlite();
         assert_eq!(written, "2030-01-01 12:34:56");
         let now_before = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 0, 0, 0).unwrap();
         assert!(!invite_expires_at_is_past(&written, now_before));

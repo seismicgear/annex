@@ -166,6 +166,8 @@ pub fn prune_inactive_nodes(
     server_id: i64,
     threshold_seconds: u64,
 ) -> Result<Vec<String>, GraphError> {
+    let threshold_seconds = i64::try_from(threshold_seconds)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let mut stmt = conn.prepare(
         "UPDATE graph_nodes
          SET active = 0
@@ -599,6 +601,35 @@ mod tests {
     use annex_db::run_migrations;
     use annex_types::{EdgeKind, NodeType};
     use rusqlite::Connection;
+
+    #[test]
+    fn pruning_rejects_unrepresentable_duration_without_changing_presence() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        ensure_graph_node(&conn, 1, "old-node", NodeType::Human, None).unwrap();
+        conn.execute(
+            "UPDATE graph_nodes SET last_seen_at = '2000-01-01 00:00:00' WHERE pseudonym_id = 'old-node'",
+            [],
+        ).unwrap();
+        assert!(matches!(
+            prune_inactive_nodes(&conn, 1, u64::MAX),
+            Err(GraphError::DatabaseError(
+                rusqlite::Error::ToSqlConversionFailure(_)
+            ))
+        ));
+        let active: bool = conn
+            .query_row(
+                "SELECT active FROM graph_nodes WHERE pseudonym_id = 'old-node'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(active);
+        assert_eq!(
+            prune_inactive_nodes(&conn, 1, 60).unwrap(),
+            vec!["old-node"]
+        );
+    }
 
     #[test]
     fn test_edge_lifecycle() {

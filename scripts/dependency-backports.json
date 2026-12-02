@@ -366,7 +366,7 @@
     },
     {
       "path": "scripts/updater-archive-regressions/Cargo.lock",
-      "sha256": "951c5d9c1c0efcb824e0eacf0b929dc826a383d79e318c662a7370654e358f84"
+      "sha256": "f19e7477d3849fe7946d939d21b1771509fd9396f3e596061fde19d0573b71a4"
     },
     {
       "path": "scripts/updater-archive-regressions/src/lib.rs",
@@ -390,7 +390,7 @@
     },
     {
       "path": "scripts/dtls-regressions/Cargo.lock",
-      "sha256": "a1d9d609af828968541e28f099863db2adbbf9318fb1862c486cb75efae3a52c"
+      "sha256": "6a0695222faf801c7e48efd75090189c12e2c6e4509c7b1668abba69395855f2"
     }
   ]
 }

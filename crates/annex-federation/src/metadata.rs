@@ -228,8 +228,7 @@ mod tests {
     #[test]
     fn ed25519_padded_seal_round_trips_and_hides_length() {
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let vk = sk.verifying_key();
         let short = seal_padded_to(b"v=0", &vk).unwrap();
         let long = seal_padded_to(&[b'y'; 2000], &vk).unwrap();
@@ -241,8 +240,7 @@ mod tests {
     #[test]
     fn tag_for_verifying_key_matches_raw_tag() {
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let vk = sk.verifying_key();
         let raw_pub = x25519_public_from_verifying_key(&vk);
         assert_eq!(rendezvous_tag_for(&vk, 9), rendezvous_tag(&raw_pub, 9));

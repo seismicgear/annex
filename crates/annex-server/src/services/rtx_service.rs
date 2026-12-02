@@ -1284,7 +1284,7 @@ pub(crate) fn enqueue_rtx_bundle_onwards(
         queued += conn.execute(
             "INSERT INTO federation_outbox (peer_instance_id, message_id, envelope_json, envelope_kind, rtx_expires_at_ms)
              VALUES (?1, ?2, ?3, 'rtx', ?4) ON CONFLICT(peer_instance_id, message_id) DO NOTHING",
-            rusqlite::params![peer.instance_id, format!("rtx:{}", bundle.bundle_id), encrypted, expiry],
+            rusqlite::params![peer.instance_id, format!("rtx:{}", bundle.bundle_id), encrypted, expiry.map(annex_db::SqlU64)],
         ).map_err(|e| format!("failed to enqueue RTX relay: {e}"))?;
     }
     Ok(queued)

@@ -80,7 +80,8 @@ async fn test_agent_websocket_behavior() {
         },
     };
 
-    let at_rest_signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let at_rest_signing_key =
+        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let at_rest_cipher =
         annex_server::at_rest::MessageCipher::from_signing_key(&at_rest_signing_key.to_bytes());
     let state = AppState {

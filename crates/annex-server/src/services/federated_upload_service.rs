@@ -3,6 +3,7 @@
 
 use super::{federated_upload_types as wire, federation_repository as peers, upload_service};
 use crate::AppState;
+use annex_db::SqlU64;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -230,7 +231,7 @@ fn local_origin_descriptor(
     );
     let row: Option<Row> = conn.query_row(
         "SELECT channel_id,uploader_pseudonym,size_bytes,ciphertext_sha256,category,encrypted,epoch,key_id,original_filename,content_type FROM uploads WHERE server_id=?1 AND upload_id=?2 AND purpose='chat' AND lifecycle='ready'",
-        params![state.server_id,id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?)),
+        params![state.server_id,id], |r|Ok((r.get(0)?,r.get(1)?,r.get::<_,SqlU64>(2)?.0,r.get(3)?,r.get(4)?,r.get(5)?,r.get::<_,Option<SqlU64>>(6)?.map(|value| value.0),r.get(7)?,r.get(8)?,r.get(9)?)),
     ).optional()?;
     let Some((channel, owner, size, hash, category, encrypted, epoch, key, filename, content_type)) =
         row
@@ -635,7 +636,7 @@ pub fn record_expected(
             return Ok(());
         }
         conn.execute("INSERT INTO federated_upload_origins(server_id,upload_id,authority_identity,channel_id,message_id,accepted_event_seq,accepted_event_hash,accepted_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![state.server_id,d.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,accepted.accepted_event_seq,accepted.accepted_event_hash,serde_json::to_string(accepted)?])?;
+            params![state.server_id,d.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash,serde_json::to_string(accepted)?])?;
         return Ok(());
     }
     let existing: Option<(String,String)> = conn.query_row("SELECT accepted_json,status FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2",params![state.server_id,d.attachment_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
@@ -667,7 +668,7 @@ pub fn record_expected(
                AND f.message_id=?13 AND f.channel_id=?3 AND f.size_bytes=u.size_bytes
                AND f.ciphertext_sha256=u.ciphertext_sha256 AND f.status<>'removed')",
             params![state.server_id,d.attachment_id,accepted.channel_id,author,d.filename(),d.content_type(),
-                d.size_bytes,d.category,!d.is_plaintext(),(!d.is_plaintext()).then_some(d.epoch),
+                SqlU64(d.size_bytes),d.category,!d.is_plaintext(),(!d.is_plaintext()).then_some(SqlU64(d.epoch)),
                 (!d.is_plaintext()).then_some(d.key_id.as_str()),d.ciphertext_sha256,accepted.message_id],
             |row|row.get(0))?;
         let reused: bool = conn.query_row(
@@ -703,14 +704,14 @@ pub fn record_expected(
     // fresh retry's bytes, even when two cleanup drains overlapped earlier.
     let (staging, storage) = replica_paths(&d.attachment_id);
     conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,staging_path,lifecycle) VALUES(?1,?2,?3,?4,?5,?6,'federated_chat',?7,?8,?9,?10,?11,?12,?13,?14,'staging')",
-        params![state.server_id,d.attachment_id,author,d.filename(),d.content_type(),d.size_bytes,accepted.channel_id,d.category,!d.is_plaintext(),
-            (!d.is_plaintext()).then_some(d.epoch),(!d.is_plaintext()).then_some(d.key_id.as_str()),d.ciphertext_sha256,storage,staging])?;
+        params![state.server_id,d.attachment_id,author,d.filename(),d.content_type(),SqlU64(d.size_bytes),accepted.channel_id,d.category,!d.is_plaintext(),
+            (!d.is_plaintext()).then_some(SqlU64(d.epoch)),(!d.is_plaintext()).then_some(d.key_id.as_str()),d.ciphertext_sha256,storage,staging])?;
     conn.execute(
         "INSERT INTO message_uploads(server_id,message_id,upload_id) VALUES(?1,?2,?3)",
         params![state.server_id, accepted.message_id, d.attachment_id],
     )?;
     conn.execute("INSERT INTO federated_upload_transfers(server_id,upload_id,authority_identity,channel_id,message_id,accepted_event_seq,accepted_event_hash,accepted_json,origin_identity,origin_peer_id,origin_public_key,member_pseudonym,device_id,staging_path,storage_path,size_bytes,ciphertext_sha256,prefix_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
-        params![state.server_id,d.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,accepted.accepted_event_seq,accepted.accepted_event_hash,serde_json::to_string(accepted)?,d.origin_identity,origin_peer,key,fetch_member,fetch_device,staging,storage,d.size_bytes,d.ciphertext_sha256,EMPTY_SHA256])?;
+        params![state.server_id,d.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash,serde_json::to_string(accepted)?,d.origin_identity,origin_peer,key,fetch_member,fetch_device,staging,storage,SqlU64(d.size_bytes),d.ciphertext_sha256,EMPTY_SHA256])?;
     Ok(())
 }
 
@@ -749,8 +750,8 @@ pub fn remove_expected(
         if ids.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
-        conn.execute("UPDATE federated_upload_transfers SET status='removed',removed_reason=?3,tombstone_seq=?4,tombstone_hash=?5,lease_token=NULL,lease_expires_at=NULL,updated_at=unixepoch() WHERE server_id=?1 AND upload_id=?2",params![server_id,id,reason,seq,hash])?;
-        conn.execute("UPDATE federated_upload_origins SET removed_reason=?3,tombstone_seq=?4,tombstone_hash=?5 WHERE server_id=?1 AND upload_id=?2",params![server_id,id,reason,seq,hash])?;
+        conn.execute("UPDATE federated_upload_transfers SET status='removed',removed_reason=?3,tombstone_seq=?4,tombstone_hash=?5,lease_token=NULL,lease_expires_at=NULL,updated_at=unixepoch() WHERE server_id=?1 AND upload_id=?2",params![server_id,id,reason,SqlU64(seq),hash])?;
+        conn.execute("UPDATE federated_upload_origins SET removed_reason=?3,tombstone_seq=?4,tombstone_hash=?5 WHERE server_id=?1 AND upload_id=?2",params![server_id,id,reason,SqlU64(seq),hash])?;
         conn.execute("INSERT OR IGNORE INTO upload_deletion_queue(server_id,relative_path) SELECT server_id,staging_path FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2 UNION SELECT server_id,storage_path FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2",params![server_id,id])?;
         conn.execute(
             "DELETE FROM uploads WHERE server_id=?1 AND upload_id=?2",
@@ -794,7 +795,7 @@ fn origin_outcome(
     intent: &ReadIntent,
 ) -> Result<Option<ChunkOutcome>, TransferError> {
     type OriginOutcomeRow = (String, Option<String>, Option<u64>, Option<String>);
-    let row: Option<OriginOutcomeRow> = conn.query_row("SELECT accepted_json,removed_reason,tombstone_seq,tombstone_hash FROM federated_upload_origins WHERE server_id=?1 AND upload_id=?2 AND message_id=?3",params![state.server_id,intent.accepted.descriptor.attachment_id,intent.accepted.message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let row: Option<OriginOutcomeRow> = conn.query_row("SELECT accepted_json,removed_reason,tombstone_seq,tombstone_hash FROM federated_upload_origins WHERE server_id=?1 AND upload_id=?2 AND message_id=?3",params![state.server_id,intent.accepted.descriptor.attachment_id,intent.accepted.message_id],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,Option<SqlU64>>(2)?.map(|value| value.0),r.get(3)?))).optional()?;
     let Some((stored, reason, seq, hash)) = row else {
         // The authority can request bytes immediately after committing an
         // origin-authored message, before that origin has applied its receipt.
@@ -935,7 +936,7 @@ pub async fn serve_chunk(
             &request.requesting_server,
         )?;
         require_origin_binding(&tx, &state, &request.intent)?;
-        let (relative,size,hash):(String,u64,String)=tx.query_row("SELECT storage_path,size_bytes,ciphertext_sha256 FROM uploads WHERE server_id=?1 AND upload_id=?2 AND lifecycle='ready'",params![state.server_id,request.intent.accepted.descriptor.attachment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (relative,size,hash):(String,u64,String)=tx.query_row("SELECT storage_path,size_bytes,ciphertext_sha256 FROM uploads WHERE server_id=?1 AND upload_id=?2 AND lifecycle='ready'",params![state.server_id,request.intent.accepted.descriptor.attachment_id],|r|Ok((r.get(0)?,r.get::<_,SqlU64>(1)?.0,r.get(2)?)))?;
         let d = &request.intent.accepted.descriptor;
         if size != d.size_bytes || hash != d.ciphertext_sha256 {
             return Err(TransferError::Conflict("origin metadata changed".into()));
@@ -1002,7 +1003,7 @@ fn claim(state: &AppState) -> Result<Option<Transfer>, TransferError> {
         u64,
         String,
     );
-    let item: Option<TransferRow> = tx.query_row("SELECT id,accepted_json,origin_peer_id,origin_public_key,member_pseudonym,device_id,staging_path,storage_path,committed_bytes,prefix_sha256 FROM federated_upload_transfers WHERE server_id=?1 AND status IN ('pending','receiving') AND next_retry_at<=?2 AND (lease_expires_at IS NULL OR lease_expires_at<=?2) AND EXISTS(SELECT 1 FROM message_uploads mu JOIN messages m ON m.server_id=mu.server_id AND m.message_id=mu.message_id WHERE mu.server_id=federated_upload_transfers.server_id AND mu.upload_id=federated_upload_transfers.upload_id AND mu.message_id=federated_upload_transfers.message_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now'))) ORDER BY next_retry_at,id LIMIT 1",params![state.server_id,current],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
+    let item: Option<TransferRow> = tx.query_row("SELECT id,accepted_json,origin_peer_id,origin_public_key,member_pseudonym,device_id,staging_path,storage_path,committed_bytes,prefix_sha256 FROM federated_upload_transfers WHERE server_id=?1 AND status IN ('pending','receiving') AND next_retry_at<=?2 AND (lease_expires_at IS NULL OR lease_expires_at<=?2) AND EXISTS(SELECT 1 FROM message_uploads mu JOIN messages m ON m.server_id=mu.server_id AND m.message_id=mu.message_id WHERE mu.server_id=federated_upload_transfers.server_id AND mu.upload_id=federated_upload_transfers.upload_id AND mu.message_id=federated_upload_transfers.message_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now'))) ORDER BY next_retry_at,id LIMIT 1",params![state.server_id,current],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get::<_,SqlU64>(8)?.0,r.get(9)?))).optional()?;
     let Some((
         id,
         accepted,
@@ -1047,7 +1048,7 @@ fn require_live_lease(
         .map_err(|error| TransferError::Forbidden(error.to_string()))?;
     super::e2e_service::require_device(conn, state.server_id, &t.member, &t.device)
         .map_err(|error| TransferError::Forbidden(error.to_string()))?;
-    let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM federated_upload_transfers f JOIN message_uploads mu ON mu.upload_id=f.upload_id AND mu.message_id=f.message_id JOIN messages m ON m.message_id=f.message_id WHERE f.id=?1 AND f.server_id=?2 AND f.status='receiving' AND f.lease_token=?3 AND f.committed_bytes=?4 AND f.prefix_sha256=?5 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')))",params![t.id,state.server_id,t.lease,t.committed,t.prefix_hash],|r|r.get(0))?;
+    let valid:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM federated_upload_transfers f JOIN message_uploads mu ON mu.upload_id=f.upload_id AND mu.message_id=f.message_id JOIN messages m ON m.message_id=f.message_id WHERE f.id=?1 AND f.server_id=?2 AND f.status='receiving' AND f.lease_token=?3 AND f.committed_bytes=?4 AND f.prefix_sha256=?5 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')))",params![t.id,state.server_id,t.lease,SqlU64(t.committed),t.prefix_hash],|r|r.get(0))?;
     if !valid {
         return Err(TransferError::Conflict(
             "attachment transfer was removed, changed, or reclaimed".into(),
@@ -1143,7 +1144,7 @@ fn persist_chunk(state: &AppState, t: &Transfer, bytes: &[u8]) -> Result<(), Tra
             "completed ciphertext hash does not match its accepted descriptor".into(),
         ));
     }
-    tx.execute("UPDATE federated_upload_transfers SET committed_bytes=?2,prefix_sha256=?3,status='pending',attempts=0,last_error=NULL,lease_token=NULL,lease_expires_at=NULL,next_retry_at=?4,updated_at=?4 WHERE id=?1",params![t.id,committed,hash,now()])?;
+    tx.execute("UPDATE federated_upload_transfers SET committed_bytes=?2,prefix_sha256=?3,status='pending',attempts=0,last_error=NULL,lease_token=NULL,lease_expires_at=NULL,next_retry_at=?4,updated_at=?4 WHERE id=?1",params![t.id,SqlU64(committed),hash,now()])?;
     tx.commit()?;
     Ok(())
 }
@@ -1355,8 +1356,8 @@ pub async fn notify_transfer_status(state: Arc<AppState>) -> Result<(), Transfer
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
+                    r.get::<_, SqlU64>(6)?.0,
+                    r.get::<_, SqlU64>(7)?.0,
                 ))
             })?
             .collect::<Result<Vec<Row>, _>>()?;
@@ -1453,8 +1454,8 @@ pub fn list_transfers(
                 status: r.get(4)?,
                 attempts: r.get(5)?,
                 last_error: r.get(6)?,
-                committed_bytes: r.get(7)?,
-                size_bytes: r.get(8)?,
+                committed_bytes: r.get::<_, SqlU64>(7)?.0,
+                size_bytes: r.get::<_, SqlU64>(8)?.0,
                 operation_kind: "attachment",
             })
         })?
@@ -1517,7 +1518,7 @@ fn reader_for_descriptor(
             device,
         )
         .map_err(|error| TransferError::Forbidden(error.to_string()))?;
-        let entitled:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,accepted.channel_id,pseudonym,device,accepted.descriptor.epoch,accepted.descriptor.key_id],|r|r.get(0))?;
+        let entitled:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,accepted.channel_id,pseudonym,device,SqlU64(accepted.descriptor.epoch),accepted.descriptor.key_id],|r|r.get(0))?;
         if !entitled {
             return Err(TransferError::Forbidden(
                 "device has no wrap for the accepted attachment epoch".into(),
@@ -1537,7 +1538,7 @@ fn deferred_attachment(
 ) -> Result<Option<(AcceptedAttachment, String)>, TransferError> {
     let row: Option<(String,String,String,u64,String,String,String)> = conn.query_row(
         "SELECT a.authority_identity,b.channel_id,b.message_id,b.accepted_seq,b.accepted_hash,b.descriptor_json,m.sender_pseudonym FROM channel_authority_attachment_bindings b JOIN channel_authorities a ON a.server_id=b.server_id AND a.channel_id=b.channel_id JOIN messages m ON m.server_id=b.server_id AND m.channel_id=b.channel_id AND m.message_id=b.message_id WHERE b.server_id=?1 AND b.attachment_id=?2 AND b.removed_reason IS NULL AND a.deleted_seq IS NULL AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now'))",
-        params![state.server_id,upload_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+        params![state.server_id,upload_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,SqlU64>(3)?.0,r.get(4)?,r.get(5)?,r.get(6)?)),
     ).optional()?;
     let Some((
         authority_identity,
@@ -1868,7 +1869,7 @@ pub async fn read_origin_for_grant(
     wire::verify_permit(&permit, &intent, &key, now())?;
     reader_for_descriptor(&tx, &state, &accepted, pseudonym, device, token_epoch)?;
     require_origin_binding(&tx, &state, &intent)?;
-    let (stored,size,hash):(String,u64,String)=tx.query_row("SELECT storage_path,size_bytes,ciphertext_sha256 FROM uploads WHERE server_id=?1 AND upload_id=?2 AND lifecycle='ready' AND purpose='chat'",params![state.server_id,upload_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (stored,size,hash):(String,u64,String)=tx.query_row("SELECT storage_path,size_bytes,ciphertext_sha256 FROM uploads WHERE server_id=?1 AND upload_id=?2 AND lifecycle='ready' AND purpose='chat'",params![state.server_id,upload_id],|r|Ok((r.get(0)?,r.get::<_,SqlU64>(1)?.0,r.get(2)?)))?;
     if stored != relative
         || size != accepted.descriptor.size_bytes
         || hash != accepted.descriptor.ciphertext_sha256

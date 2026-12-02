@@ -35,7 +35,6 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -271,7 +270,7 @@ impl Peer {
     fn new(url: &str) -> Self {
         Self {
             url: url.to_string(),
-            key: SigningKey::generate(&mut OsRng),
+            key: SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng)),
         }
     }
     fn pubkey_hex(&self) -> String {
@@ -355,7 +354,9 @@ fn setup(transfer_scope: &str, known_middle: bool, require_chain: bool) -> Env {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(SigningKey::generate(&mut OsRng)),
+        signing_key: Arc::new(SigningKey::generate(&mut rand_core_10::UnwrapErr(
+            getrandom_04::SysRng,
+        ))),
         public_url: Arc::new(RwLock::new(LOCAL_URL.to_string())),
         policy: Arc::new(RwLock::new(policy)),
         rate_limiter: RateLimiter::new(),
@@ -945,7 +946,7 @@ async fn start_onward_peer() -> Onward {
     Onward {
         url: format!("http://{addr}"),
         received,
-        key: SigningKey::generate(&mut OsRng),
+        key: SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng)),
     }
 }
 

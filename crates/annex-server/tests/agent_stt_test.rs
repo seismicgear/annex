@@ -49,7 +49,7 @@ async fn setup_app_with_mock_stt(
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),

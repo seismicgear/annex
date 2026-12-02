@@ -114,7 +114,7 @@ pub(crate) fn require_live(
 ) -> Result<(), String> {
     let expired: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM rtx_retention_tombstones WHERE server_id=?1 AND bundle_id=?2)
         OR EXISTS(SELECT 1 FROM rtx_bundles WHERE server_id=?1 AND bundle_id=?2 AND expires_at_ms IS NOT NULL AND expires_at_ms<=?3)",
-        params![state.server_id,bundle_id,now],|r|r.get(0)).map_err(|e|e.to_string())?;
+        params![state.server_id,bundle_id,annex_db::SqlU64(now)],|r|r.get(0)).map_err(|e|e.to_string())?;
     if expired {
         return Err(
             "RTX bundle has expired; retained replay protection forbids resurrection".into(),
@@ -159,7 +159,7 @@ pub(crate) fn retain(
     let raw = serde_json::to_string(&contract).map_err(|e| e.to_string())?;
     conn.execute("UPDATE rtx_bundles SET contract_json=?3, expires_at_ms=CASE
         WHEN expires_at_ms IS NULL THEN ?4 WHEN ?4 IS NULL THEN expires_at_ms ELSE MIN(expires_at_ms,?4) END
-        WHERE server_id=?1 AND bundle_id=?2",params![state.server_id,bundle.bundle_id,raw,expiry]).map_err(|e|e.to_string())?;
+        WHERE server_id=?1 AND bundle_id=?2",params![state.server_id,bundle.bundle_id,raw,expiry.map(annex_db::SqlU64)]).map_err(|e|e.to_string())?;
     Ok(())
 }
 
@@ -171,7 +171,9 @@ pub(crate) fn erase_expired(conn: &Connection, server_id: i64, now: u64) -> Resu
         let mut stmt=conn.prepare("SELECT bundle_id, signature FROM rtx_bundles
             WHERE server_id=?1 AND expires_at_ms IS NOT NULL AND expires_at_ms<=?2 ORDER BY expires_at_ms LIMIT 500").map_err(|e|e.to_string())?;
         let rows = stmt
-            .query_map(params![server_id, now], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(params![server_id, annex_db::SqlU64(now)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
     };
@@ -181,7 +183,7 @@ pub(crate) fn erase_expired(conn: &Connection, server_id: i64, now: u64) -> Resu
         conn.execute(
             "INSERT INTO rtx_retention_tombstones(server_id,bundle_id,content_digest,expired_at_ms)
             VALUES(?1,?2,?3,?4) ON CONFLICT(server_id,bundle_id) DO NOTHING",
-            params![server_id, id, digest, now],
+            params![server_id, id, digest, annex_db::SqlU64(now)],
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
@@ -212,6 +214,9 @@ pub(crate) fn sweep(state: &AppState) -> Result<usize, String> {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     if let Some(seconds) = current.retention_seconds {
+        let retention_ms = seconds
+            .checked_mul(1000)
+            .ok_or("RTX retention duration exceeds the supported range")?;
         // Signed creation times are already bounded before admission. MIN keeps
         // retained history from gaining time when an operator loosens policy.
         tx.execute(
@@ -220,7 +225,7 @@ pub(crate) fn sweep(state: &AppState) -> Result<usize, String> {
             ELSE MIN(json_extract(contract_json,'$.retention_seconds'),?3) END), expires_at_ms=CASE WHEN expires_at_ms IS NULL
             THEN created_at_ms+?2 ELSE MIN(expires_at_ms,created_at_ms+?2) END
             WHERE server_id=?1",
-            params![state.server_id, seconds * 1000, seconds],
+            params![state.server_id, annex_db::SqlU64(retention_ms), annex_db::SqlU64(seconds)],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -229,7 +234,7 @@ pub(crate) fn sweep(state: &AppState) -> Result<usize, String> {
         ELSE MIN(rtx_expires_at_ms,(SELECT expires_at_ms FROM rtx_bundles b WHERE b.server_id=?1 AND 'rtx:'||b.bundle_id=message_id)) END
         WHERE envelope_kind='rtx' AND EXISTS(SELECT 1 FROM rtx_bundles b WHERE b.server_id=?1 AND 'rtx:'||b.bundle_id=message_id AND b.expires_at_ms IS NOT NULL)",
         [state.server_id]).map_err(|e|e.to_string())?;
-    tx.execute("DELETE FROM federation_outbox WHERE envelope_kind='rtx' AND rtx_expires_at_ms IS NOT NULL AND rtx_expires_at_ms<=?1",[now]).map_err(|e|e.to_string())?;
+    tx.execute("DELETE FROM federation_outbox WHERE envelope_kind='rtx' AND rtx_expires_at_ms IS NOT NULL AND rtx_expires_at_ms<=?1",[annex_db::SqlU64(now)]).map_err(|e|e.to_string())?;
     let count = erase_expired(&tx, state.server_id, now)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(count)

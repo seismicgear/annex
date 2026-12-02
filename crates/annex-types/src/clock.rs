@@ -48,22 +48,45 @@ impl std::error::Error for TimestampError {}
 impl Timestamp {
     pub fn now() -> Self {
         let now = OffsetDateTime::now_utc();
-        Self { seconds: now.unix_timestamp(), nanos: now.nanosecond() }
+        Self {
+            seconds: now.unix_timestamp(),
+            nanos: now.nanosecond(),
+        }
     }
 
-    pub fn from_ymd_hms(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Option<Self> {
+    pub fn from_ymd_hms(
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> Option<Self> {
         Self::from_components(year, month, day, hour, minute, second, 0).ok()
     }
 
     fn from_components(
-        year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, fraction: u32,
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        fraction: u32,
     ) -> Result<Self, TimestampError> {
         if !(MIN_YEAR..=MAX_YEAR).contains(&year) || second > 60 || fraction >= NANOS_PER_SECOND {
             return Err(TimestampError::OutOfRange);
         }
-        let date = Date::from_calendar_date(year, Month::try_from(month).map_err(|_| TimestampError::OutOfRange)?, day)
-            .map_err(|_| TimestampError::OutOfRange)?;
-        let value = date.with_hms(hour, minute, second.min(59)).map_err(|_| TimestampError::OutOfRange)?.assume_utc();
+        let date = Date::from_calendar_date(
+            year,
+            Month::try_from(month).map_err(|_| TimestampError::OutOfRange)?,
+            day,
+        )
+        .map_err(|_| TimestampError::OutOfRange)?;
+        let value = date
+            .with_hms(hour, minute, second.min(59))
+            .map_err(|_| TimestampError::OutOfRange)?
+            .assume_utc();
         Ok(Self {
             seconds: value.unix_timestamp(),
             nanos: fraction + if second == 60 { NANOS_PER_SECOND } else { 0 },
@@ -76,7 +99,9 @@ impl Timestamp {
     /// and arbitrary fractional width are retained. Excess fractional digits
     /// are truncated, never rounded. No leading or trailing input is ignored.
     pub fn parse_rfc3339(value: &str) -> Result<Self, TimestampError> {
-        if value.len() < 19 { return Err(TimestampError::TooShort); }
+        if value.len() < 19 {
+            return Err(TimestampError::TooShort);
+        }
         let mut input = value;
         let year = fixed_number(&mut input, 4)? as i32;
         literal(&mut input, "-")?;
@@ -84,8 +109,12 @@ impl Timestamp {
         literal(&mut input, "-")?;
         let day = fixed_number(&mut input, 2)? as u8;
         // Chrono validates the complete date before consuming the time portion.
-        Date::from_calendar_date(year, Month::try_from(month).map_err(|_| TimestampError::OutOfRange)?, day)
-            .map_err(|_| TimestampError::OutOfRange)?;
+        Date::from_calendar_date(
+            year,
+            Month::try_from(month).map_err(|_| TimestampError::OutOfRange)?,
+            day,
+        )
+        .map_err(|_| TimestampError::OutOfRange)?;
         match input.as_bytes().first() {
             Some(b'T' | b't' | b' ') => input = &input[1..],
             _ => return Err(TimestampError::Invalid),
@@ -105,21 +134,36 @@ impl Timestamp {
             let negative = if let Some(rest) = input.strip_prefix('+') {
                 input = rest;
                 false
-            } else if let Some(rest) = input.strip_prefix('-').or_else(|| input.strip_prefix('−')) {
+            } else if let Some(rest) = input.strip_prefix('-').or_else(|| input.strip_prefix('−'))
+            {
                 input = rest;
                 true
             } else {
-                return Err(if input.is_empty() { TimestampError::TooShort } else { TimestampError::Invalid });
+                return Err(if input.is_empty() {
+                    TimestampError::TooShort
+                } else {
+                    TimestampError::Invalid
+                });
             };
             let hours = fixed_number(&mut input, 2)?;
             literal(&mut input, ":")?;
             let minutes = fixed_number(&mut input, 2)?;
-            if minutes > 59 { return Err(TimestampError::OutOfRange); }
+            if minutes > 59 {
+                return Err(TimestampError::OutOfRange);
+            }
             let seconds = i64::from(hours * 3_600 + minutes * 60);
-            if negative { -seconds } else { seconds }
+            if negative {
+                -seconds
+            } else {
+                seconds
+            }
         };
-        if !input.is_empty() { return Err(TimestampError::Trailing); }
-        if offset_seconds.abs() >= 86_400 { return Err(TimestampError::OutOfRange); }
+        if !input.is_empty() {
+            return Err(TimestampError::Trailing);
+        }
+        if offset_seconds.abs() >= 86_400 {
+            return Err(TimestampError::OutOfRange);
+        }
         // Offset conversion preserves the leap-second marker, unlike duration arithmetic.
         parsed.seconds -= offset_seconds;
         Ok(parsed)
@@ -139,38 +183,62 @@ impl Timestamp {
         let mut input = value.trim_start();
         let negative = input.starts_with('-');
         let signed = negative || input.starts_with('+');
-        if signed { input = &input[1..]; }
+        if signed {
+            input = &input[1..];
+        }
         let year = number(&mut input, if signed { usize::MAX } else { 4 })?;
-        let year = if negative { -i64::from(year) } else { i64::from(year) };
+        let year = if negative {
+            -i64::from(year)
+        } else {
+            i64::from(year)
+        };
         let year = i32::try_from(year).map_err(|_| TimestampError::OutOfRange)?;
         literal(&mut input, "-")?;
         let month = sqlite_number(&mut input)?;
-        if !(1..=12).contains(&month) { return Err(TimestampError::OutOfRange); }
+        if !(1..=12).contains(&month) {
+            return Err(TimestampError::OutOfRange);
+        }
         literal(&mut input, "-")?;
         let day = sqlite_number(&mut input)?;
-        if !(1..=31).contains(&day) { return Err(TimestampError::OutOfRange); }
+        if !(1..=31).contains(&day) {
+            return Err(TimestampError::OutOfRange);
+        }
         let hour = sqlite_number(&mut input)?;
-        if !(0..=23).contains(&hour) { return Err(TimestampError::OutOfRange); }
+        if !(0..=23).contains(&hour) {
+            return Err(TimestampError::OutOfRange);
+        }
         literal(&mut input, ":")?;
         let minute = sqlite_number(&mut input)?;
-        if !(0..=59).contains(&minute) { return Err(TimestampError::OutOfRange); }
+        if !(0..=59).contains(&minute) {
+            return Err(TimestampError::OutOfRange);
+        }
         literal(&mut input, ":")?;
         let second = sqlite_number(&mut input)?;
-        if !(0..=60).contains(&second) { return Err(TimestampError::OutOfRange); }
+        if !(0..=60).contains(&second) {
+            return Err(TimestampError::OutOfRange);
+        }
         let fraction = if fractions { fraction(&mut input)? } else { 0 };
-        if !input.is_empty() { return Err(TimestampError::Trailing); }
+        if !input.is_empty() {
+            return Err(TimestampError::Trailing);
+        }
         Self::from_components(year, month, day, hour, minute, second, fraction)
     }
 
-    pub fn timestamp(self) -> i64 { self.seconds }
+    pub fn timestamp(self) -> i64 {
+        self.seconds
+    }
 
     pub fn timestamp_millis(self) -> i64 {
         self.seconds * 1_000 + i64::from(self.nanos / 1_000_000)
     }
 
-    pub fn timestamp_subsec_nanos(self) -> u32 { self.nanos }
+    pub fn timestamp_subsec_nanos(self) -> u32 {
+        self.nanos
+    }
 
-    pub fn year(self) -> i32 { self.calendar().year() }
+    pub fn year(self) -> i32 {
+        self.calendar().year()
+    }
 
     /// Whole elapsed seconds, truncated toward zero, retaining prior leap-second arithmetic.
     pub fn whole_seconds_since(self, earlier: Self) -> i64 {
@@ -182,8 +250,8 @@ impl Timestamp {
         } else if this_day_second < earlier_day_second && self.nanos >= NANOS_PER_SECOND {
             seconds -= 1;
         }
-        let nanos = i128::from(seconds) * i128::from(NANOS_PER_SECOND)
-            + i128::from(self.nanos) - i128::from(earlier.nanos);
+        let nanos = i128::from(seconds) * i128::from(NANOS_PER_SECOND) + i128::from(self.nanos)
+            - i128::from(earlier.nanos);
         (nanos / i128::from(NANOS_PER_SECOND)) as i64
     }
 
@@ -192,26 +260,40 @@ impl Timestamp {
         let mut nanos = self.nanos;
         if nanos >= NANOS_PER_SECOND && amount != 0 {
             nanos -= NANOS_PER_SECOND;
-            if amount < 0 { seconds = seconds.checked_add(1)?; }
+            if amount < 0 {
+                seconds = seconds.checked_add(1)?;
+            }
         }
         let date = OffsetDateTime::from_unix_timestamp(seconds).ok()?;
-        if !(MIN_YEAR..=MAX_YEAR).contains(&date.year()) { return None; }
+        if !(MIN_YEAR..=MAX_YEAR).contains(&date.year()) {
+            return None;
+        }
         Some(Self { seconds, nanos })
     }
 
-    pub fn to_sqlite(self) -> String { self.date_time(' ') }
+    pub fn to_sqlite(self) -> String {
+        self.date_time(' ')
+    }
 
     /// The existing default UTC RFC3339 spelling, including +00:00 and AutoSi fractions.
-    pub fn to_rfc3339(self) -> String { self.rfc3339(false, Precision::Auto) }
+    pub fn to_rfc3339(self) -> String {
+        self.rfc3339(false, Precision::Auto)
+    }
 
     /// The existing signed-message normalization, including Z and AutoSi fractions.
-    pub fn to_rfc3339_z(self) -> String { self.rfc3339(true, Precision::Auto) }
+    pub fn to_rfc3339_z(self) -> String {
+        self.rfc3339(true, Precision::Auto)
+    }
 
     /// The existing authority-header spelling, always exactly three fractional digits.
-    pub fn to_rfc3339_millis(self) -> String { self.rfc3339(true, Precision::Millis) }
+    pub fn to_rfc3339_millis(self) -> String {
+        self.rfc3339(true, Precision::Millis)
+    }
 
     /// The existing edit/redaction envelope spelling, without fractional seconds.
-    pub fn to_rfc3339_seconds(self) -> String { self.rfc3339(true, Precision::Seconds) }
+    pub fn to_rfc3339_seconds(self) -> String {
+        self.rfc3339(true, Precision::Seconds)
+    }
 
     fn rfc3339(self, zulu: bool, precision: Precision) -> String {
         let mut out = self.date_time('T');
@@ -220,8 +302,12 @@ impl Timestamp {
             Precision::Seconds => {}
             Precision::Millis => out.push_str(&format!(".{:03}", nanos / 1_000_000)),
             Precision::Auto if nanos == 0 => {}
-            Precision::Auto if nanos.is_multiple_of(1_000_000) => out.push_str(&format!(".{:03}", nanos / 1_000_000)),
-            Precision::Auto if nanos.is_multiple_of(1_000) => out.push_str(&format!(".{:06}", nanos / 1_000)),
+            Precision::Auto if nanos.is_multiple_of(1_000_000) => {
+                out.push_str(&format!(".{:03}", nanos / 1_000_000))
+            }
+            Precision::Auto if nanos.is_multiple_of(1_000) => {
+                out.push_str(&format!(".{:06}", nanos / 1_000))
+            }
             Precision::Auto => out.push_str(&format!(".{nanos:09}")),
         }
         out.push_str(if zulu { "Z" } else { "+00:00" });
@@ -236,42 +322,72 @@ impl Timestamp {
             y => format!("{y:04}"),
         };
         let second = u32::from(d.second()) + self.nanos / NANOS_PER_SECOND;
-        format!("{year}-{:02}-{:02}{separator}{:02}:{:02}:{second:02}",
-            d.month() as u8, d.day(), d.hour(), d.minute())
+        format!(
+            "{year}-{:02}-{:02}{separator}{:02}:{:02}:{second:02}",
+            d.month() as u8,
+            d.day(),
+            d.hour(),
+            d.minute()
+        )
     }
 
     fn calendar(self) -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(self.seconds).expect("validated timestamp is within calendar range")
+        OffsetDateTime::from_unix_timestamp(self.seconds)
+            .expect("validated timestamp is within calendar range")
     }
 }
 
-enum Precision { Auto, Millis, Seconds }
+enum Precision {
+    Auto,
+    Millis,
+    Seconds,
+}
 
 /// Preserve the representable whole-hour range of the prior millisecond-based duration.
 pub fn checked_hours_seconds(hours: i64) -> Option<i64> {
-    hours.checked_mul(3_600_000).map(|milliseconds| milliseconds / 1_000)
+    hours
+        .checked_mul(3_600_000)
+        .map(|milliseconds| milliseconds / 1_000)
 }
 
 fn literal(input: &mut &str, expected: &str) -> Result<(), TimestampError> {
-    if input.len() < expected.len() { return Err(TimestampError::TooShort); }
-    *input = input.strip_prefix(expected).ok_or(TimestampError::Invalid)?;
+    if input.len() < expected.len() {
+        return Err(TimestampError::TooShort);
+    }
+    *input = input
+        .strip_prefix(expected)
+        .ok_or(TimestampError::Invalid)?;
     Ok(())
 }
 
 fn number(input: &mut &str, width: usize) -> Result<u32, TimestampError> {
-    let length = input.bytes().take(width).take_while(u8::is_ascii_digit).count();
+    let length = input
+        .bytes()
+        .take(width)
+        .take_while(u8::is_ascii_digit)
+        .count();
     if length == 0 {
-        return Err(if input.is_empty() { TimestampError::TooShort } else { TimestampError::Invalid });
+        return Err(if input.is_empty() {
+            TimestampError::TooShort
+        } else {
+            TimestampError::Invalid
+        });
     }
-    let value = input[..length].parse().map_err(|_| TimestampError::OutOfRange)?;
+    let value = input[..length]
+        .parse()
+        .map_err(|_| TimestampError::OutOfRange)?;
     *input = &input[length..];
     Ok(value)
 }
 
 fn fixed_number(input: &mut &str, width: usize) -> Result<u32, TimestampError> {
-    if input.len() < width { return Err(TimestampError::TooShort); }
+    if input.len() < width {
+        return Err(TimestampError::TooShort);
+    }
     let prefix = input.get(..width).ok_or(TimestampError::Invalid)?;
-    if !prefix.bytes().all(|b| b.is_ascii_digit()) { return Err(TimestampError::Invalid); }
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TimestampError::Invalid);
+    }
     let value = prefix.parse().map_err(|_| TimestampError::OutOfRange)?;
     *input = &input[width..];
     Ok(value)
@@ -283,13 +399,21 @@ fn sqlite_number(input: &mut &str) -> Result<u8, TimestampError> {
 }
 
 fn fraction(input: &mut &str) -> Result<u32, TimestampError> {
-    let Some(rest) = input.strip_prefix('.') else { return Ok(0); };
+    let Some(rest) = input.strip_prefix('.') else {
+        return Ok(0);
+    };
     let length = rest.bytes().take_while(u8::is_ascii_digit).count();
     if length == 0 {
-        return Err(if rest.is_empty() { TimestampError::TooShort } else { TimestampError::Invalid });
+        return Err(if rest.is_empty() {
+            TimestampError::TooShort
+        } else {
+            TimestampError::Invalid
+        });
     }
     let kept = length.min(9);
-    let value: u32 = rest[..kept].parse().map_err(|_| TimestampError::OutOfRange)?;
+    let value: u32 = rest[..kept]
+        .parse()
+        .map_err(|_| TimestampError::OutOfRange)?;
     *input = &rest[length..];
     Ok(value * 10_u32.pow((9 - kept) as u32))
 }

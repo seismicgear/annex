@@ -441,8 +441,7 @@ pub fn check_freshness(
     mode: DeliveryMode,
 ) -> Result<(), FreshnessRejection> {
     let parsed = annex_types::clock::Timestamp::parse_rfc3339(created_at)
-        .map_err(|_| FreshnessRejection::Unparseable)?
-        ;
+        .map_err(|_| FreshnessRejection::Unparseable)?;
     let age = now.whole_seconds_since(parsed);
     if age < -future_skew_seconds {
         return Err(FreshnessRejection::TooFarInFuture);
@@ -461,8 +460,7 @@ pub(crate) fn outbound_message_timestamp(value: &str) -> Result<String, String> 
     let utc = match annex_types::clock::Timestamp::parse_rfc3339(value) {
         Ok(timestamp) => timestamp,
         Err(_) => annex_types::clock::Timestamp::parse_sqlite_fractional(value)
-            .map_err(|_| "message.created_at is not a valid UTC database timestamp".to_string())?
-            ,
+            .map_err(|_| "message.created_at is not a valid UTC database timestamp".to_string())?,
     };
     Ok(utc.to_rfc3339_z())
 }
@@ -1436,7 +1434,7 @@ impl FederationService {
 
                 let origin_time = annex_types::clock::Timestamp::parse_rfc3339(&envelope.created_at)
                     .map_err(|_| FederationError::Forbidden("invalid origin timestamp".into()))?
-                    
+
                     .to_sqlite();
                 let inserted = match create_message_at(&tx, &params, Some(&origin_time)) {
                     Ok(mut msg) => {
@@ -3219,9 +3217,8 @@ mod tests {
         // Generate a signing key, sign one payload, ask the verifier
         // about a different payload. Must reject.
         use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
         let signature = signing_key.sign(b"signed payload");
         let signature_hex = hex::encode(signature.to_bytes());

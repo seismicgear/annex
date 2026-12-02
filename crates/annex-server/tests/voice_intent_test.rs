@@ -113,7 +113,9 @@ with pathlib.Path(__file__).with_name('provider-calls.jsonl').open('a', encoding
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -531,7 +533,9 @@ async fn test_voice_intent_tts_profile_not_found() {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),

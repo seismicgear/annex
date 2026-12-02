@@ -19,7 +19,10 @@ base64 = "0.22"
 opus-rs = "0.1.12"
 # Reference decoder for browser Opus (including stereo and multi-frame VBR).
 opusic-c = "=1.6.1"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# Ed25519 3 uses the current OS RNG traits; keep other rand 0.8 callers unchanged.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+rand_core_10 = { package = "rand_core", version = "0.10" }
 hex = "0.4"
 hmac = "0.12"
 sha2 = { workspace = true }

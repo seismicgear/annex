@@ -1239,7 +1239,6 @@ mod tests {
     use super::*;
     use crate::metadata::rendezvous_tag_for;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn transport(
         key_byte: u8,
@@ -1554,7 +1553,7 @@ mod tests {
 
     #[test]
     fn sealed_sdp_hides_ip_and_length_and_round_trips() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let vk = sk.verifying_key();
         let sdp = "v=0\r\na=candidate:1 1 udp 2122260223 203.0.113.7 54321 typ host";
         let sealed = seal_sdp(sdp, &vk).unwrap();
@@ -1569,8 +1568,8 @@ mod tests {
 
     #[test]
     fn a_non_recipient_cannot_open_the_sdp() {
-        let sk = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+        let other = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let sealed = seal_sdp("v=0\r\n...", &sk.verifying_key()).unwrap();
         assert!(open_sdp(&sealed, &other).is_err());
     }
@@ -1579,7 +1578,7 @@ mod tests {
     fn sender_and_recipient_derive_the_same_rendezvous_tag() {
         // What a sender addresses (recipient's identity key) equals what the
         // recipient polls (its own key) — so tag-based routing actually meets.
-        let recipient = SigningKey::generate(&mut OsRng);
+        let recipient = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let recipient_vk = recipient.verifying_key();
         let sender_addresses = rendezvous_tag_for(&recipient_vk, 1234);
         let recipient_polls = rendezvous_tag_for(&recipient.verifying_key(), 1234);

@@ -21,7 +21,10 @@ webrtc = "0.11"
 futures-util = "0.3"
 uuid = { workspace = true }
 # Content-blind signaling: seal the SDP so the rendezvous never sees ICE/IPs.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# Ed25519 3 uses the current OS RNG traits; keep other rand 0.8 callers unchanged.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+rand_core_10 = { package = "rand_core", version = "0.10" }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.13"

@@ -824,7 +824,7 @@ fn backfill_repairs_chain_for_db_upgraded_across_migration_038() {
 // ── Per-event Ed25519 signatures (ADR-0013 follow-up) ──────────────
 
 fn test_signing_key() -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+    ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng))
 }
 
 fn emit_signed_n(conn: &Connection, server_id: i64, key: &ed25519_dalek::SigningKey, n: usize) {

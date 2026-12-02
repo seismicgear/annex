@@ -13,6 +13,16 @@ identity without an email address or phone number.
 
 ## Download and install
 
+The next Windows release will be **publisher-unsigned**, as authorized by the
+owner. Azure signing is optional for that release; integrity checks and normal
+Windows security remain enabled. The current download links below continue to
+identify the already-published artifacts until the replacement is verified.
+
+Development and release branches are verified locally or on existing KI
+execution infrastructure. **Do not enable or trigger Vercel Preview deployments.**
+Preserve production-only branch controls and use one coordinated production
+promotion. See [release readiness](docs/RELEASE_READINESS.md).
+
 v0.1.2 is the current public release. These links are pinned to its published
 installer bytes. The v0.1.3 commercial release candidate is under qualification;
 its readiness and remaining production requirements are recorded in

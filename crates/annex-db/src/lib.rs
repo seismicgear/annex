@@ -18,7 +18,9 @@
 mod migrations;
 mod pool;
 mod read_transaction;
+mod sql_integer;
 
 pub use migrations::{run_migrations, MigrationError};
 pub use pool::{create_pool, DbConnectionManager, DbPool, DbRuntimeSettings, PoolError};
 pub use read_transaction::{read_transaction, ReadTransaction};
+pub use sql_integer::{SqlU64, SqlUsize};

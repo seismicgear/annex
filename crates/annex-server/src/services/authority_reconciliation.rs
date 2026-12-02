@@ -120,7 +120,6 @@ fn hash_query(
     let mut stmt = conn.prepare(sql)?;
     let names = stmt
         .column_names()
-        .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     let mut rows = stmt.query(params![state.server_id, channel])?;

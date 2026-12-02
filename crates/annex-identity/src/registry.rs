@@ -170,7 +170,7 @@ pub fn get_path_for_commitment(
     conn: &Connection,
     commitment_hex: &str,
 ) -> Result<(usize, String, Vec<String>, Vec<u8>), IdentityError> {
-    let leaf_index: Option<usize> = conn
+    let leaf_index: Option<i64> = conn
         .query_row(
             "SELECT leaf_index FROM vrp_leaves WHERE commitment_hex = ?1",
             params![commitment_hex],
@@ -180,7 +180,9 @@ pub fn get_path_for_commitment(
         .map_err(IdentityError::DatabaseError)?;
 
     let leaf_index = match leaf_index {
-        Some(idx) => idx,
+        Some(idx) => usize::try_from(idx).map_err(|_| {
+            IdentityError::DatabaseError(rusqlite::Error::IntegralValueOutOfRange(0, idx))
+        })?,
         None => {
             return Err(IdentityError::CommitmentNotFound(
                 commitment_hex.to_string(),
@@ -269,6 +271,33 @@ mod tests {
             )
             .unwrap();
         assert!(exists);
+
+        let (index, root, elements, indices) =
+            get_path_for_commitment(&tree, &conn, commitment).unwrap();
+        assert_eq!(index, result.leaf_index);
+        assert_eq!(root, result.root_hex);
+        assert_eq!(elements, result.path_elements);
+        assert_eq!(indices, result.path_indices);
+    }
+
+    #[test]
+    fn persisted_negative_leaf_index_is_rejected() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let tree = MerkleTree::new(5).unwrap();
+        let commitment = "0000000000000000000000000000000000000000000000000000000000000001";
+        conn.execute(
+            "INSERT INTO vrp_leaves (leaf_index, commitment_hex) VALUES (?1, ?2)",
+            params![-1_i64, commitment],
+        )
+        .unwrap();
+
+        assert!(matches!(
+            get_path_for_commitment(&tree, &conn, commitment),
+            Err(IdentityError::DatabaseError(
+                rusqlite::Error::IntegralValueOutOfRange(0, -1)
+            ))
+        ));
     }
 
     #[test]

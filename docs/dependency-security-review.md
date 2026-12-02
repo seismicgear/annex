@@ -1,5 +1,42 @@
 # Dependency security review — updated 2026-10-23
 
+## December 1 consolidated native repair
+
+The active workspace uses maintained SQLite bindings (`rusqlite 0.41.1`,
+`r2d2_sqlite 0.36`), Ed25519 3 with its matching system-RNG traits, and updated
+cookie, URL, Rustix and ZIP dependencies. The complete lockfile also updates
+optional QUIC dependencies to `quinn-proto 0.11.19` and `quinn-udp 0.5.16`.
+Unsigned wire counters retain their existing representation; checked `SqlU64`
+and `SqlUsize` adapters reject negative persisted counters and overflowing
+SQLite INTEGER writes. Expiry arithmetic and registry indices are checked.
+
+On existing KI engineering infrastructure, the exact generated workspace lock
+SHA-256 `57dbb0275192d6cffb6e182432bac745a85f52eed04a7ee71a049731133ceecd`
+passed the all-target workspace check excluding the platform desktop target,
+650 Rust tests, and the four affected desktop JavaScript suites. Three existing
+optional Rust tests remained ignored. The security gate passed all 28 source
+and maintenance tests, five DTLS group regressions, three optimized security
+regressions, four updater-archive regressions, and the real D-Bus single-instance
+regression. Cargo-deny 0.18.6 passed advisories, bans, licenses and sources;
+cargo-audit 0.22.2 found no vulnerable packages in all 784 locked dependencies.
+Its five existing maintenance notices remain visible and separately scoped.
+No advisory ignore or weaker assertion was added.
+
+Retained execution receipts are `annex-quinn-sql-check-20261202`,
+`annex-full-security-20261202`, `annex-security-system-libs-bash-20261202`, and
+`annex-security-audit-owned-20261202`. The final audit request SHA-256 is
+`4df0de1145b69bb26c9f2a408e3cbef8ea7d919445bfc62a0bedff0e9e6187a4`.
+Passing phases were reused after correcting build-environment failures; their
+original failed receipts are retained. These results do not claim a completed
+Windows build, installation or publication.
+
+For a fresh Linux engineering image, install `libglib2.0-dev`, `libdbus-1-dev`
+and `dbus` before running `scripts/check-dependency-security.sh`. Run the script
+with Bash and an executable private temporary directory. The pinned official
+cargo-deny archive is digest-verified and extracted with `--no-same-owner`, so
+verification works with dropped container capabilities. Keep the container
+capability and no-new-privileges restrictions; adding `CAP_CHOWN` is unnecessary.
+
 The release audit continues to deny unreviewed advisories, yanked packages,
 unknown registries, unknown Git sources, and disallowed licenses. A successful
 build alone is not security acceptance. This review distinguishes repaired

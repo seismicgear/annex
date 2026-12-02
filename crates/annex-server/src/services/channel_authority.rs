@@ -1594,7 +1594,7 @@ fn permit_for_intent(
             &intent.member_pseudonym,
             &intent.device_id,
         )?;
-        let authorized_key: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,channel,intent.member_pseudonym,intent.device_id,descriptor.epoch,descriptor.key_id],|r|r.get(0))?;
+        let authorized_key: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,channel,intent.member_pseudonym,intent.device_id,annex_db::SqlU64(descriptor.epoch),descriptor.key_id],|r|r.get(0))?;
         if !authorized_key {
             return Err(AuthorityError::Forbidden(
                 "device is not entitled to the attachment's encryption epoch".into(),
@@ -2076,7 +2076,7 @@ pub async fn receive_catchup(
         // requested bounded page can be retired by this request. The normal
         // deletion triggers durably purge bodies/wrap descriptors and enqueue
         // cleanup; signed removal records advance the same ordered cursor.
-        tx.execute("DELETE FROM messages WHERE server_id=?1 AND channel_id=?2 AND expires_at IS NOT NULL AND (datetime(expires_at) IS NULL OR datetime(expires_at)<=datetime('now')) AND message_id IN (SELECT message_id FROM channel_authority_events WHERE server_id=?1 AND channel_id=?2 AND event_seq>?3 ORDER BY event_seq LIMIT ?4)",params![state.server_id,request.channel_id,pull.after_seq,pull.limit])?;
+        tx.execute("DELETE FROM messages WHERE server_id=?1 AND channel_id=?2 AND expires_at IS NOT NULL AND (datetime(expires_at) IS NULL OR datetime(expires_at)<=datetime('now')) AND message_id IN (SELECT message_id FROM channel_authority_events WHERE server_id=?1 AND channel_id=?2 AND event_seq>?3 ORDER BY event_seq LIMIT ?4)",params![state.server_id,request.channel_id,pull.after_seq,annex_db::SqlUsize(pull.limit)])?;
         drain_pending_removals(&tx,&state,&request.channel_id)?;
         let before=binding(&tx,&state,&request.channel_id)?;
         // Deletion catch-up is restricted to previously admitted replicas and
@@ -2674,17 +2674,16 @@ fn materialize_present(
                 let edited = message.edited_at.as_deref().ok_or_else(|| {
                     AuthorityError::Forbidden("accepted edit lacks timestamp".into())
                 })?;
-                let created =
-                    annex_types::clock::Timestamp::parse_sqlite(&message.created_at)
-                        .map_err(|_| {
-                            AuthorityError::Forbidden(
-                                "accepted edit has invalid original timestamp".into(),
-                            )
-                        })?;
+                let created = annex_types::clock::Timestamp::parse_sqlite(&message.created_at)
+                    .map_err(|_| {
+                        AuthorityError::Forbidden(
+                            "accepted edit has invalid original timestamp".into(),
+                        )
+                    })?;
                 let edited_time =
-                    annex_types::clock::Timestamp::parse_sqlite(edited).map_err(
-                        |_| AuthorityError::Forbidden("accepted edit timestamp is invalid".into()),
-                    )?;
+                    annex_types::clock::Timestamp::parse_sqlite(edited).map_err(|_| {
+                        AuthorityError::Forbidden("accepted edit timestamp is invalid".into())
+                    })?;
                 if edited_time < created {
                     return Err(AuthorityError::Forbidden(
                         "accepted edit predates original message".into(),
@@ -3141,7 +3140,7 @@ pub(crate) fn materialize_accepted_attachments(
                     {
                         continue;
                     }
-                    let wrapped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,channel,pid,device,descriptor.epoch,descriptor.key_id],|r|r.get(0))?;
+                    let wrapped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch=?5 AND key_id=?6)",params![state.server_id,channel,pid,device,annex_db::SqlU64(descriptor.epoch),descriptor.key_id],|r|r.get(0))?;
                     if !wrapped {
                         continue;
                     }

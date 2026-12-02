@@ -1,5 +1,21 @@
 # Agents
 
+<!-- BEGIN KI-NO-VERCEL-PREVIEW-DIRECTIVE -->
+## Owner directive — release execution
+
+Vercel Preview deployments must remain disabled. Never create, enable, redeploy,
+or trigger them, or relax ignored-build/branch controls to permit them without a
+new explicit owner instruction. Verify feature and release branches locally or
+on existing authorized execution infrastructure, then coordinate one production
+promotion per affected repository. This supersedes older preview instructions.
+
+The current Annex and Array Windows release is publisher-unsigned by owner
+direction. Azure/Windows publisher signing is optional and must not block this
+release. Label the installer unsigned, retain integrity/envelope verification,
+and preserve the optional signing implementation for a later release. Do not
+disable operating-system security protections or introduce a new paid runner.
+<!-- END KI-NO-VERCEL-PREVIEW-DIRECTIVE -->
+
 <!-- BEGIN KI-CLAUDE-OWNER-CONTROL -->
 ## For Claude models
 

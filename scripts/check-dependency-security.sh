@@ -26,7 +26,7 @@ curl --fail --location --retry 3 --max-time 120 --proto '=https' --proto-redir '
   "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.6/cargo-deny-0.18.6-x86_64-unknown-linux-musl.tar.gz" \
   --output "$archive"
 printf '%s  %s\n' a9c3db6db22288045ad8407bd0febbb13c6339b3d948d666ae8ef634fb3f3853 "$archive" | sha256sum --check -
-tar -xzf "$archive" -C "$gate_dir" --strip-components=1 "$archive_name/cargo-deny"
+tar --no-same-owner -xzf "$archive" -C "$gate_dir" --strip-components=1 "$archive_name/cargo-deny"
 "$gate_dir/cargo-deny" --version
 "$gate_dir/cargo-deny" --all-features --locked check --metadata-path "$gate_dir/metadata.json"
 

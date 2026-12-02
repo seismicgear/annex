@@ -478,6 +478,10 @@ impl MerkleTree {
     ) -> Result<(), IdentityError> {
         let leaf_hex = fr_to_canonical_hex(leaf);
         let root_hex = fr_to_canonical_hex(root);
+        let index = i64::try_from(index).map_err(|error| {
+            IdentityError::DatabaseError(rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })?;
+        let next_index = index.checked_add(1).ok_or(IdentityError::TreeFull)?;
 
         // 1. Append-only audit log — vrp_leaves stays the source of truth
         // even after the move to persisted nodes.
@@ -535,7 +539,7 @@ impl MerkleTree {
             "INSERT OR REPLACE INTO vrp_root_epochs \
              (root_hex, root_epoch, leaf_count, active_from, active_until, accepted_until) \
              VALUES (?1, ?2, ?3, datetime('now'), NULL, NULL)",
-            params![root_hex, new_epoch, (index + 1) as i64],
+            params![root_hex, new_epoch, next_index],
         )
         .map_err(IdentityError::DatabaseError)?;
 
@@ -544,7 +548,7 @@ impl MerkleTree {
             "INSERT OR REPLACE INTO vrp_merkle_meta \
              (id, tree_depth, next_index, current_root_hex, current_epoch, updated_at) \
              VALUES (1, ?1, ?2, ?3, ?4, datetime('now'))",
-            params![self.depth as i64, (index + 1) as i64, root_hex, new_epoch],
+            params![self.depth as i64, next_index, root_hex, new_epoch],
         )
         .map_err(IdentityError::DatabaseError)?;
 

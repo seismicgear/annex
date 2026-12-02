@@ -19,7 +19,6 @@ use annex_identity::MerkleTree;
 use annex_types::ServerPolicy;
 use axum::Router;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use rusqlite::OptionalExtension;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -440,7 +439,7 @@ fn resolve_signing_key(db_path: &str) -> Result<SigningKey, StartupError> {
     }
 
     // 3. Generate a new key and persist it
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let hex_key = hex::encode(key.to_bytes());
 
     // Ensure the parent directory exists before writing.

@@ -5,6 +5,22 @@ release checks. A runnable command or a configured workflow is not an execution
 receipt. Historical results below do not qualify later source, another operating
 system, or an installed application.
 
+## Active consolidated release — December 1, 2026
+
+The owner has waived Azure/Windows publisher signing for Annex and Array.
+The replacement Windows 0.1.3 request explicitly uses `publisherUnsigned: true`.
+The release must identify its publisher signature as absent; authenticated
+release envelopes, content digests, installed-byte checks, and operating-system
+security remain required. The optional signing path below is retained for a
+future signed release and does not gate this unsigned one.
+
+Vercel Preview deployments remain prohibited. Use the existing authorized
+execution infrastructure for release-branch verification and coordinate one
+production promotion after integration. Build and installer receipts must name
+their actual source and artifact bytes; earlier installed releases do not
+qualify this candidate. The current native and dependency results are recorded
+in [the dependency review](dependency-security-review.md#december-1-consolidated-native-repair).
+
 Windows Store packaging uses the pinned Array operator's guarded native signing
 entry point, including both Tauri's executable and installer signing calls.
 `ARTIFACT_SIGNING_BUDGET_DIR` must identify the same protected account ledger used
@@ -16,7 +32,7 @@ reviewed source revision in signing metadata and keeps each invocation's native
 verification output in a separate directory. This source contract does not prove
 Microsoft authorization, Store publication or a healthy installed upgrade.
 
-## Current qualification — October 23, 2026
+## Historical qualification — October 23, 2026
 
 The replacement candidate is `7b118168d2d0a3de51a52ba2da2d3513656c96d0`,
 in [build 39967168056](https://github.com/seismicgear/annex/actions/runs/39967168056).

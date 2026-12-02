@@ -32,7 +32,6 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -73,7 +72,9 @@ fn build_state(db_path: &str, initial_policy: ServerPolicy) -> (Arc<AppState>, a
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(SigningKey::generate(&mut OsRng)),
+        signing_key: Arc::new(SigningKey::generate(&mut rand_core_10::UnwrapErr(
+            getrandom_04::SysRng,
+        ))),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://server-b.local".to_string(),
         )),
@@ -165,7 +166,8 @@ async fn test_federation_full_lifecycle() {
     let (state, pool) = build_state(&db_path, initial_policy);
 
     // Server A (remote) keypair
-    let remote_signing_key = SigningKey::generate(&mut OsRng);
+    let remote_signing_key =
+        SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
     let remote_origin = "http://server-a.local";
