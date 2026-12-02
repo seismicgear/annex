@@ -46,6 +46,10 @@ on:
         options:
           - "false"
           - "true"
+      expected_source:
+        description: Exact workflow source SHA requested by the reviewed release dispatcher
+        required: false
+        default: ''
       finalize_run:
         description: Completed Windows-only candidate run to finalize; dry_run=true verifies only, false publishes after main promotion
         required: false
@@ -99,6 +103,12 @@ jobs:
       SOURCE_DRAFT_ID: ${{ inputs.existing_draft_id }}
       ANNEX_FINALIZE_PUBLISH: ${{ inputs.dry_run == 'false' && 'true' || 'false' }}
     steps:
+      - name: Verify requested exact harness
+        if: inputs.expected_source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.expected_source }}
+        run: |
+          test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested workflow source differs from dispatched revision.'; exit 1; }
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -177,9 +187,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Verify requested exact source
-        if: inputs.reassemble_source != ''
+        if: inputs.expected_source != '' || inputs.reassemble_source != ''
         env:
-          EXPECTED_SOURCE: ${{ inputs.reassemble_source }}
+          EXPECTED_SOURCE: ${{ inputs.expected_source || inputs.reassemble_source }}
         run: |
           test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested build source differs from dispatched revision.'; exit 1; }
       - uses: actions/checkout@v7

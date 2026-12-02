@@ -1,8 +1,8 @@
 # Cutting an Annex release
 
 This is the operator runbook. `docs/refactor/release-gates.md` lists the gates;
-this says what to do with them, in order, and names the two things only a human
-can do.
+this describes the authorized release operations, dependency order and retained
+evidence.
 
 ## Deployment cost control
 
@@ -18,6 +18,41 @@ The owner waived Windows Authenticode signing for the current release.
 Azure/Microsoft Artifact Signing availability is not a prerequisite. Keep
 operating-system protections enabled and label the distributed installer
 **unsigned**. Tauri updater signatures remain mandatory and are not OS trust.
+
+The source-controlled entry point is `.github/release-requests/windows.json`.
+After focused checks pass, advance the reviewed feature work to
+`release/consolidated` with a new request ID, matching version, `operation=build`
+and `publisherUnsigned=true`. Only a change to that intent on that branch starts
+the dispatcher. It uses the repository's existing `GITHUB_TOKEN` to dispatch the
+Windows workflow, passes the event SHA as `expected_source` to the receiving preflight, and retains
+`dispatch-receipt.json` with the exact run ID. A changed branch cannot silently
+substitute another source. Ordinary documentation pushes do not rebuild Annex.
+
+After native acceptance succeeds, add the following separate intent to the
+release branch before its single coordinated main promotion. Fill it with the
+actual candidate and draft receipt; do not use placeholders in a committed intent:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "ki-windows-0-1-3-publication",
+  "operation": "finalize",
+  "version": "0.1.3",
+  "publisherUnsigned": true,
+  "candidateRun": "<successful run ID>",
+  "sourceCommit": "<exact native source SHA>",
+  "draftId": "<source draft ID>",
+  "publish": true
+}
+```
+
+Save that intent as `.github/release-requests/windows-finalization.json`.
+Its dispatcher runs only when that file reaches `main`; the release-branch
+addition starts nothing. The main event dispatches the existing finalizer with
+the exact candidate identifiers and an `expected_source` check on the main event SHA. It retains a distinct dispatch receipt and
+never rebuilds native packages. Both dispatchers use included public repository
+Actions capacity and require no new App permission, personal token, owner
+browser, or Vercel preview.
 
 Use the existing `release-desktop.yml` workflow from the reviewed release branch
 with these explicit inputs:
