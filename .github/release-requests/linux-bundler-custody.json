@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 1,
-  "id": "linuxdeploy-appimage-20261201",
-  "upstreamAsset": 817812036,
-  "sha256": "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098"
+    "schemaVersion": 1,
+    "id": "linuxdeploy-appimage-20261201",
+    "upstreamAsset": 817812036,
+    "sha256": "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098"
 }
