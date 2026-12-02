@@ -1,0 +1,31 @@
+name: Windows adapter byte-order regression
+
+on:
+  push:
+    branches: [validation/windows-adapter]
+    paths:
+      - .github/release-requests/windows-adapter.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-adapter:
+    if: github.repository == 'seismicgear/annex' && github.ref == 'refs/heads/validation/windows-adapter'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea
+      - name: Compile and execute the actual Windows adapter regression
+        run: node scripts/verify-windows-ipv6-adapters.mjs debug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-adapter-regression
+          path: target/debug/windows-ipv6-regression/receipt.json
+          if-no-files-found: error

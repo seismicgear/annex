@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "id": "ki-windows-ipv6-byteorder-20261202",
+  "purpose": "Actual Windows ABI regression; no npm or publication",
+  "parentSource": "6863c9dc9860f6d3ce11f923f97131165b531c84"
+}
