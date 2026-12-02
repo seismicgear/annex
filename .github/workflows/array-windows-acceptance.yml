@@ -1,0 +1,33 @@
+name: Native Array Windows acceptance
+
+on:
+  push:
+    branches: [validation/array-windows]
+    paths: [.github/release-requests/array-windows-validation.json]
+
+permissions:
+  contents: read
+
+jobs:
+  installed-array:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Observe the exact public unsigned installer
+        shell: pwsh
+        run: scripts/native-acceptance/array-windows.ps1 -RequestPath .github/release-requests/array-windows-validation.json
+      - name: Preserve native installation and backend evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: array-windows-native-evidence
+          path: array-native-evidence/
+          if-no-files-found: error
+          retention-days: 14
