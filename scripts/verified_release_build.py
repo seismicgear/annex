@@ -13,7 +13,7 @@ FULL_JOBS = {PREFLIGHT, WINDOWS, "release"} | NON_WINDOWS
 WINDOWS_ACCEPTANCE = {"accept-windows / upgrade (nsis)", "accept-windows / upgrade (msi)"}
 WINDOWS_ARTIFACTS = {"annex-windows-x86_64", "exact-windows-nsis-upgrade-evidence",
                      "exact-windows-msi-upgrade-evidence"}
-RECOVERY_PLACEHOLDERS = {"reassemble", "resume-draft"}
+RECOVERY_PLACEHOLDERS = {"reassemble", "resume-draft", "finalize-windows"}
 
 
 def verify_build_scope(run, inventory, artifacts, source, run_id):

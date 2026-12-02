@@ -40,13 +40,37 @@ backend startup and WebSocket connectivity. The workflow stages a draft only
 after those checks succeed. It never enables a Vercel preview.
 
 The Windows-only manifest states its scope and deliberately contains no
-`latest.json`. Publish the verified draft with `make_latest=false` so other
-platforms keep their existing update route. Before publishing, reassemble
-`downloads.json` and `SHA256SUMS` for the final `v<version>` tag from the same
-verified installer bytes; do not relabel source commits or rebuild against a
-different commit. Pin the website's Windows links to that exact release while
-preserving the existing macOS/Linux links. Confirm anonymous download hashes and
-retain the final release ID, source SHA and native acceptance run.
+`latest.json`. Finalization uses the existing `release-desktop.yml` workflow
+without rebuilding any package. First dispatch a validation-only finalization:
+
+```json
+{
+  "finalize_run": "<successful Windows candidate run ID>",
+  "reassemble_source": "<exact candidate source SHA>",
+  "existing_draft_id": "<source draft ID from the candidate upload receipt>",
+  "dry_run": "true"
+}
+```
+
+After the coordinated main promotion, dispatch the same inputs with
+`dry_run=false`. Both the native source and the finalizer revision must be
+ancestors of main. The finalizer authenticates the completed Windows build,
+both actual installer acceptance jobs, the immutable assembly, and the source
+draft's complete asset inventory. It verifies updater signatures again, preserves
+every payload byte, and changes only `downloads.json` tag/URL and `SHA256SUMS`
+for `v<version>`. It publishes with `make_latest=false` using only the job's
+`GITHUB_TOKEN`; no App credential or personal token is used for publication.
+GitHub does not recursively trigger tag-push builds from that workflow token:
+https://docs.github.com/en/actions/concepts/security/github_token .
+
+The finalization receipt records source/run/draft/artifact identities, main
+ancestry, publisher-signing status and anonymous EXE/MSI download hashes.
+If post-publication download verification is interrupted, rerun finalization:
+an existing published release must match the exact source, tag, notes and every
+asset digest; it is then verified read-only without replacement or republication.
+The original candidate draft remains available as source evidence. Pin the
+website's Windows links to the final release while preserving macOS/Linux links.
+Retain `windows-release-finalization.json` and the native acceptance evidence.
 
 The signing implementation is retained. A future publisher-signed build uses
 `windows_unsigned_release=false` and `native_signing=true` with the approved

@@ -46,6 +46,10 @@ on:
         options:
           - "false"
           - "true"
+      finalize_run:
+        description: Completed Windows-only candidate run to finalize; dry_run=true verifies only, false publishes after main promotion
+        required: false
+        default: ''
       reassemble_run:
         description: Optional completed build run to recover after upload failure; does not rebuild or publish
         required: false
@@ -79,8 +83,63 @@ env:
   ANNEX_NATIVE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || inputs.native_signing || 'false' }}
 
 jobs:
+  finalize-windows:
+    if: ${{ inputs.finalize_run != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: annex-windows-release-finalization
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      CANDIDATE_RUN: ${{ inputs.finalize_run }}
+      SUBJECT_COMMIT: ${{ inputs.reassemble_source }}
+      SOURCE_DRAFT_ID: ${{ inputs.existing_draft_id }}
+      ANNEX_FINALIZE_PUBLISH: ${{ inputs.dry_run == 'false' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Verify finalizer boundaries
+        env:
+          CONFLICTING_OPERATION: ${{ inputs.reassemble_run != '' || inputs.upload_assembly_run != '' }}
+        run: |
+          test "$CONFLICTING_OPERATION" = false
+          python3 scripts/tests/verified-release-build.test.py
+          python3 scripts/tests/windows-release-acquisition.test.py
+          node --test scripts/tests/windows-release-finalization.test.mjs
+      - name: Acquire exact completed Windows candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/retrieve-windows-release.py
+      - name: Finalize verified Windows release
+        env:
+          # Use only this workflow token: tag creation must not recursively
+          # trigger the full platform release workflow.
+          GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: node scripts/finalize-windows-release.mjs
+      - name: Preserve finalization evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-finalization
+          path: |
+            windows-release-acquisition.json
+            windows-release-finalization.json
+            final-release-assets/downloads.json
+            final-release-assets/SHA256SUMS
+            FINAL_RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
   resume-draft:
-    if: ${{ inputs.upload_assembly_run != '' }}
+    if: ${{ inputs.upload_assembly_run != '' && inputs.finalize_run == '' }}
     permissions:
       contents: write
       actions: read
@@ -90,7 +149,7 @@ jobs:
       subject_commit: ${{ inputs.reassemble_source }}
       release_id: ${{ inputs.existing_draft_id }}
   reassemble:
-    if: ${{ inputs.reassemble_run != '' && inputs.upload_assembly_run == '' }}
+    if: ${{ inputs.reassemble_run != '' && inputs.upload_assembly_run == '' && inputs.finalize_run == '' }}
     permissions:
       contents: read
       actions: read
@@ -114,9 +173,15 @@ jobs:
   # tag path; a conditional gate is how that asymmetry comes back somewhere new.
   preflight:
     name: Pre-flight gates
-    if: ${{ !inputs.reassemble_run && !inputs.upload_assembly_run }}
+    if: ${{ !inputs.reassemble_run && !inputs.upload_assembly_run && !inputs.finalize_run }}
     runs-on: ubuntu-latest
     steps:
+      - name: Verify requested exact source
+        if: inputs.reassemble_source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.reassemble_source }}
+        run: |
+          test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested build source differs from dispatched revision.'; exit 1; }
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
