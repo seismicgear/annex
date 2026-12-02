@@ -50,6 +50,7 @@ jobs:
           path: subject
           persist-credentials: false
       - name: Verify successful native gates and original artifact bytes
+        id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/retrieve-verified-release-build.py
@@ -58,12 +59,14 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea
       - name: Authenticate the pinned official signer
+        if: steps.candidate.outputs.release_scope == 'all'
         working-directory: tools/tauri-cli
         run: |
           set -euo pipefail
           npm ci --ignore-scripts
           npm audit signatures
       - name: Complete DEB updater signature without rebuilding the package
+        if: steps.candidate.outputs.release_scope == 'all'
         env:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -97,9 +100,17 @@ jobs:
           version=$(node -p "JSON.parse(require('fs').readFileSync('crates/annex-desktop/tauri.conf.json', 'utf8')).version")
           node ../scripts/stage-desktop-release.mjs --artifacts artifacts --output release-assets \
             --version "$version" --tag "dry-run-$SUBJECT_COMMIT" --repository "$GITHUB_REPOSITORY" \
-            --commit "$SUBJECT_COMMIT" --unsigned-dry-run false --provenance provenance --require-array-metadata true
+            --commit "$SUBJECT_COMMIT" --unsigned-dry-run false --provenance provenance --require-array-metadata true \
+            --windows-only "${{ steps.candidate.outputs.windows_only }}"
           python3 scripts/changelog-section.py CHANGELOG.md "$version" > ../RELEASE_NOTES.md
+          if [ "${{ steps.candidate.outputs.release_scope }}" = "windows" ]; then
+            printf '\nThis Windows x64 release does not replace the shared updater feed; publish with make_latest=false.\n' >> ../RELEASE_NOTES.md
+            if [ "${{ steps.candidate.outputs.windows_unsigned }}" = "true" ]; then
+              printf '\nWindows installers are unsigned (no Authenticode publisher signature). Tauri updater signatures remain separate from OS publisher trust.\n' >> ../RELEASE_NOTES.md
+            fi
+          fi
       - name: Preserve authenticated updater variant metadata separately
+        if: steps.candidate.outputs.release_scope == 'all'
         run: |
           python3 - <<'PY'
           import pathlib, shutil
@@ -115,6 +126,7 @@ jobs:
           shutil.copyfile('assembly-provenance.json', metadata / 'assembly-provenance.json')
           PY
       - uses: actions/upload-artifact@v7
+        if: steps.candidate.outputs.release_scope == 'all'
         with:
           name: updater-variant-metadata
           path: updater-variant-metadata/

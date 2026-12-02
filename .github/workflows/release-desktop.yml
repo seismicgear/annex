@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Prove the pipeline without tagging: builds everything and creates a draft release named dry-run-<sha>"
+        description: "Build and verify the selected platforms, then create an unpublished dry-run-<sha> draft"
         required: false
         default: "true"
         type: choice
@@ -15,7 +15,7 @@ on:
           - "true"
           - "false"
       unsigned_dry_run:
-        description: "Build WITHOUT updater signing keys. The only way to get an unsigned build; refused on a tag."
+        description: "Build WITHOUT updater authentication for non-distributed diagnostic drafts; refused on a tag"
         required: false
         default: "false"
         type: choice
@@ -160,6 +160,7 @@ jobs:
           node --test scripts/tests/array-release.test.mjs scripts/tests/desktop-release.test.mjs
           python3 scripts/tests/packaged-executable.test.py
           python3 scripts/tests/macos-bundle.test.py
+          python3 scripts/tests/verified-release-build.test.py
 
       - name: Native publisher release gate
         run: |

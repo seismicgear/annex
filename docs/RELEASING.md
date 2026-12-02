@@ -54,6 +54,14 @@ certificate, expected thumbprint and HTTPS timestamp service. The waiver is
 Windows-only; it cannot waive Apple signing, updater authentication, production
 resources, or installer validation.
 
+Recovery uses the existing `reassemble_run` and `reassemble_source` inputs.
+The retriever derives Windows-only scope from the original successful Windows
+build, both native installer acceptance jobs, and exact-source artifact inventory.
+It refuses missing or failed native gates. Only that authenticated scope skips
+Linux DEB signing and Linux updater-variant metadata; reassembly still verifies
+Windows updater signatures and emits no shared `latest.json`. The complete
+platform matrix remains mandatory for a full release.
+
 The distinct managed Array path retains its existing publisher policy. Do not
 misrepresent an unsigned standalone package as satisfying Array's publisher pin.
 
