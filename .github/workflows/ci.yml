@@ -413,6 +413,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Verify native Windows IPv6 adapter byte order
+        run: node scripts/verify-windows-ipv6-adapters.mjs debug
+
       - name: Verify Windows native runtime closure
         run: node scripts/windows-runtime.mjs --directory target/debug
 

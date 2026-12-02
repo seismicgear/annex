@@ -801,6 +801,9 @@ jobs:
           WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
 
+      - name: Verify native Windows IPv6 adapter byte order
+        run: node scripts/verify-windows-ipv6-adapters.mjs release
+
       - name: Remove build-owned Windows publisher key
         if: always() && env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh

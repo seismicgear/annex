@@ -325,7 +325,7 @@
       "name": "webrtc-util",
       "version": "0.9.0",
       "path": "vendor/webrtc-util",
-      "upstream_fix_or_api_reference": "https://docs.rs/crate/nix/0.26.4/features",
+      "upstream_fix_or_api_reference": "https://docs.rs/crate/nix/0.26.4/features; https://learn.microsoft.com/en-us/windows/win32/api/in6addr/ns-in6addr-in6_addr",
       "archive": {
         "path": "vendor/upstream/webrtc-util-0.9.0.crate",
         "url": "https://static.crates.io/crates/webrtc-util/webrtc-util-0.9.0.crate",
@@ -341,6 +341,21 @@
             {
               "before": "[target.\"cfg(not(windows))\".dependencies.nix]\nversion = \"0.26.2\"\n",
               "after": "[target.\"cfg(not(windows))\".dependencies.nix]\nversion = \"0.26.2\"\ndefault-features = false\nfeatures = [\"net\"]\n"
+            }
+          ]
+        },
+        {
+          "path": "src/ifaces/ffi/windows/mod.rs",
+          "original_sha256": "59893a49f7bba7dbc9cc99a5d66d340414299cd0d3f4733968e031ef5cb8a14b",
+          "patched_sha256": "93c8668687b618090a563cf0ef5322111955e46aafa9faac1ab259eb7fec2bfc",
+          "replacements": [
+            {
+              "before": "    let v6_addr = (*in6_addr.sin6_addr.u.Word()).into();",
+              "after": "    // IN6_ADDR stores network-order bytes. Reading native-endian u16 words\n    // reverses each segment on Windows, turning ::1 into ::100 and fe80::\n    // into 80fe::. Preserve the address octets before constructing Ipv6Addr.\n    let v6_addr = (*in6_addr.sin6_addr.u.Byte()).into();"
+            },
+            {
+              "before": "ddr.lpSockaddr).sa_family;\n\n        sa_family == AF_INET6 as u16\n    } else {\n        false\n    }\n}\n",
+              "after": "ddr.lpSockaddr).sa_family;\n\n        sa_family == AF_INET6 as u16\n    } else {\n        false\n    }\n}\n\n#[cfg(test)]\nmod windows_ipv6_adapter_regression {\n    use super::*;\n    use std::net::Ipv6Addr;\n\n    #[test]\n    fn windows_ipv6_adapter_bytes_preserve_address_and_scope() {\n        for text in [\n            \"::1\",\n            \"fe80::1234:5678:9abc:def0\",\n            \"2001:db8:85a3::8a2e:370:7334\",\n            \"::ffff:192.0.2.1\",\n        ] {\n            let expected: Ipv6Addr = text.parse().unwrap();\n            unsafe {\n                let mut socket: SOCKADDR_IN6 = mem::zeroed();\n                socket.sin6_family = AF_INET6 as u16;\n                *socket.sin6_addr.u.Byte_mut() = expected.octets();\n                *socket.u.sin6_scope_id_mut() = 17;\n                let mut adapter: IpAdapterUnicastAddress = mem::zeroed();\n                adapter.address.lpSockaddr = &mut socket as *mut _ as *mut _;\n                adapter.address.iSockaddrLength = mem::size_of::<SOCKADDR_IN6>() as i32;\n                let decoded = v6_socket_from_adapter(&adapter);\n                assert_eq!(*decoded.ip(), expected, \"{text}\");\n                assert_eq!(decoded.scope_id(), 17);\n                assert_eq!(decoded.port(), 0);\n            }\n        }\n    }\n}\n"
             }
           ]
         }

@@ -264,7 +264,10 @@ unsafe fn v6_socket_from_adapter(unicast_addr: &IpAdapterUnicastAddress) -> Sock
     let sock_addr6: *const SOCKADDR_IN6 = socket_addr.lpSockaddr as *const SOCKADDR_IN6;
     let in6_addr: SOCKADDR_IN6 = *sock_addr6;
 
-    let v6_addr = (*in6_addr.sin6_addr.u.Word()).into();
+    // IN6_ADDR stores network-order bytes. Reading native-endian u16 words
+    // reverses each segment on Windows, turning ::1 into ::100 and fe80::
+    // into 80fe::. Preserve the address octets before constructing Ipv6Addr.
+    let v6_addr = (*in6_addr.sin6_addr.u.Byte()).into();
 
     SocketAddrV6::new(
         v6_addr,
@@ -389,5 +392,36 @@ unsafe fn is_ipv6_enabled(unicast_addr: &IpAdapterUnicastAddress) -> bool {
         sa_family == AF_INET6 as u16
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod windows_ipv6_adapter_regression {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn windows_ipv6_adapter_bytes_preserve_address_and_scope() {
+        for text in [
+            "::1",
+            "fe80::1234:5678:9abc:def0",
+            "2001:db8:85a3::8a2e:370:7334",
+            "::ffff:192.0.2.1",
+        ] {
+            let expected: Ipv6Addr = text.parse().unwrap();
+            unsafe {
+                let mut socket: SOCKADDR_IN6 = mem::zeroed();
+                socket.sin6_family = AF_INET6 as u16;
+                *socket.sin6_addr.u.Byte_mut() = expected.octets();
+                *socket.u.sin6_scope_id_mut() = 17;
+                let mut adapter: IpAdapterUnicastAddress = mem::zeroed();
+                adapter.address.lpSockaddr = &mut socket as *mut _ as *mut _;
+                adapter.address.iSockaddrLength = mem::size_of::<SOCKADDR_IN6>() as i32;
+                let decoded = v6_socket_from_adapter(&adapter);
+                assert_eq!(*decoded.ip(), expected, "{text}");
+                assert_eq!(decoded.scope_id(), 17);
+                assert_eq!(decoded.port(), 0);
+            }
+        }
     }
 }
