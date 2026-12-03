@@ -84,16 +84,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the actual release host before creating private inputs or allocating a version
         env:
-          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.ARTIFACT_SIGNING_ACCOUNT_NAME }}
-          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
-          ARTIFACT_SIGNING_DLIB_PATH: ${{ vars.ARTIFACT_SIGNING_DLIB_PATH }}
-          ARTIFACT_SIGNING_BUDGET_DIR: ${{ vars.ARTIFACT_SIGNING_BUDGET_DIR }}
-          ARTIFACT_SIGNING_CREDENTIAL: ${{ vars.ARTIFACT_SIGNING_CREDENTIAL }}
-          SIGNTOOL_PATH: ${{ vars.SIGNTOOL_PATH }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -114,16 +104,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify, allocate, sign and publish private employee availability
         env:
-          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ vars.ARTIFACT_SIGNING_ACCOUNT_NAME }}
-          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
-          ARTIFACT_SIGNING_DLIB_PATH: ${{ vars.ARTIFACT_SIGNING_DLIB_PATH }}
-          ARTIFACT_SIGNING_BUDGET_DIR: ${{ vars.ARTIFACT_SIGNING_BUDGET_DIR }}
-          ARTIFACT_SIGNING_CREDENTIAL: ${{ vars.ARTIFACT_SIGNING_CREDENTIAL }}
-          SIGNTOOL_PATH: ${{ vars.SIGNTOOL_PATH }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

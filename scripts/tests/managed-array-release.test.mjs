@@ -6,7 +6,7 @@ import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {allocatedIdentity,applyAnnexVersion,prepareAnnexSource,workspaceMembers,rewriteCargoLock,dependencyLocks,sha256} from '../managed-array-source.mjs';
-import {managedTauriConfiguration,guardedSignCommand,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion} from '../managed-array-release.mjs';
+import {managedTauriConfiguration,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion} from '../managed-array-release.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const version='0.1.8',buildId='annex-0.1.8-fixture',builtAt='2026-11-07T12:00:00Z';
@@ -88,14 +88,11 @@ test('current canonical Annex workspace and all own lock entries accept allocati
   assert.deepEqual(newBlocks,oldBlocks);
 });
 
-test('managed Windows bundling keeps one update authority and the explicit native signing argv',async()=>{
-  const command=guardedSignCommand({arrayDir:'C:\\reviewed tools',metadataFile:'C:\\private inputs\\metadata.json',logsDir:'C:\\evidence',sourceRevision:'a'.repeat(40)});
-  assert.equal(command.cmd,process.execPath);
-  assert.deepEqual(command.args,[path.join('C:\\reviewed tools','scripts/signing/sign-file.mjs'),'--file','%1','--metadata','C:\\private inputs\\metadata.json','--logs','C:\\evidence','--revision','a'.repeat(40)]);
-  assert.throws(()=>guardedSignCommand({sourceRevision:'main'}),/reviewed source revision/);
-  const config=managedTauriConfiguration({version,signCommand:command});
+test('managed Windows bundling keeps a single updater and an explicitly unsigned NSIS configuration',async()=>{
+  const config=managedTauriConfiguration({version});
   assert.deepEqual(config.bundle.targets,['nsis']);assert.equal(config.bundle.createUpdaterArtifacts,false);assert.equal(config.plugins.updater,null);
-  assert.deepEqual(config.bundle.windows.signCommand,command);
+  assert.equal(config.bundle.windows.signCommand,null);
+  assert.equal(config.bundle.windows.certificateThumbprint,null);
   if(process.platform!=='win32')await assert.rejects(buildProduct({}),/existing Windows x64 build host/);
 });
 
@@ -103,6 +100,7 @@ test('the actual workflow reports confirmed root publication receipts and refuse
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'annex-summary-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true}));
   const workflow=(await fs.readFile(new URL('../../.github/workflows/release-array-employee.yml',import.meta.url),'utf8')).replaceAll('\r\n','\n');
+  assert.doesNotMatch(workflow,/ARTIFACT_SIGNING_|AZURE_|SIGNTOOL_PATH/);
   const databaseMappings=[...workflow.matchAll(/^\s+([A-Z_]+):\s*\$\{\{\s*secrets\.STORE_DATABASE_URL\s*\}\}\s*$/gm)].map(match=>match[1]);
   assert.deepEqual(databaseMappings,['SUPABASE_DB_URL','SUPABASE_DB_URL'],'Use the website deploymentConnection runtime key with the existing protected secret.');
   assert.doesNotMatch(workflow.split('    steps:\n')[0],/\$\{\{\s*runner\./,'runner context is unavailable in job-level env');
