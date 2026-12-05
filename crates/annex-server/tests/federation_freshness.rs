@@ -10,7 +10,6 @@ use annex_federation::FederatedMessageEnvelope;
 use annex_server::services::federation_service::{
     check_freshness, message_envelope_hash, message_signing_input, DeliveryMode, FreshnessRejection,
 };
-use chrono::TimeZone;
 
 fn env(version: Option<&str>, created_at: &str) -> FederatedMessageEnvelope {
     FederatedMessageEnvelope {
@@ -57,15 +56,15 @@ fn v1_and_v2_envelopes_have_distinct_hashes() {
 
 #[test]
 fn freshness_accepts_recent_live_envelope() {
-    let now = chrono::Utc.with_ymd_and_hms(2026, 5, 12, 12, 0, 0).unwrap();
-    let created_at = (now - chrono::Duration::seconds(60)).to_rfc3339();
+    let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
+    let created_at = now.checked_add_seconds(-(60)).unwrap().to_rfc3339();
     assert!(check_freshness(&created_at, now, 300, 60, DeliveryMode::Live).is_ok());
 }
 
 #[test]
 fn freshness_rejects_stale_live_envelope() {
-    let now = chrono::Utc.with_ymd_and_hms(2026, 5, 12, 12, 0, 0).unwrap();
-    let created_at = (now - chrono::Duration::seconds(500)).to_rfc3339();
+    let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
+    let created_at = now.checked_add_seconds(-(500)).unwrap().to_rfc3339();
     assert_eq!(
         check_freshness(&created_at, now, 300, 60, DeliveryMode::Live),
         Err(FreshnessRejection::TooOld)
@@ -74,15 +73,15 @@ fn freshness_rejects_stale_live_envelope() {
 
 #[test]
 fn freshness_accepts_stale_envelope_via_catchup() {
-    let now = chrono::Utc.with_ymd_and_hms(2026, 5, 12, 12, 0, 0).unwrap();
-    let created_at = (now - chrono::Duration::seconds(86_400)).to_rfc3339();
+    let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
+    let created_at = now.checked_add_seconds(-(86_400)).unwrap().to_rfc3339();
     assert!(check_freshness(&created_at, now, 300, 60, DeliveryMode::Catchup).is_ok());
 }
 
 #[test]
 fn freshness_rejects_future_envelope_outside_skew() {
-    let now = chrono::Utc.with_ymd_and_hms(2026, 5, 12, 12, 0, 0).unwrap();
-    let created_at = (now + chrono::Duration::seconds(120)).to_rfc3339();
+    let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
+    let created_at = now.checked_add_seconds(120).unwrap().to_rfc3339();
     assert_eq!(
         check_freshness(&created_at, now, 300, 60, DeliveryMode::Live),
         Err(FreshnessRejection::TooFarInFuture)
@@ -91,7 +90,7 @@ fn freshness_rejects_future_envelope_outside_skew() {
 
 #[test]
 fn freshness_rejects_unparseable_created_at() {
-    let now = chrono::Utc.with_ymd_and_hms(2026, 5, 12, 12, 0, 0).unwrap();
+    let now = annex_types::clock::Timestamp::from_ymd_hms(2026, 5, 12, 12, 0, 0).unwrap();
     assert_eq!(
         check_freshness("not-a-timestamp", now, 300, 60, DeliveryMode::Live),
         Err(FreshnessRejection::Unparseable)

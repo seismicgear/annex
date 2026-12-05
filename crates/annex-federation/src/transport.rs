@@ -302,7 +302,7 @@ impl FederationTransport {
     }
 
     fn drain_auth(&self, tag: &str) -> DrainAuth {
-        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = annex_types::clock::Timestamp::now().timestamp_millis();
         let input = DrainAuth::canonical_signing_input(tag, timestamp_ms);
         DrainAuth {
             drain_pubkey_hex: self.local_public_key_hex.clone(),
@@ -659,7 +659,7 @@ impl FederationTransport {
             session_id,
             sdp_type: kind.to_owned(),
             sdp: seal_sdp(sdp, &recipient)?,
-            sent_at_ms: chrono::Utc::now().timestamp_millis(),
+            sent_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             from_pubkey_hex: self.local_public_key_hex.clone(),
             vrp_signature: String::new(),
         };
@@ -691,7 +691,7 @@ impl FederationTransport {
             self.own_tag(bucket + 1),
         ]
         .contains(&payload.rendezvous_tag)
-            || chrono::Utc::now()
+            || annex_types::clock::Timestamp::now()
                 .timestamp_millis()
                 .abs_diff(payload.sent_at_ms)
                 > 60_000
@@ -1156,7 +1156,7 @@ impl FederationTransport {
                     request_hash: hash,
                     success,
                     body,
-                    created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    created_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
                     signature: String::new(),
                 };
                 response.sign(&this.local_signing_key);
@@ -1203,7 +1203,7 @@ impl FederationTransport {
             request_hash: String::new(),
             success: true,
             body: body.into(),
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            created_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             signature: String::new(),
         };
         packet.sign(&self.local_signing_key);
@@ -1239,7 +1239,6 @@ mod tests {
     use super::*;
     use crate::metadata::rendezvous_tag_for;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn transport(
         key_byte: u8,
@@ -1537,7 +1536,7 @@ mod tests {
             session_id: uuid::Uuid::new_v4().to_string(),
             sdp_type: "offer".into(),
             sdp: seal_sdp("not an SDP", &b.local_signing_key.verifying_key()).unwrap(),
-            sent_at_ms: chrono::Utc::now().timestamp_millis(),
+            sent_at_ms: annex_types::clock::Timestamp::now().timestamp_millis(),
             from_pubkey_hex: a.local_public_key_hex.clone(),
             vrp_signature: String::new(),
         };
@@ -1554,7 +1553,7 @@ mod tests {
 
     #[test]
     fn sealed_sdp_hides_ip_and_length_and_round_trips() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let vk = sk.verifying_key();
         let sdp = "v=0\r\na=candidate:1 1 udp 2122260223 203.0.113.7 54321 typ host";
         let sealed = seal_sdp(sdp, &vk).unwrap();
@@ -1569,8 +1568,8 @@ mod tests {
 
     #[test]
     fn a_non_recipient_cannot_open_the_sdp() {
-        let sk = SigningKey::generate(&mut OsRng);
-        let other = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+        let other = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let sealed = seal_sdp("v=0\r\n...", &sk.verifying_key()).unwrap();
         assert!(open_sdp(&sealed, &other).is_err());
     }
@@ -1579,7 +1578,7 @@ mod tests {
     fn sender_and_recipient_derive_the_same_rendezvous_tag() {
         // What a sender addresses (recipient's identity key) equals what the
         // recipient polls (its own key) — so tag-based routing actually meets.
-        let recipient = SigningKey::generate(&mut OsRng);
+        let recipient = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let recipient_vk = recipient.verifying_key();
         let sender_addresses = rendezvous_tag_for(&recipient_vk, 1234);
         let recipient_polls = rendezvous_tag_for(&recipient.verifying_key(), 1234);

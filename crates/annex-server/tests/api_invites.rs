@@ -58,7 +58,9 @@ fn build_state_parts() -> (axum::Router, annex_db::DbPool, Arc<RwLock<ServerPoli
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        )),
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: policy_handle.clone(),
         rate_limiter: RateLimiter::new(),

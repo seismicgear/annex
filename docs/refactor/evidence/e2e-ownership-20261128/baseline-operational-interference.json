@@ -1,0 +1,19 @@
+{
+  "source": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+  "ownedFixturePid": 6,
+  "port": 33327,
+  "pidFilePresent": false,
+  "expected": {
+    "listenerAlive": true,
+    "unrelatedDataPreserved": true,
+    "stopReturnCode": "nonzero"
+  },
+  "actual": {
+    "listenerAlive": false,
+    "unrelatedDataPreserved": false,
+    "returncode": 0,
+    "stdout": "[e2e] Killing stray process on port 33327 (PID 6 )\n",
+    "stderr": ""
+  },
+  "fixtureIsolation": "Only this Python harness created and owned the listener and sentinel directory. No shared E2E state or production process touched."
+}

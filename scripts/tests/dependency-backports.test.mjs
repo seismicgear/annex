@@ -24,7 +24,7 @@ async function fixture(t) {
   const packages = ['glib', 'ark-relations'].map((name, i) => ({ name, version: i ? '0.5.1' : '0.18.5', id: `path:${name}`, source: null, manifest_path: path.join(root, 'vendor', name, 'Cargo.toml') }));
   packages.push({ name: 'tracing-subscriber', version: '0.3.23', id: 'registry:tracing-subscriber', source: 'registry' });
   packages.push({ name: 'tauri-plugin-updater', version: '2.14.0', id: 'path:tauri-plugin-updater', source: null, manifest_path: path.join(root, 'vendor/tauri-plugin-updater/Cargo.toml') });
-  packages.push({ name: 'zip', version: '9.0.3', id: 'registry:zip', source: 'registry' });
+  packages.push({ name: 'zip', version: '9.0.5', id: 'registry:zip', source: 'registry' });
   packages.push({ name: 'tauri-plugin-single-instance', version: '2.5.4', id: 'path:tauri-plugin-single-instance', source: null, manifest_path: path.join(root, 'vendor/tauri-plugin-single-instance/Cargo.toml') });
   packages.push({ name: 'zbus', version: '6.0.0', id: 'registry:zbus', source: 'registry' });
   packages.push({ name: 'webrtc-dtls', version: '0.10.0', id: 'path:webrtc-dtls', source: null, manifest_path: path.join(root, 'vendor/webrtc-dtls/Cargo.toml') });
@@ -32,6 +32,9 @@ async function fixture(t) {
   packages.push({ name: 'nix', version: '0.26.4', id: 'registry:nix', source: 'registry' });
   const metadata = { packages, resolve: { nodes: [{ id: 'path:ark-relations', dependencies: ['registry:tracing-subscriber'] }, { id: 'path:tauri-plugin-updater', dependencies: ['registry:zip'] }, { id: 'path:tauri-plugin-single-instance', dependencies: ['registry:zbus'] }] } };
   metadata.resolve.nodes.push({ id: 'path:webrtc-util', dependencies: ['registry:nix'] }, { id: 'registry:nix', features: ['net', 'socket'] });
+  packages.push({ name: 'x25519-dalek', version: '3.0.0', id: 'registry:x25519', source: 'registry' });
+  packages.push({ name: 'curve25519-dalek', version: '5.1.0', id: 'registry:curve25519', source: 'registry' });
+  metadata.resolve.nodes.push({ id: 'path:webrtc-dtls', dependencies: ['registry:x25519'] }, { id: 'registry:x25519', dependencies: ['registry:curve25519'] });
   return { root, metadata };
 }
 
@@ -120,7 +123,7 @@ test('the updater cannot resolve a withdrawn ZIP reader or retain a second copy'
   const archive = metadata.packages.find(pkg => pkg.name === 'zip');
   archive.version = '4.6.1';
   await assert.rejects(verifyBackports(root, metadata), /supported ZIP reader/);
-  archive.version = '9.0.3';
+  archive.version = '9.0.5';
   metadata.packages.push({ ...archive, version: '4.6.1', id: 'registry:zip-old' });
   await assert.rejects(verifyBackports(root, metadata), /supported ZIP reader/);
 });
@@ -167,4 +170,23 @@ test('refuses actual symbolic filesystem entries', async t => {
     await fs.symlink(path.join(root, 'vendor/glib/Cargo.toml'), link);
   }
   await assert.rejects(regularFile(link), /ELOOP|EISDIR|EPERM|same regular file/);
+});
+
+test('DTLS refuses older curve arithmetic and an unbound X25519 dependency', async t => {
+  const { root, metadata } = await fixture(t);
+  const curve = metadata.packages.find(pkg => pkg.name === 'curve25519-dalek');
+  curve.version = '5.0.0';
+  await assert.rejects(verifyBackports(root, metadata), /repaired curve25519-dalek/);
+  curve.version = '5.1.0';
+  metadata.packages.push({ ...curve, version: '4.1.3', id: 'registry:curve-old' });
+  await assert.rejects(verifyBackports(root, metadata), /repaired curve25519-dalek/);
+  metadata.packages.pop();
+  metadata.resolve.nodes.find(node => node.id === 'path:webrtc-dtls').dependencies = [];
+  await assert.rejects(verifyBackports(root, metadata), /repaired curve25519-dalek/);
+});
+test('the updater cannot omit header consistency validation', async t => {
+  const { root, metadata } = await fixture(t);
+  const filename = path.join(root, 'vendor/tauri-plugin-updater/src/updater.rs');
+  await fs.writeFile(filename, (await fs.readFile(filename, 'utf8')).replace('        extractor.validate_header_consistency()?;\n', ''));
+  await assert.rejects(verifyBackports(root, metadata), /exact reviewed backport/);
 });

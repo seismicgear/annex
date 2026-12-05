@@ -72,8 +72,8 @@
       "name": "tauri-plugin-updater",
       "version": "2.14.0",
       "path": "vendor/tauri-plugin-updater",
-      "reason": "All zip 4 releases are yanked. Preserve updater behavior and select the current supported archive reader without an audit waiver.",
-      "upstream_fix_or_api_reference": "https://github.com/zip-rs/zip2/releases/tag/v9.0.3",
+      "reason": "Resolve ZIP 9.0.5 and validate all local headers against the central directory before extracting installer bytes (RUSTSEC-2026-0548).",
+      "upstream_fix_or_api_reference": "https://rustsec.org/advisories/RUSTSEC-2026-0548.html",
       "archive": {
         "path": "vendor/upstream/tauri-plugin-updater-2.14.0.crate",
         "url": "https://static.crates.io/crates/tauri-plugin-updater/tauri-plugin-updater-2.14.0.crate",
@@ -84,11 +84,22 @@
         {
           "path": "Cargo.toml",
           "original_sha256": "234149aa6c85747973e7c36b73ada9901535ca80e34e5bef1550730584c87d41",
-          "patched_sha256": "188e384e4c77a2d88181af55d36edf2e5a77f7a0645783bfebec3df1a6d5c7fb",
+          "patched_sha256": "e84aa95907ee2a7ee2a909931739ebaef012a6a7ecd4b6493d6b57af4d432801",
           "replacements": [
             {
               "before": "[target.'cfg(target_os = \"windows\")'.dependencies.zip]\nversion = \"4\"",
-              "after": "[target.'cfg(target_os = \"windows\")'.dependencies.zip]\nversion = \"=9.0.3\""
+              "after": "[target.'cfg(target_os = \"windows\")'.dependencies.zip]\nversion = \"=9.0.5\""
+            }
+          ]
+        },
+        {
+          "path": "src/updater.rs",
+          "original_sha256": "79ed11ecdb3d22410f71d7adb9f7bcbcab00f888cd8892e2268639085df044ce",
+          "patched_sha256": "96f8f6020598392fd38e2fd4f2e7c72362956a16ef80a251659d71fab5ef00e9",
+          "replacements": [
+            {
+              "before": "        let mut extractor = zip::ZipArchive::new(archive)?;\n        extractor.extract(&temp_dir)?;",
+              "after": "        let mut extractor = zip::ZipArchive::new(archive)?;\n        // Reject local/central header disagreement before writing any installer bytes.\n        extractor.validate_header_consistency()?;\n        extractor.extract(&temp_dir)?;"
             }
           ]
         }
@@ -231,7 +242,7 @@
         {
           "path": "Cargo.toml",
           "original_sha256": "870a3e268b1f7286561b7aed6db7d045f94b526a6df3f2c8c4b721c4d08be46f",
-          "patched_sha256": "e63cb995b519bcb9a4f79c9a817466cb0589fd69f2765a8014bddac5ef000161",
+          "patched_sha256": "90bd5f75d60c3630a99521489273785413c70ee85656374f336419ef6e8f7fdf",
           "replacements": [
             {
               "before": "[dependencies.p256]\nversion = \"0.13\"",
@@ -244,13 +255,17 @@
             {
               "before": "[dependencies.sec1]\nversion = \"0.7\"",
               "after": "[dependencies.sec1]\nversion = \"0.8\""
+            },
+            {
+              "before": "[dependencies.x25519-dalek]\nversion = \"2\"",
+              "after": "[dependencies.x25519-dalek]\nversion = \"3\""
             }
           ]
         },
         {
           "path": "src/curve/named_curve.rs",
           "original_sha256": "50029f486397c18afdd618ffa3906f52b7ee0336d7404780971882bbb9d7ac7b",
-          "patched_sha256": "6559a0e6ed545d2b56394f67ad8d1b06ea903fc20a0a51932aa3a9db7192a4bc",
+          "patched_sha256": "5bfe16b27132adfc00a6155d512955d1ada010048c2b26ef840274c74607bb12",
           "replacements": [
             {
               "before": "use rand_core::OsRng;",
@@ -271,6 +286,10 @@
             {
               "before": "p384::EncodedPoint",
               "after": "p384::Sec1Point"
+            },
+            {
+              "before": "            let secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);",
+              "after": "            let mut secret_bytes = [0u8; 32];\n            rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut secret_bytes)\n                .map_err(|error| Error::Other(format!(\"X25519 key generation failed: {error}\")))?;\n            let secret_key = x25519_dalek::StaticSecret::from(secret_bytes);"
             }
           ]
         },
@@ -343,15 +362,15 @@
     },
     {
       "path": "scripts/updater-archive-regressions/Cargo.toml",
-      "sha256": "432e08e8be38886a6fee84ec33591b3ad2be67164abe20fdede9c6173e3214ed"
+      "sha256": "464ec20c941c45ae377968078187182f36efb888407ee657b47b19247bc1792f"
     },
     {
       "path": "scripts/updater-archive-regressions/Cargo.lock",
-      "sha256": "951c5d9c1c0efcb824e0eacf0b929dc826a383d79e318c662a7370654e358f84"
+      "sha256": "f19e7477d3849fe7946d939d21b1771509fd9396f3e596061fde19d0573b71a4"
     },
     {
       "path": "scripts/updater-archive-regressions/src/lib.rs",
-      "sha256": "47b086b366269a64f8ec29d59f4060ec13ffbce61f64bbc44d03a01ed0d11db8"
+      "sha256": "e29042285e46f08fb90c1320ae7a69174c6a2e4b8f43dabbd0650ed725ef633a"
     },
     {
       "path": "scripts/single-instance-regressions/Cargo.toml",
@@ -367,11 +386,11 @@
     },
     {
       "path": "scripts/dtls-regressions/Cargo.toml",
-      "sha256": "26bd20b9e014572686f45a70c65ffc07a209eb54359e2d3a06f9d663f14cba55"
+      "sha256": "287fc54b90ec53afd0d03d3ebe6bfa263fa9f38f2354f7eefeb0b3cd066f62f2"
     },
     {
       "path": "scripts/dtls-regressions/Cargo.lock",
-      "sha256": "e483debda6ffb0c36e08878f33ee06e61396c1bc5d30de9f9b3e2263a607f148"
+      "sha256": "6a0695222faf801c7e48efd75090189c12e2c6e4509c7b1668abba69395855f2"
     }
   ]
 }

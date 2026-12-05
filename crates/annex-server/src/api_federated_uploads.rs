@@ -66,7 +66,7 @@ pub fn generate_device_grant(
             "invalid device upload grant identity or lifetime".into(),
         ));
     }
-    let expires = chrono::Utc::now()
+    let expires = annex_types::clock::Timestamp::now()
         .timestamp()
         .checked_add(ttl as i64)
         .ok_or_else(|| TransferError::BadRequest("grant expiry overflow".into()))?;
@@ -99,7 +99,7 @@ pub fn verify_device_grant(token: &str, secret: &[u8; 32]) -> Option<DeviceGrant
     }
     let epoch: i64 = fields[2].parse().ok()?;
     let expires: i64 = fields[4].parse().ok()?;
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     if epoch < 0
         || epoch.to_string() != fields[2]
         || expires.to_string() != fields[4]
@@ -372,7 +372,7 @@ pub async fn list_delivery(
         let sql=format!("SELECT d.id,d.peer_instance_id,i.base_url,i.label,d.message_id,d.status,d.attempts,d.next_retry_at,d.last_error,d.created_at,d.updated_at,d.envelope_bytes,d.operation_kind,d.attachment_id,d.transferred_bytes,d.total_bytes FROM({OPERATOR_UNION}) d LEFT JOIN instances i ON i.id=d.peer_instance_id WHERE (?2 IS NULL OR d.status=?2) ORDER BY d.created_at DESC,d.id DESC LIMIT ?3 OFFSET ?4");
         let mut stmt=conn.prepare(&sql).map_err(db_error)?;
         let rows=stmt.query_map(rusqlite::params![state.server_id,query.status,limit,offset],|r|Ok(serde_json::json!({
-            "id":r.get::<_,i64>(0)?,"peer_instance_id":r.get::<_,i64>(1)?,"peer_base_url":r.get::<_,Option<String>>(2)?,"peer_label":r.get::<_,Option<String>>(3)?,"message_id":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"attempts":r.get::<_,i64>(6)?,"next_retry_at":r.get::<_,String>(7)?,"last_error":r.get::<_,Option<String>>(8)?,"created_at":r.get::<_,String>(9)?,"updated_at":r.get::<_,String>(10)?,"envelope_bytes":r.get::<_,i64>(11)?,"operation_kind":r.get::<_,String>(12)?,"attachment_id":r.get::<_,Option<String>>(13)?,"transferred_bytes":r.get::<_,Option<u64>>(14)?,"total_bytes":r.get::<_,Option<u64>>(15)?
+            "id":r.get::<_,i64>(0)?,"peer_instance_id":r.get::<_,i64>(1)?,"peer_base_url":r.get::<_,Option<String>>(2)?,"peer_label":r.get::<_,Option<String>>(3)?,"message_id":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"attempts":r.get::<_,i64>(6)?,"next_retry_at":r.get::<_,String>(7)?,"last_error":r.get::<_,Option<String>>(8)?,"created_at":r.get::<_,String>(9)?,"updated_at":r.get::<_,String>(10)?,"envelope_bytes":r.get::<_,i64>(11)?,"operation_kind":r.get::<_,String>(12)?,"attachment_id":r.get::<_,Option<String>>(13)?,"transferred_bytes":r.get::<_,Option<annex_db::SqlU64>>(14)?.map(|value| value.0),"total_bytes":r.get::<_,Option<annex_db::SqlU64>>(15)?.map(|value| value.0)
         }))).map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
         Ok(Json(serde_json::json!({"entries":rows,"counts":counts,"limit":limit,"offset":offset})))
     }).await.map_err(|e|ApiError::InternalServerError(e.to_string()))?

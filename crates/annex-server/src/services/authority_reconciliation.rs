@@ -60,7 +60,7 @@ fn internal(e: impl std::fmt::Display) -> Error {
     Error::Internal(e.to_string())
 }
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    annex_types::clock::Timestamp::now().timestamp()
 }
 fn operation_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
@@ -120,7 +120,6 @@ fn hash_query(
     let mut stmt = conn.prepare(sql)?;
     let names = stmt
         .column_names()
-        .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     let mut rows = stmt.query(params![state.server_id, channel])?;
@@ -818,7 +817,7 @@ fn finish(
     batch: &CatchupBatch,
 ) -> Result<Outcome, Error> {
     verify_batch(bound, request, batch)?;
-    let received = chrono::DateTime::parse_from_rfc3339(&request.created_at)
+    let received = annex_types::clock::Timestamp::parse_rfc3339(&request.created_at)
         .map_err(internal)?
         .timestamp();
     if !batch.records.is_empty() || batch.more || now() - received > 30 || received > now() + 5 {

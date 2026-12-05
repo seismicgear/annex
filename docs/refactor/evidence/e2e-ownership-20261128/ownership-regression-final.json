@@ -1,0 +1,16 @@
+{
+  "observedAt": "2026-11-28T20:06:46.549429+00:00",
+  "command": "bash scripts/tests/e2e-server-port.test.sh",
+  "baselineHead": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+  "exitCode": 0,
+  "sourceSha256": {
+    "scripts/e2e-server.sh": "176087e512e9120a808034bea3320dd5e2d0145384fa2f45dda5b7209f59a418",
+    "scripts/e2e-server-owner.py": "6764e442e5557b6d3010541431045f3ff6834030a33e88c3cd5872e75f69c2c0",
+    "scripts/tests/e2e-server-port.test.sh": "d4117ee36ab65ef5520f9b2dbe69956691e897862e7438157a6b3e1fe30c0a72",
+    "scripts/tests/e2e_server_ownership_test.py": "de3d9e75f52e97524a35c23e0862469027dbdbcfad005caf1652faffd95b01db"
+  },
+  "log": "ownership-regression-final.log",
+  "logSha256": "666ab38a30b89f36bcbd4b22ef00f2bcf3664f0e31d1a0b161eda22824480271",
+  "scope": "Real shell lifecycle and ownership helper against owned isolated subprocesses and bounded compiler/HTTP fixtures; no Rust build or desktop acceptance claim.",
+  "reasonForRecheck": "Final record helper tracks a published inode before temporary-link cleanup, so a failure during that cleanup remains rollback-eligible."
+}

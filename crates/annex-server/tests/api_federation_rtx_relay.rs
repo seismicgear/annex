@@ -28,7 +28,6 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use serde_json::Value;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
@@ -66,7 +65,7 @@ fn setup_test_env(transfer_scope: &str) -> TestEnv {
     let local_server_id = conn.last_insert_rowid();
 
     // Seed remote instance
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let remote_signing_key = SigningKey::generate(&mut csprng);
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
@@ -617,7 +616,7 @@ async fn test_receive_federated_rtx_rejects_invalid_signature() {
     let bundle = make_bundle("bundle-badsig-001");
 
     // Sign with a different key (not the remote instance's key)
-    let wrong_key = SigningKey::generate(&mut OsRng);
+    let wrong_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let envelope = build_envelope(bundle, &wrong_key);
 
     let req = build_request(&envelope);

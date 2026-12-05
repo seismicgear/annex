@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Prove the pipeline without tagging: builds everything and creates a draft release named dry-run-<sha>"
+        description: "Build and verify the selected platforms, then create an unpublished dry-run-<sha> draft"
         required: false
         default: "true"
         type: choice
@@ -15,13 +15,45 @@ on:
           - "true"
           - "false"
       unsigned_dry_run:
-        description: "Build WITHOUT updater signing keys. The only way to get an unsigned build; refused on a tag."
+        description: "Build WITHOUT updater authentication for non-distributed diagnostic drafts; refused on a tag"
         required: false
         default: "false"
         type: choice
         options:
           - "false"
           - "true"
+      native_signing:
+        description: "Use approved Windows publisher and Apple Developer ID/notarization credentials. Required automatically on tags."
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      windows_only:
+        description: "Build, install-test, and stage only Windows; never replace the cross-platform updater feed"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      windows_unsigned_release:
+        description: "Owner-authorized Windows Authenticode waiver; updater signatures and installer checks stay required"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      expected_source:
+        description: Exact workflow source SHA requested by the reviewed release dispatcher
+        required: false
+        default: ''
+      finalize_run:
+        description: Completed Windows-only candidate run to finalize; dry_run=true verifies only, false publishes after main promotion
+        required: false
+        default: ''
       reassemble_run:
         description: Optional completed build run to recover after upload failure; does not rebuild or publish
         required: false
@@ -30,6 +62,19 @@ on:
         description: Exact source SHA for read-only recovery; required with reassemble_run
         required: false
         default: ''
+      upload_assembly_run:
+        description: Optional successful verified reassembly to upload into an existing draft without rebuilding or publishing
+        required: false
+        default: ''
+      existing_draft_id:
+        description: Existing operator-created exact-source draft ID; required with upload_assembly_run and reassemble_source
+        required: false
+        default: ''
+
+# Build/test jobs receive no repository write authority. Publication jobs
+# declare their narrowly scoped permissions separately.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,10 +82,84 @@ env:
   # against the pinned manifest. Refusing to skip is the whole point of release.
   ANNEX_BUILD_PROFILE: production
   ANNEX_UNSIGNED_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.unsigned_dry_run || 'false' }}
+  ANNEX_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+  ANNEX_WINDOWS_UNSIGNED_RELEASE: ${{ inputs.windows_unsigned_release || 'false' }}
+  ANNEX_NATIVE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || inputs.native_signing || 'false' }}
 
 jobs:
+  finalize-windows:
+    if: ${{ inputs.finalize_run != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: annex-windows-release-finalization
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    env:
+      CANDIDATE_RUN: ${{ inputs.finalize_run }}
+      SUBJECT_COMMIT: ${{ inputs.reassemble_source }}
+      SOURCE_DRAFT_ID: ${{ inputs.existing_draft_id }}
+      ANNEX_FINALIZE_PUBLISH: ${{ inputs.dry_run == 'false' && 'true' || 'false' }}
+    steps:
+      - name: Verify requested exact harness
+        if: inputs.expected_source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.expected_source }}
+        run: |
+          test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested workflow source differs from dispatched revision.'; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Verify finalizer boundaries
+        env:
+          CONFLICTING_OPERATION: ${{ inputs.reassemble_run != '' || inputs.upload_assembly_run != '' }}
+        run: |
+          test "$CONFLICTING_OPERATION" = false
+          python3 scripts/tests/verified-release-build.test.py
+          python3 scripts/tests/windows-release-acquisition.test.py
+          node --test scripts/tests/windows-release-finalization.test.mjs
+      - name: Acquire exact completed Windows candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/retrieve-windows-release.py
+      - name: Finalize verified Windows release
+        env:
+          # Use only this workflow token: tag creation must not recursively
+          # trigger the full platform release workflow.
+          GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: node scripts/finalize-windows-release.mjs
+      - name: Preserve finalization evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-finalization
+          path: |
+            windows-release-acquisition.json
+            windows-release-finalization.json
+            final-release-assets/downloads.json
+            final-release-assets/SHA256SUMS
+            FINAL_RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+  resume-draft:
+    if: ${{ inputs.upload_assembly_run != '' && inputs.finalize_run == '' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/resume-verified-draft.yml
+    with:
+      assembly_run: ${{ inputs.upload_assembly_run }}
+      subject_commit: ${{ inputs.reassemble_source }}
+      release_id: ${{ inputs.existing_draft_id }}
   reassemble:
-    if: ${{ inputs.reassemble_run != '' }}
+    if: ${{ inputs.reassemble_run != '' && inputs.upload_assembly_run == '' && inputs.finalize_run == '' }}
     permissions:
       contents: read
       actions: read
@@ -50,6 +169,8 @@ jobs:
       subject_commit: ${{ inputs.reassemble_source }}
     secrets:
       TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
   # ── Cheap gates, before 30-60 minutes of Tauri builds ─────────────────────
   #
   # Both of these were written, both pass, and both ran in no release path.
@@ -62,9 +183,15 @@ jobs:
   # tag path; a conditional gate is how that asymmetry comes back somewhere new.
   preflight:
     name: Pre-flight gates
-    if: ${{ !inputs.reassemble_run }}
+    if: ${{ !inputs.reassemble_run && !inputs.upload_assembly_run && !inputs.finalize_run }}
     runs-on: ubuntu-latest
     steps:
+      - name: Verify requested exact source
+        if: inputs.expected_source != '' || inputs.reassemble_source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.expected_source || inputs.reassemble_source }}
+        run: |
+          test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested build source differs from dispatched revision.'; exit 1; }
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
@@ -96,11 +223,35 @@ jobs:
 
       - name: Verify dependency source, runtime regressions, and audit
         run: |
-          sudo apt-get update && sudo apt-get install -y libglib2.0-dev pkg-config dbus-daemon
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libglib2.0-dev pkg-config dbus-daemon
           bash scripts/check-dependency-security.sh
 
       - name: Desktop resource safety checks
-        run: node --test scripts/tests/desktop-assets.test.mjs scripts/tests/desktop-download.test.mjs scripts/tests/pinned-git-source.test.mjs scripts/tests/desktop-release.test.mjs scripts/tests/macos-piper.test.mjs scripts/tests/windows-runtime.test.mjs scripts/tests/release-write-eligibility.test.mjs scripts/tests/release-draft-upload.test.mjs scripts/tests/beacon-fetch.test.mjs
+        run: node --test scripts/tests/desktop-assets.test.mjs scripts/tests/desktop-download.test.mjs scripts/tests/pinned-git-source.test.mjs scripts/tests/desktop-release.test.mjs scripts/tests/macos-piper.test.mjs scripts/tests/windows-runtime.test.mjs scripts/tests/release-write-eligibility.test.mjs scripts/tests/release-draft-upload.test.mjs scripts/tests/beacon-fetch.test.mjs scripts/tests/linux-bundler.test.mjs
+
+      - name: Annex Array distribution contract
+        run: |
+          node --test scripts/tests/array-release.test.mjs scripts/tests/desktop-release.test.mjs
+          python3 scripts/tests/packaged-executable.test.py
+          python3 scripts/tests/macos-bundle.test.py
+          python3 scripts/tests/verified-release-build.test.py
+
+      - name: Native publisher release gate
+        run: |
+          node --test scripts/tests/native-release-signing.test.mjs
+          node scripts/native-release-signing.mjs --preflight ${{ inputs.windows_only == 'true' && '--platform win32' || '' }}
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
 
       - name: Require production updater signing credentials
         env:
@@ -136,6 +287,7 @@ jobs:
   #
   # Migrations need no packaging: they are `include_str!`-ed into the binary.
   build-server:
+    if: inputs.windows_only != 'true'
     name: Build (server tarball)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -143,7 +295,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install native speech codec build tools
-        run: sudo apt-get update && sudo apt-get install -y cmake build-essential libclang-dev
+        timeout-minutes: 10
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y cmake build-essential libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
@@ -153,12 +306,12 @@ jobs:
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
         run: node scripts/verify-libclang.mjs
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
           key: server-release
 
@@ -236,6 +389,7 @@ jobs:
   # builds and that the image STARTS, without publishing anything: publishing is
   # not reversible, and a dry run that pushes is not a dry run.
   build-image:
+    if: inputs.windows_only != 'true'
     name: Build (server container image)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -305,7 +459,7 @@ jobs:
 
       - name: Log in to GHCR
         if: startsWith(github.ref, 'refs/tags/')
-        uses: docker/login-action@v4
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -324,6 +478,7 @@ jobs:
 
   # Required platforms: Linux, Windows and both macOS architectures.
   build-linux:
+    if: inputs.windows_only != 'true'
     name: Build (Linux x86_64, required)
     needs: preflight
     runs-on: ubuntu-22.04
@@ -340,12 +495,12 @@ jobs:
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
         run: node scripts/verify-libclang.mjs
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
           key: x86_64-unknown-linux-gnu
 
@@ -355,9 +510,11 @@ jobs:
       # `xdg-desktop-portal` is a runtime portal, not a build-time dep, so we
       # do NOT install it here (and `libxdg-desktop-portal-dev` doesn't exist).
       - name: Install Linux dependencies
+        timeout-minutes: 15
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake build-essential libclang-dev \
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y cmake build-essential libclang-dev \
             libwebkit2gtk-4.1-dev \
             libjavascriptcoregtk-4.1-dev \
             libsoup-3.0-dev \
@@ -447,6 +604,11 @@ jobs:
           npm audit signatures
           node node_modules/@tauri-apps/cli/tauri.js --version
 
+      - name: Prepare verified Linux bundler tools
+        run: node scripts/prepare-linux-bundler.mjs
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/annex-linux-bundler
+
       - name: Build Tauri app (Linux)
         working-directory: crates/annex-desktop
         run: |
@@ -476,6 +638,7 @@ jobs:
           # with that tool; the Rust release profile still optimizes the app.
           # https://github.com/tauri-apps/tauri/issues/14796
           NO_STRIP: "true"
+          XDG_CACHE_HOME: ${{ runner.temp }}/annex-linux-bundler
           # linuxdeploy scans every bundled ELF, including eSpeak; resolve the
           # shared libraries from the same pinned Piper archive.
           LD_LIBRARY_PATH: ${{ github.workspace }}/assets/piper
@@ -486,11 +649,29 @@ jobs:
 
       - name: Verify actual Linux bundle URL handlers
         run: |
-          sudo apt-get install -y squashfs-tools
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y squashfs-tools
           python3 scripts/tests/linux-protocol.test.py
           rustc --test --edition 2021 crates/annex-desktop/src/appimage_protocol.rs -o "$RUNNER_TEMP/annex-appimage-protocol-tests"
           "$RUNNER_TEMP/annex-appimage-protocol-tests"
           python3 scripts/verify-linux-protocol.py --deb target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb --appimage target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+
+      - name: Bind Array installation identity to actual Linux packages
+        shell: bash
+        run: |
+          node scripts/array-release.mjs --mode capture --platform linux --arch x64 \
+            --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
+            --bundle target/x86_64-unknown-linux-gnu/release/bundle \
+            --out target/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
+
+      - name: Sign the exact DEB for its native updater format
+        if: env.ANNEX_UNSIGNED_DRY_RUN != 'true'
+        env:
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          node scripts/sign-deb-updater.mjs --bundle target/x86_64-unknown-linux-gnu/release/bundle \
+            --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "$GITHUB_SHA"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
@@ -498,8 +679,10 @@ jobs:
           name: annex-linux-x86_64
           path: |
             target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+            target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb.sig
             target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
             target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage.sig
+            target/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
           if-no-files-found: error
 
   build-windows:
@@ -519,12 +702,12 @@ jobs:
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
         run: node scripts/verify-libclang.mjs
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
           key: x86_64-pc-windows-msvc
 
@@ -577,6 +760,19 @@ jobs:
           npm audit signatures
           node node_modules/@tauri-apps/cli/tauri.js --version
 
+      - name: Reject untrusted Windows signing certificates
+        shell: pwsh
+        run: ./scripts/tests/windows-release-certificate.test.ps1
+
+      - name: Import approved Windows publisher key
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
+        shell: pwsh
+        run: ./scripts/windows-release-certificate.ps1 -Mode Import
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+
       - name: Build Tauri app (Windows)
         working-directory: crates/annex-desktop
         shell: bash
@@ -592,6 +788,7 @@ jobs:
             echo "No TAURI_SIGNING_PUBLIC_KEY — building WITHOUT updater artifacts."
             CONFIG='{}'
           fi
+          CONFIG=$(node ../../scripts/native-release-signing.mjs --platform win32 --config "${CONFIG}")
           node ../../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js build --verbose --target x86_64-pc-windows-msvc --config "${CONFIG}"
         env:
           CMAKE_ARGS: -DCMAKE_POLICY_VERSION_MINIMUM=3.5
@@ -599,6 +796,30 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           ANNEX_UPDATER_ENDPOINT: ${{ vars.ANNEX_UPDATER_ENDPOINT || 'https://github.com/seismicgear/annex/releases/latest/download/latest.json' }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+
+      - name: Remove build-owned Windows publisher key
+        if: always() && env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
+        shell: pwsh
+        run: ./scripts/windows-release-certificate.ps1 -Mode Cleanup
+
+      - name: Verify Windows publisher signatures and timestamps
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
+        shell: pwsh
+        run: ./scripts/verify-windows-release-signatures.ps1 -ReleaseDirectory target/x86_64-pc-windows-msvc/release -Output target/x86_64-pc-windows-msvc/release/windows-signature-verification.json
+        env:
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+
+      - name: Preserve Windows publisher verification
+        if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-signature-verification
+          path: target/x86_64-pc-windows-msvc/release/windows-signature-verification.json
+          if-no-files-found: error
 
       - name: Preserve Windows installer compilation diagnostics
         if: always()
@@ -636,6 +857,14 @@ jobs:
           path: C:/AnnexWebViewFixture/evidence/
           if-no-files-found: warn
 
+      - name: Bind Array installation identity to actual Windows packages
+        shell: bash
+        run: |
+          node scripts/array-release.mjs --mode capture --platform win32 --arch x64 \
+            --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
+            --bundle target/x86_64-pc-windows-msvc/release/bundle \
+            --out target/x86_64-pc-windows-msvc/release/bundle/array-installation.json
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -647,10 +876,12 @@ jobs:
             target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
             target/x86_64-pc-windows-msvc/release/windows-native-closure.json
             target/x86_64-pc-windows-msvc/release/windows-webview2-closure.json
+            target/x86_64-pc-windows-msvc/release/bundle/array-installation.json
           if-no-files-found: error
 
   # Both Mac architectures are advertised publicly, so both are required.
   build-macos:
+    if: inputs.windows_only != 'true'
     needs: preflight
     name: Build (macOS, required)
     strategy:
@@ -677,12 +908,12 @@ jobs:
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
         run: node scripts/verify-libclang.mjs
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
           key: ${{ matrix.target }}
           cache-on-failure: true
@@ -749,17 +980,30 @@ jobs:
             echo "No TAURI_SIGNING_PUBLIC_KEY — building WITHOUT updater artifacts."
             CONFIG='{}'
           fi
+          CONFIG=$(node ../../scripts/native-release-signing.mjs --platform darwin --config "${CONFIG}")
+          if [ "${ANNEX_NATIVE_SIGNING}" != "true" ]; then
+            # Tauri distinguishes absent variables from present empty values.
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD
+          fi
           node ../../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js build --verbose --target ${{ matrix.target }} --config "${CONFIG}"
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           ANNEX_UPDATER_ENDPOINT: ${{ vars.ANNEX_UPDATER_ENDPOINT || 'https://github.com/seismicgear/annex/releases/latest/download/latest.json' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
 
       - name: Verify sealed macOS application and embedded code
         run: |
           python3 scripts/verify-macos-bundle.py "target/${{ matrix.target }}/release/bundle/macos/Annex.app" \
             --output "target/${{ matrix.target }}/release/macos-signature-verification.json"
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
 
       - name: Preserve macOS signature verification
         uses: actions/upload-artifact@v7
@@ -767,6 +1011,14 @@ jobs:
           name: macos-signature-${{ matrix.arch }}
           path: target/${{ matrix.target }}/release/macos-signature-verification.json
           if-no-files-found: error
+
+      - name: Bind Array installation identity to sealed macOS application
+        shell: bash
+        run: |
+          node scripts/array-release.mjs --mode capture --platform darwin --arch "${{ matrix.arch == 'aarch64' && 'arm64' || 'x64' }}" \
+            --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
+            --bundle "target/${{ matrix.target }}/release/bundle" \
+            --out "target/${{ matrix.target }}/release/bundle/array-installation.json"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v7
@@ -776,18 +1028,39 @@ jobs:
             target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
             target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
             target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            target/${{ matrix.target }}/release/bundle/array-installation.json
           if-no-files-found: error
 
-  # Draft assembly waits for every publicly advertised platform.
+  # Reuse the actual installer acceptance, including installed executable hashes,
+  # founder/message continuity, and native backend/WebSocket operation.
+  accept-windows:
+    if: inputs.windows_only == 'true'
+    needs: [preflight, build-windows]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-windows-acceptance.yml
+    with:
+      candidate_run: ${{ format('{0}', github.run_id) }}
+      subject_commit: ${{ github.sha }}
+
+  # Full releases retain the complete advertised platform matrix. An explicitly
+  # selected Windows release has its own manifest and does not move latest.json.
   release:
-    needs: [build-linux, build-windows, build-macos, build-server, build-image]
+    needs: [preflight, build-linux, build-windows, build-macos, build-server, build-image, accept-windows]
     runs-on: ubuntu-latest
     # A tag publishes; a dispatch with dry_run proves the pipeline without one.
     # Before this, the only way to find out whether the release job worked was
     # to push a tag — which is the one action you cannot take back.
     if: >-
-      startsWith(github.ref, 'refs/tags/') ||
-      (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true')
+      always() && needs.preflight.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      ((inputs.windows_only == 'true' && needs.accept-windows.result == 'success') ||
+       (inputs.windows_only != 'true' && needs.build-linux.result == 'success' &&
+        needs.build-macos.result == 'success' && needs.build-server.result == 'success' &&
+        needs.build-image.result == 'success')) &&
+      (startsWith(github.ref, 'refs/tags/') ||
+       (github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true'))
     permissions:
       contents: write
 
@@ -857,7 +1130,7 @@ jobs:
           tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dry-run-{0}', github.sha) }}"
           node scripts/stage-desktop-release.mjs --artifacts artifacts --output release-assets \
             --version "$version" --tag "$tag" --repository "${{ github.repository }}" \
-            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance provenance
+            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance provenance --require-array-metadata true --windows-only "${{ inputs.windows_only || 'false' }}"
 
       # The release body used to be `generate_release_notes: true` alone — a
       # list of commit subjects — while the hand-written `## [x.y.z]` section of
@@ -872,6 +1145,12 @@ jobs:
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           python3 scripts/changelog-section.py CHANGELOG.md "${version}" > RELEASE_NOTES.md
+          if [ "${ANNEX_WINDOWS_UNSIGNED_RELEASE}" = "true" ]; then
+            printf '\nWindows installers are unsigned (no Authenticode publisher signature). The owner waived Windows code signing for this release. SHA-256 checksums and Tauri updater signatures authenticate separate release properties; they do not confer OS publisher trust. OS protections remain enabled.\n' >> RELEASE_NOTES.md
+          fi
+          if [ "${{ inputs.windows_only || 'false' }}" = "true" ]; then
+            printf '\nThis release contains Windows x64 only. Existing macOS/Linux downloads and the shared updater feed are unchanged. Publish with make_latest=false.\n' >> RELEASE_NOTES.md
+          fi
           echo "--- release body ---"
           head -30 RELEASE_NOTES.md
 

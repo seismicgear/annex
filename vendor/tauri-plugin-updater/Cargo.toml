@@ -196,6 +196,6 @@ features = [
 ]
 
 [target.'cfg(target_os = "windows")'.dependencies.zip]
-version = "=9.0.3"
+version = "=9.0.5"
 optional = true
 default-features = false

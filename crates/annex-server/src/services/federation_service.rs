@@ -432,18 +432,17 @@ impl DeliveryMode {
 
 /// Decides whether an envelope's `created_at` is acceptable for the
 /// given delivery mode. The `now` parameter is injectable so tests
-/// can pin the clock; the production caller uses `chrono::Utc::now()`.
+/// can pin the clock; the production caller uses `annex_types::clock::Timestamp::now()`.
 pub fn check_freshness(
     created_at: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: annex_types::clock::Timestamp,
     freshness_window_seconds: i64,
     future_skew_seconds: i64,
     mode: DeliveryMode,
 ) -> Result<(), FreshnessRejection> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(created_at)
-        .map_err(|_| FreshnessRejection::Unparseable)?
-        .with_timezone(&chrono::Utc);
-    let age = now.signed_duration_since(parsed).num_seconds();
+    let parsed = annex_types::clock::Timestamp::parse_rfc3339(created_at)
+        .map_err(|_| FreshnessRejection::Unparseable)?;
+    let age = now.whole_seconds_since(parsed);
     if age < -future_skew_seconds {
         return Err(FreshnessRejection::TooFarInFuture);
     }
@@ -458,13 +457,12 @@ pub fn check_freshness(
 /// before signing so the strict receiver validates exactly the bytes we sent;
 /// never replace an old message's creation time with the current time.
 pub(crate) fn outbound_message_timestamp(value: &str) -> Result<String, String> {
-    let utc = match chrono::DateTime::parse_from_rfc3339(value) {
-        Ok(timestamp) => timestamp.with_timezone(&chrono::Utc),
-        Err(_) => chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
-            .map_err(|_| "message.created_at is not a valid UTC database timestamp".to_string())?
-            .and_utc(),
+    let utc = match annex_types::clock::Timestamp::parse_rfc3339(value) {
+        Ok(timestamp) => timestamp,
+        Err(_) => annex_types::clock::Timestamp::parse_sqlite_fractional(value)
+            .map_err(|_| "message.created_at is not a valid UTC database timestamp".to_string())?,
     };
-    Ok(utc.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    Ok(utc.to_rfc3339_z())
 }
 
 /// Parses an attestation reference string into `(commitment_hex, topic)`.
@@ -1169,7 +1167,7 @@ impl FederationService {
                     let fed_cfg = &state.federation_config;
                     match check_freshness(
                         &envelope.created_at,
-                        chrono::Utc::now(),
+                        annex_types::clock::Timestamp::now(),
                         fed_cfg.freshness_window_seconds,
                         fed_cfg.future_skew_seconds,
                         delivery_mode,
@@ -1434,11 +1432,10 @@ impl FederationService {
                     reply_to_message_id: None,
                 };
 
-                let origin_time = chrono::DateTime::parse_from_rfc3339(&envelope.created_at)
+                let origin_time = annex_types::clock::Timestamp::parse_rfc3339(&envelope.created_at)
                     .map_err(|_| FederationError::Forbidden("invalid origin timestamp".into()))?
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string();
+
+                    .to_sqlite();
                 let inserted = match create_message_at(&tx, &params, Some(&origin_time)) {
                     Ok(mut msg) => {
                         msg.content = envelope.content.clone();
@@ -1589,7 +1586,7 @@ impl FederationService {
                 let fed_cfg = &state.federation_config;
                 match check_freshness(
                     &envelope.created_at,
-                    chrono::Utc::now(),
+                    annex_types::clock::Timestamp::now(),
                     fed_cfg.freshness_window_seconds,
                     fed_cfg.future_skew_seconds,
                     delivery_mode,
@@ -1867,7 +1864,7 @@ impl FederationService {
                 let fed_cfg = &state.federation_config;
                 match check_freshness(
                     &envelope.created_at,
-                    chrono::Utc::now(),
+                    annex_types::clock::Timestamp::now(),
                     fed_cfg.freshness_window_seconds,
                     fed_cfg.future_skew_seconds,
                     delivery_mode,
@@ -2968,7 +2965,7 @@ pub fn enqueue_redaction_envelope(
         redacted_by: redacted_by.into(),
         redaction_reason: redaction_reason.into(),
         attestation_ref,
-        created_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339_seconds(),
         signature: String::new(),
     };
     envelope.signature = hex::encode(
@@ -3074,7 +3071,7 @@ pub fn enqueue_edit_envelope(
         edited_by: edited_by.to_owned(),
         attestation_ref,
         signature: String::new(), // placeholder for signing input only
-        created_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339_seconds(),
     };
     let signature = state
         .signing_key
@@ -3220,9 +3217,8 @@ mod tests {
         // Generate a signing key, sign one payload, ask the verifier
         // about a different payload. Must reject.
         use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
         let signature = signing_key.sign(b"signed payload");
         let signature_hex = hex::encode(signature.to_bytes());

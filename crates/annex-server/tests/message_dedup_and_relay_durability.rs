@@ -127,7 +127,9 @@ fn file_backed_state(federated: bool) -> (Arc<AppState>, tempfile::TempDir) {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        )),
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: RateLimiter::new(),

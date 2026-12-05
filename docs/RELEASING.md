@@ -1,8 +1,134 @@
 # Cutting an Annex release
 
 This is the operator runbook. `docs/refactor/release-gates.md` lists the gates;
-this says what to do with them, in order, and names the two things only a human
-can do.
+this describes the authorized release operations, dependency order and retained
+evidence.
+
+## Deployment cost control
+
+Vercel preview deployments are prohibited. Keep previews disabled; do not alter
+preview settings or trigger preview builds. Validate release branches in the
+existing authorized development environments or included GitHub Actions capacity
+without introducing paid usage. This restriction is permanent until the owner
+explicitly changes it. It does not block coordinated production deployment.
+
+## Windows release without Azure signing
+
+The owner waived Windows Authenticode signing for the current release.
+Azure/Microsoft Artifact Signing availability is not a prerequisite. Keep
+operating-system protections enabled and label the distributed installer
+**unsigned**. Tauri updater signatures remain mandatory and are not OS trust.
+
+The source-controlled entry point is `.github/release-requests/windows.json`.
+After focused checks pass, advance the reviewed feature work to
+`release/consolidated` with a new request ID, matching version, `operation=build`
+and `publisherUnsigned=true`. Only a change to that intent on that branch starts
+the dispatcher. It uses the repository's existing `GITHUB_TOKEN` to dispatch the
+Windows workflow, passes the event SHA as `expected_source` to the receiving preflight, and retains
+`dispatch-receipt.json` with the exact run ID. A changed branch cannot silently
+substitute another source. Ordinary documentation pushes do not rebuild Annex.
+
+After native acceptance succeeds, add the following separate intent to the
+release branch before its single coordinated main promotion. Fill it with the
+actual candidate and draft receipt; do not use placeholders in a committed intent:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "ki-windows-0-1-3-publication",
+  "operation": "finalize",
+  "version": "0.1.3",
+  "publisherUnsigned": true,
+  "candidateRun": "<successful run ID>",
+  "sourceCommit": "<exact native source SHA>",
+  "draftId": "<source draft ID>",
+  "publish": true
+}
+```
+
+Save that intent as `.github/release-requests/windows-finalization.json`.
+Its dispatcher runs only when that file reaches `main`; the release-branch
+addition starts nothing. The main event dispatches the existing finalizer with
+the exact candidate identifiers and an `expected_source` check on the main event SHA. It retains a distinct dispatch receipt and
+never rebuilds native packages. Both dispatchers use included public repository
+Actions capacity and require no new App permission, personal token, owner
+browser, or Vercel preview.
+
+Use the existing `release-desktop.yml` workflow from the reviewed release branch
+with these explicit inputs:
+
+```json
+{
+  "dry_run": "true",
+  "unsigned_dry_run": "false",
+  "native_signing": "false",
+  "windows_only": "true",
+  "windows_unsigned_release": "true"
+}
+```
+
+This runs the source/version, production ZK, dependency, resource and packaging
+checks, builds both Windows installers, and invokes the existing actual native
+install/upgrade/recovery workflow. The native receipt binds installer and
+installed executable hashes, founder identity/message continuity, live embedded
+backend startup and WebSocket connectivity. The workflow stages a draft only
+after those checks succeed. It never enables a Vercel preview.
+
+The Windows-only manifest states its scope and deliberately contains no
+`latest.json`. Finalization uses the existing `release-desktop.yml` workflow
+without rebuilding any package. First dispatch a validation-only finalization:
+
+```json
+{
+  "finalize_run": "<successful Windows candidate run ID>",
+  "reassemble_source": "<exact candidate source SHA>",
+  "existing_draft_id": "<source draft ID from the candidate upload receipt>",
+  "dry_run": "true"
+}
+```
+
+After the coordinated main promotion, dispatch the same inputs with
+`dry_run=false`. Both the native source and the finalizer revision must be
+ancestors of main. The finalizer authenticates the completed Windows build,
+both actual installer acceptance jobs, the immutable assembly, and the source
+draft's complete asset inventory. It verifies updater signatures again, preserves
+every payload byte, and changes only `downloads.json` tag/URL and `SHA256SUMS`
+for `v<version>`. It publishes with `make_latest=false` using only the job's
+`GITHUB_TOKEN`; no App credential or personal token is used for publication.
+GitHub does not recursively trigger tag-push builds from that workflow token:
+https://docs.github.com/en/actions/concepts/security/github_token .
+
+The finalization receipt records source/run/draft/artifact identities, main
+ancestry, publisher-signing status and anonymous EXE/MSI download hashes.
+If post-publication download verification is interrupted, rerun finalization:
+an existing published release must match the exact source, tag, notes and every
+asset digest; it is then verified read-only without replacement or republication.
+The original candidate draft remains available as source evidence. Pin the
+website's Windows links to the final release while preserving macOS/Linux links.
+Retain `windows-release-finalization.json` and the native acceptance evidence.
+
+The signing implementation is retained. A future publisher-signed build uses
+`windows_unsigned_release=false` and `native_signing=true` with the approved
+certificate, expected thumbprint and HTTPS timestamp service. The waiver is
+Windows-only; it cannot waive Apple signing, updater authentication, production
+resources, or installer validation.
+
+Recovery uses the existing `reassemble_run` and `reassemble_source` inputs.
+The retriever derives Windows-only scope from the original successful Windows
+build, both native installer acceptance jobs, and exact-source artifact inventory.
+It refuses missing or failed native gates. Only that authenticated scope skips
+Linux DEB signing and Linux updater-variant metadata; reassembly still verifies
+Windows updater signatures and emits no shared `latest.json`. The complete
+platform matrix remains mandatory for a full release.
+
+The distinct managed Array path retains its existing publisher policy. Do not
+misrepresent an unsigned standalone package as satisfying Array's publisher pin.
+
+Applicable changed boundaries: KQRS-I-03 traceable delivery, Q-10 key custody,
+G-06 explicit owner-authorized signing transition, and V-01/V-02 exact evidence.
+The Windows publisher-signature property is intentionally absent and must not be
+reported as verified. The exit from this transition is a later signed release
+with verified publisher identity and installer acceptance.
 
 ## Published baseline
 

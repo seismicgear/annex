@@ -108,6 +108,9 @@ allow = ["LicenseRef-Annex-Community-2.1"]
 [[licenses.exceptions]]
 name = "annex-desktop"
 allow = ["LicenseRef-Annex-Community-2.1"]
+[[licenses.exceptions]]
+name = "annex-macos-updater"
+allow = ["LicenseRef-Annex-Community-2.1"]
 
 [bans]
 multiple-versions = "warn"

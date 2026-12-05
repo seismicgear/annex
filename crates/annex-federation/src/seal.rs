@@ -213,10 +213,9 @@ pub fn open(blob: &[u8], recipient: &SigningKey) -> Result<Vec<u8>, SealError> {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn keypair() -> (SigningKey, VerifyingKey) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let vk = sk.verifying_key();
         (sk, vk)
     }

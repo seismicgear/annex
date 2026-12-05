@@ -36,7 +36,8 @@ pub async fn accept(
     pseudonym: &str,
     session_token: Option<&str>,
 ) -> AcceptedAuthor {
-    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key =
+        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let handshake = annex_vrp::VrpFederationHandshake {
         anchor_snapshot: annex_vrp::VrpAnchorSnapshot::new(&[], &[]).unwrap(),
         capability_contract: annex_vrp::VrpCapabilitySharingContract {

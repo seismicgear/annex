@@ -169,7 +169,7 @@ pub fn backfill_outbox(state: &AppState) -> Result<(), FederationError> {
                 && value
                     .get("created_at")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_err())
+                    .is_some_and(|v| annex_types::clock::Timestamp::parse_rfc3339(v).is_err())
             {
                 let mut envelope: annex_federation::FederatedMessageEnvelope =
                     serde_json::from_value(value.clone())?;
@@ -268,7 +268,7 @@ pub async fn serve(
     }
     check_freshness(
         &request.created_at,
-        chrono::Utc::now(),
+        annex_types::clock::Timestamp::now(),
         120,
         30,
         DeliveryMode::Live,
@@ -436,7 +436,7 @@ pub async fn recover_channel(
         after_seq,
         max_envelopes: MAX_BATCH,
         nonce: uuid::Uuid::new_v4().to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
         signature: String::new(),
     };
     request.signature = hex::encode(

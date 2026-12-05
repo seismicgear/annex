@@ -10,7 +10,6 @@ use annex_identity::MerkleTree;
 use annex_server::{app, background::drain_outbox_batch, middleware::RateLimiter, AppState};
 use annex_types::ServerPolicy;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::sync::{Arc, Mutex, RwLock};
 
 fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
@@ -19,7 +18,7 @@ fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk:
 
 fn build_state(pool: annex_db::DbPool, local_server_id: i64) -> AppState {
     let tree = MerkleTree::new(20).unwrap();
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
 
     AppState {
         pool,
@@ -86,7 +85,7 @@ async fn outbox_worker_refuses_to_post_to_private_peer_url() {
     // the enqueue-time gate by inserting directly — this models the
     // "URL was changed after enqueue" case without needing to twiddle
     // wall-clock timing.
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let pubkey_hex = hex::encode(signing_key.verifying_key().as_bytes());
     conn.execute(
         "INSERT INTO instances (base_url, public_key, label, status) \
@@ -157,7 +156,7 @@ async fn outbox_worker_does_not_drop_public_peer_url() {
     .unwrap();
     let local_server_id = conn.last_insert_rowid();
 
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let pubkey_hex = hex::encode(signing_key.verifying_key().as_bytes());
     // RFC 5737 documentation IP — guaranteed not to resolve.
     conn.execute(

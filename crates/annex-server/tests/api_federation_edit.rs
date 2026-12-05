@@ -18,7 +18,6 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
@@ -53,7 +52,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
     .unwrap();
     let local_server_id = conn.last_insert_rowid();
 
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let remote_key = SigningKey::generate(&mut csprng);
     let remote_public_key_hex = hex::encode(remote_key.verifying_key().as_bytes());
     conn.execute(
@@ -153,9 +152,10 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
 }
 
 fn iso_at(offset_seconds: i64) -> String {
-    (chrono::Utc::now() + chrono::Duration::seconds(offset_seconds))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    annex_types::clock::Timestamp::now()
+        .checked_add_seconds(offset_seconds)
+        .unwrap()
+        .to_rfc3339_seconds()
 }
 
 fn signed_edit(
@@ -397,7 +397,9 @@ async fn relay_edit_enqueues_per_event_outbox_rows() {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(SigningKey::generate(&mut OsRng)),
+        signing_key: Arc::new(SigningKey::generate(&mut rand_core_10::UnwrapErr(
+            getrandom_04::SysRng,
+        ))),
         public_url: Arc::new(RwLock::new("http://local-origin.example".to_string())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: RateLimiter::new(),

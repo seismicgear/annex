@@ -279,7 +279,7 @@ impl IdentityService {
                     IdentityServiceError::Forbidden("Invalid or expired invite code.".to_string())
                 })?;
                 if let Some(ref exp) = expires_at {
-                    let now = chrono::Utc::now().naive_utc();
+                    let now = annex_types::clock::Timestamp::now();
                     if crate::api_invite::invite_expires_at_is_past(exp, now) {
                         return Err(IdentityServiceError::Forbidden(
                             "Invalid or expired invite code.".to_string(),
@@ -881,7 +881,7 @@ impl IdentityService {
             // makes re-authentication require a live prover, so it has to be
             // the first gate, not a later one.
             if let Some(ref challenge) = challenge_hex {
-                let now = chrono::Utc::now().timestamp();
+                let now = annex_types::clock::Timestamp::now().timestamp();
                 let outcome = crate::api_zk_challenge::consume_challenge(
                     &tx,
                     state.server_id,

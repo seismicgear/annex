@@ -216,10 +216,9 @@ pub fn verify_join_token(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn fresh_secret() -> [u8; 32] {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         derive_voice_token_secret(&key)
     }
 
@@ -328,7 +327,7 @@ mod tests {
         // Domain-separation regression. The voice secret is derived from
         // the signing key with a different prefix; using the WS-shaped
         // secret directly must NOT verify a voice token.
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let voice_secret = derive_voice_token_secret(&key);
         let token = generate_join_token("ch-1", "alice", &voice_secret, 60).unwrap();
 

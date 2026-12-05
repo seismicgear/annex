@@ -1,0 +1,12 @@
+{
+  "source": "c89600d6ea80ecf45bcb6af448299a2be75a552a",
+  "cases": [
+    "OwnershipTests.test_stop_preserves_unowned_listener_and_client",
+    "OwnershipTests.test_start_preserves_unowned_listener_before_build",
+    "OwnershipTests.test_legacy_pid_and_database_pointers_are_not_ownership"
+  ],
+  "expectedReturnCode": 1,
+  "actualReturnCode": 1,
+  "durationSeconds": 10.593,
+  "log": "baseline-regression.log"
+}

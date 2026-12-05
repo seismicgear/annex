@@ -90,7 +90,8 @@ async fn harness(channel_type: ChannelType) -> Harness {
         let conn = pool.get().unwrap();
         MerkleTree::restore(&conn, 20).unwrap()
     };
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing_key =
+        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),

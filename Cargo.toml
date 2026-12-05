@@ -13,6 +13,7 @@ members = [
     "crates/annex-db",
     "crates/annex-types",
     "crates/annex-desktop",
+    "crates/annex-macos-updater",
 ]
 
 [workspace.package]
@@ -46,9 +47,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2"
 
 # Database
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.36"
 
 # Identity / crypto (placeholders for Phase 1)
 sha2 = "0.10"
@@ -58,7 +59,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 
 # Date/time
-chrono = "0.4"
+time = { version = "0.3.47", features = ["large-dates"] }
 
 # HTTP client — use rustls only; disable default-tls (native-tls) to avoid
 # compiling the schannel/OpenSSL stack alongside rustls.

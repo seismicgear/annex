@@ -67,7 +67,8 @@ async fn test_ws_lifecycle() {
         Err(_) => annex_identity::zk::generate_dummy_vkey(),
     };
 
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing_key =
+        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let at_rest_cipher =
         annex_server::at_rest::MessageCipher::from_signing_key(&signing_key.to_bytes());
     let state = AppState {

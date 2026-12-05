@@ -44,7 +44,7 @@ async fn setup_app() -> axum::Router {
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
@@ -175,7 +175,7 @@ async fn test_attest_membership_invalid_signature() {
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
@@ -285,7 +285,7 @@ async fn test_attest_membership_valid_signature_fails_network() {
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
@@ -457,7 +457,7 @@ async fn setup_app_with_known_instance(
         federation_attestation_vkey: None,
         server_id: 1,
         signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand::rngs::OsRng,
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
         )),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),

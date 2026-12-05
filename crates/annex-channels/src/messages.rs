@@ -234,10 +234,10 @@ pub fn edit_message_in_transaction(
     }
 
     // Time window check
-    let created = chrono::NaiveDateTime::parse_from_str(&msg.created_at, "%Y-%m-%d %H:%M:%S")
+    let created = annex_types::clock::Timestamp::parse_sqlite(&msg.created_at)
         .map_err(|_| ChannelError::NotFound("invalid created_at timestamp".to_string()))?;
-    let now = chrono::Utc::now().naive_utc();
-    if (now - created).num_seconds() > EDIT_WINDOW_SECONDS {
+    let now = annex_types::clock::Timestamp::now();
+    if now.whole_seconds_since(created) > EDIT_WINDOW_SECONDS {
         return Err(ChannelError::NotFound(
             "edit window has expired".to_string(),
         ));
@@ -297,10 +297,10 @@ pub fn delete_message_in_transaction(
     }
 
     // Time window check
-    let created = chrono::NaiveDateTime::parse_from_str(&msg.created_at, "%Y-%m-%d %H:%M:%S")
+    let created = annex_types::clock::Timestamp::parse_sqlite(&msg.created_at)
         .map_err(|_| ChannelError::NotFound("invalid created_at timestamp".to_string()))?;
-    let now = chrono::Utc::now().naive_utc();
-    if (now - created).num_seconds() > EDIT_WINDOW_SECONDS {
+    let now = annex_types::clock::Timestamp::now();
+    if now.whole_seconds_since(created) > EDIT_WINDOW_SECONDS {
         return Err(ChannelError::NotFound(
             "delete window has expired".to_string(),
         ));

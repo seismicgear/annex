@@ -1,5 +1,7 @@
 # Compile the exact verified vendored source, including its private wire tests.
-# Dependency declarations mirror the reviewed vendored manifest, including its maintained curve parents.
+# Runtime dependencies mirror the reviewed vendored manifest, including its maintained curve parents.
+# Chrono appeared only in disabled upstream debug-logging comments, so the unused
+# dev dependency is omitted; the same complete private wire-test source is compiled.
 [package]
 name = "annex-dtls-regressions"
 version = "0.1.0"
@@ -132,14 +134,11 @@ default-features = false
 package = "webrtc-util"
 
 [dependencies.x25519-dalek]
-version = "2"
+version = "3"
 features = ["static_secrets"]
 
 [dependencies.x509-parser]
 version = "0.16"
-
-[dev-dependencies.chrono]
-version = "0.4.28"
 
 [dev-dependencies.clap]
 version = "3"

@@ -22,7 +22,6 @@ use annex_identity::MerkleTree;
 use annex_server::{app, middleware::RateLimiter, AppState};
 use annex_types::ServerPolicy;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -180,7 +179,7 @@ fn add_sender_nullifier(pool: &DbPool) {
 }
 
 fn a_message(state: &AppState, id: &str, content: &str) -> annex_channels::Message {
-    let created_at = chrono::Utc::now().to_rfc3339();
+    let created_at = annex_types::clock::Timestamp::now().to_rfc3339();
     let conn = state.pool.get().unwrap();
     conn.execute("INSERT INTO messages(server_id,channel_id,message_id,sender_pseudonym,content,created_at) VALUES(?1,?2,?3,?4,?5,?6)",rusqlite::params![state.server_id, CHANNEL_ID,id,SENDER,state.message_cipher().encrypt(content).unwrap(),created_at]).unwrap();
     annex_channels::Message {
@@ -279,7 +278,7 @@ async fn serve(router: axum::Router) -> (String, SocketAddr) {
 /// real HTTP, and B stores it.
 #[tokio::test]
 async fn a_message_relayed_on_server_a_arrives_in_server_bs_database() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let key_b = SigningKey::generate(&mut csprng);
     let pub_a = hex::encode(key_a.verifying_key().as_bytes());
@@ -341,7 +340,7 @@ async fn a_message_relayed_on_server_a_arrives_in_server_bs_database() {
 /// The default is unchanged: a loopback peer is still refused at enqueue.
 #[tokio::test]
 async fn a_private_peer_is_still_refused_when_the_flag_is_off() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let key_b = SigningKey::generate(&mut csprng);
     let pub_b = hex::encode(key_b.verifying_key().as_bytes());
@@ -377,7 +376,7 @@ async fn a_private_peer_is_still_refused_when_the_flag_is_off() {
 /// URL is refused whether or not the flag is set.
 #[tokio::test]
 async fn the_flag_does_not_admit_a_non_http_peer_url() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let (state_a, pool_a, server_a_id) = build_state("a", key_a, "http://127.0.0.1:1/", true);
     add_federated_channel(&pool_a, server_a_id);
@@ -428,7 +427,7 @@ async fn a_dead_peer_url() -> String {
 
 #[tokio::test]
 async fn a_message_queued_while_a_peer_is_down_is_delivered_when_it_returns() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let key_b = SigningKey::generate(&mut csprng);
     let pub_a = hex::encode(key_a.verifying_key().as_bytes());
@@ -539,7 +538,7 @@ async fn a_message_queued_while_a_peer_is_down_is_delivered_when_it_returns() {
 /// what matters is how many copies a member would see.
 #[tokio::test]
 async fn re_delivering_the_same_message_does_not_duplicate_it() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let key_b = SigningKey::generate(&mut csprng);
     let pub_a = hex::encode(key_a.verifying_key().as_bytes());
@@ -600,7 +599,7 @@ async fn re_delivering_the_same_message_does_not_duplicate_it() {
 /// a single self-hosted box that is down takes the whole federation with it.
 #[tokio::test]
 async fn an_unreachable_peer_does_not_block_a_healthy_one() {
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let key_a = SigningKey::generate(&mut csprng);
     let key_b = SigningKey::generate(&mut csprng);
     let key_dead = SigningKey::generate(&mut csprng);

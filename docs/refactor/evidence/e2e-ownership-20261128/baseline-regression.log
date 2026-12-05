@@ -1,0 +1,47 @@
+test_stop_preserves_unowned_listener_and_client (__main__.OwnershipTests.test_stop_preserves_unowned_listener_and_client) ... FAIL
+test_start_preserves_unowned_listener_before_build (__main__.OwnershipTests.test_start_preserves_unowned_listener_before_build) ... FAIL
+test_legacy_pid_and_database_pointers_are_not_ownership (__main__.OwnershipTests.test_legacy_pid_and_database_pointers_are_not_ownership) ... FAIL
+
+======================================================================
+FAIL: test_stop_preserves_unowned_listener_and_client (__main__.OwnershipTests.test_stop_preserves_unowned_listener_and_client)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 132, in test_stop_preserves_unowned_listener_and_client
+    result = self.assert_refused_and_alive(listener)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 124, in assert_refused_and_alive
+    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+AssertionError: 0 == 0 : [e2e] Killing stray process on port 53321 (PID 8 )
+
+
+======================================================================
+FAIL: test_start_preserves_unowned_listener_before_build (__main__.OwnershipTests.test_start_preserves_unowned_listener_before_build)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 137, in test_start_preserves_unowned_listener_before_build
+    result = self.assert_refused_and_alive(self.listener(), "start_server")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 125, in assert_refused_and_alive
+    self.assertIsNone(process.poll(), result.stdout + result.stderr)
+AssertionError: -15 is not None : [e2e] Killing stray process on port 34499 (PID 25 )
+[e2e] Preparing ZK artifacts...
+}
+
+Node.js v24.22.3
+
+
+======================================================================
+FAIL: test_legacy_pid_and_database_pointers_are_not_ownership (__main__.OwnershipTests.test_legacy_pid_and_database_pointers_are_not_ownership)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 148, in test_legacy_pid_and_database_pointers_are_not_ownership
+    self.assert_refused_and_alive(process)
+  File "/workspace/scratch/b7f9c160ad6e/audit/annex/repo/scripts/tests/e2e_server_ownership_test.py", line 124, in assert_refused_and_alive
+    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+AssertionError: 0 == 0 : [e2e] Stopping server (PID 52)...
+
+
+----------------------------------------------------------------------
+Ran 3 tests in 10.504s
+
+FAILED (failures=3)

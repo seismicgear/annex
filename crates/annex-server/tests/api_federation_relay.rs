@@ -9,7 +9,6 @@ use axum::{
     http::{Request, StatusCode},
 };
 use ed25519_dalek::{Signer, SigningKey};
-use rand::rngs::OsRng;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
@@ -37,7 +36,7 @@ async fn test_receive_federated_message() {
     let local_server_id = conn.last_insert_rowid();
 
     // 2. Seed Remote Instance
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let remote_signing_key = SigningKey::generate(&mut csprng);
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
@@ -254,7 +253,7 @@ async fn setup_relay_fixture(
     .unwrap();
     let local_server_id = conn.last_insert_rowid();
 
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let remote_signing_key = SigningKey::generate(&mut csprng);
     let remote_public_key_hex = hex::encode(remote_signing_key.verifying_key().as_bytes());
     let remote_origin = "http://remote-server.com".to_string();
@@ -370,7 +369,7 @@ async fn test_receive_federated_message_rejects_invalid_signature() {
 
     // Build a syntactically valid envelope but sign it with a *different*
     // key than the one registered for this remote in `instances`.
-    let mut csprng = OsRng;
+    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
     let attacker_key = SigningKey::generate(&mut csprng);
 
     let message_id = "msg-bad-sig";

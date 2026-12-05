@@ -17,7 +17,7 @@ pub fn check_nullifier_exists(
     topic: &str,
     nullifier_hex: &str,
 ) -> Result<bool, IdentityError> {
-    let count: usize = conn
+    let count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM zk_nullifiers WHERE topic = ?1 AND nullifier_hex = ?2",
             [topic, nullifier_hex],

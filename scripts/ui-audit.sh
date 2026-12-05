@@ -30,12 +30,13 @@ cd "$REPO_ROOT"
 
 # ── ONE RUN AT A TIME ──────────────────────────────────────────────────────
 #
-# `e2e-server.sh start` stops whatever holds port 3000 before starting its own
-# server, so a second audit launched while one is in flight kills the first
-# one's server mid-capture and the two then fight over the port. Neither side
-# reports a collision: the victim logs ordinary capture failures, and the new
-# run fails its founder setup with "founder must be the earliest registrant"
-# because it is talking to a database it did not create.
+# Before launch ownership was checked, `e2e-server.sh start` stopped whatever
+# held port 3000. A second run could kill the first server mid-capture; the
+# victim logged ordinary capture failures and the new run failed its founder
+# setup while talking to a database it had not created. The harness now
+# preserves foreign listeners and stops only its recorded launch. This audit
+# lock also prevents another audit from restarting the same checkout's owned
+# server mid-capture.
 #
 # That cost two full cycles and a wrong diagnosis before it was understood, and
 # writing the rule down in CLAUDE.md did not stop it happening again — the

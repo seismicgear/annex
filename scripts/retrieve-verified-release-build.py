@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import zipfile
+from verified_release_build import verify_build_scope
 
 repo = os.environ['GITHUB_REPOSITORY']
 source = os.environ['SUBJECT_COMMIT']
@@ -16,14 +17,6 @@ assert repo == 'seismicgear/annex'
 assert re.fullmatch(r'[a-f0-9]{40}', source)
 assert re.fullmatch(r'[1-9][0-9]*', run_id)
 assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd='subject', text=True).strip() == source
-expected_jobs = {
-    'Pre-flight gates', 'Build (server container image)', 'Build (server tarball)',
-    'Build (Windows x86_64, required)', 'Build (Linux x86_64, required)',
-    'Build (macOS, required) (aarch64-apple-darwin, aarch64, macos-15)',
-    'Build (macOS, required) (x86_64-apple-darwin, x86_64, macos-15-intel)',
-    'release',
-}
-
 
 def api(endpoint):
     return json.loads(subprocess.check_output(['gh', 'api', endpoint]))
@@ -31,32 +24,15 @@ def api(endpoint):
 
 base = f'repos/{repo}'
 run = api(f'{base}/actions/runs/{run_id}')
-assert run['head_sha'] == source and str(run['id']) == run_id
-assert run['status'] == 'completed' and run['conclusion'] in ('success', 'failure')
-assert run['event'] == 'workflow_dispatch' and run['path'] == '.github/workflows/release-desktop.yml'
 jobs = api(f'{base}/actions/runs/{run_id}/jobs?per_page=100')
-assert jobs['total_count'] == len(jobs['jobs']) == len(expected_jobs)
-assert {row['name'] for row in jobs['jobs']} == expected_jobs
-for job in jobs['jobs']:
-    assert job['head_sha'] == source and job['status'] == 'completed'
-    if job['name'] == 'release' and job['conclusion'] == 'failure':
-        failed = [row['name'] for row in job['steps'] if row['conclusion'] == 'failure']
-        assert failed == ['Create GitHub Release'], 'Only an upload failure may be recovered'
-        stages = [row for row in job['steps'] if row['name'] == 'Verify signatures and assemble canonical release assets']
-        assert len(stages) == 1 and stages[0]['conclusion'] == 'success'
-    else:
-        assert job['conclusion'] == 'success', f"Native gate failed: {job['name']}"
-    if job['name'].startswith('Build (macOS,'):
-        steps = [row for row in job['steps'] if row['name'] == 'Verify sealed macOS application and embedded code']
-        assert len(steps) == 1 and steps[0]['conclusion'] == 'success'
-    if job['name'] == 'Build (Windows x86_64, required)':
-        for gate in ('Verify authenticated WebView2 installer prerequisites',
-                     'Exercise Windows installer prerequisite failures and repairs'):
-            steps = [row for row in job['steps'] if row['name'] == gate]
-            assert len(steps) == 1 and steps[0]['conclusion'] == 'success'
 inventory = api(f'{base}/actions/runs/{run_id}/artifacts?per_page=100')
-assert inventory['total_count'] == len(inventory['artifacts']) <= 100
-artifacts = [row for row in inventory['artifacts'] if not row['name'].endswith('.dockerbuild')]
+release_scope = verify_build_scope(run, jobs, inventory, source, run_id)
+windows_unsigned = release_scope == 'windows' and any(
+    step['name'] == 'Verify Windows publisher signatures and timestamps' and step['conclusion'] == 'skipped'
+    for job in jobs['jobs'] if job['name'] == 'Build (Windows x86_64, required)' for step in job['steps'])
+artifacts = [row for row in inventory['artifacts']
+             if not row['name'].endswith('.dockerbuild')
+             and row['name'] not in ('verified-release-assembly', 'release-draft-upload')]
 assert len({row['name'] for row in artifacts}) == len(artifacts)
 root = Path('subject/artifacts')
 root.mkdir(exist_ok=False)
@@ -104,5 +80,14 @@ for artifact in artifacts:
 Path('assembly-provenance.json').write_text(json.dumps(dict(
     source_commit=source, original_build_run=run_id, original_conclusion=run['conclusion'],
     assembly_run=os.environ['GITHUB_RUN_ID'], assembly_harness_commit=os.environ['GITHUB_SHA'],
-    read_only=True, no_native_payload_rebuilt=True, original_jobs=jobs['jobs'],
+    read_only=True, no_native_payload_rebuilt=True, release_scope=release_scope,
+    windows_only_publisher_unsigned=windows_unsigned, original_jobs=jobs['jobs'],
     original_artifacts=recorded), indent=2) + '\n')
+
+# The reusable workflow consumes only the scope authenticated above. Never take
+# this from an input that could bypass a failed native platform.
+if os.environ.get('GITHUB_OUTPUT'):
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+        output.write(f"release_scope={release_scope}\n")
+        output.write(f"windows_only={str(release_scope == 'windows').lower()}\n")
+        output.write(f"windows_unsigned={str(windows_unsigned).lower()}\n")

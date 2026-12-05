@@ -64,7 +64,9 @@ fn state(pool: annex_db::DbPool, root: &Path) -> AppState {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
+            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        )),
         public_url: Arc::new(RwLock::new("http://localhost:3002".into())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: crate::middleware::RateLimiter::new(),
@@ -147,7 +149,8 @@ fn fixture() -> Fixture {
     conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,'general','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9')",[]).unwrap();
     conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex) VALUES(1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,?2)",params![ALICE_DEVICE.to_string(),certified_fixture()["certificates"][0]["x25519_pub_hex"].as_str().unwrap()]).unwrap();
     conn.execute("INSERT INTO messages(server_id,channel_id,message_id,sender_pseudonym,content) VALUES(1,'general','message','author','opaque')",[]).unwrap();
-    let origin = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let origin =
+        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
     let key = hex::encode(origin.verifying_key().to_bytes());
     conn.execute("INSERT INTO instances(base_url,public_key,label,status) VALUES('http://localhost:3000',?1,'Origin','ACTIVE')",[&key]).unwrap();
     conn.execute("INSERT INTO federation_agreements(local_server_id,remote_instance_id,alignment_status,transfer_scope,agreement_json,active) VALUES(1,1,'ALIGNED','FULL_KNOWLEDGE_BUNDLE','{}',1)",[]).unwrap();
@@ -210,7 +213,7 @@ fn progress(f: &Fixture) -> (u64, String) {
         .query_row(
             "SELECT committed_bytes,status FROM federated_upload_transfers",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get::<_, SqlU64>(0)?.0, r.get(1)?)),
         )
         .unwrap()
 }
@@ -918,7 +921,7 @@ fn origin_fixture() -> Fixture {
     conn.execute("UPDATE channel_authorities SET authority_identity=?1,authority_key_hex=?2,authority_url=?3,authority_peer_id=NULL,local_authority=1,head_seq=7,head_hash=?4 WHERE server_id=1 AND channel_id='general'",params![local,local_key,f.state.get_public_url(),f.accepted.accepted_event_hash]).unwrap();
     conn.execute("INSERT INTO channel_authority_attachment_bindings(server_id,channel_id,message_id,attachment_id,accepted_seq,accepted_hash,descriptor_json) VALUES(1,'general','message',?1,7,?2,?3)",params![d.attachment_id,f.accepted.accepted_event_hash,serde_json::to_string(d).unwrap()]).unwrap();
     let relative = format!("chat/files/{}.bin", d.attachment_id);
-    conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,lifecycle) VALUES(1,?1,'author','encrypted.bin','application/octet-stream',?2,'chat','general','file',1,1,?3,?4,?5,'ready')",params![d.attachment_id,d.size_bytes,d.key_id,d.ciphertext_sha256,relative]).unwrap();
+    conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,lifecycle) VALUES(1,?1,'author','encrypted.bin','application/octet-stream',?2,'chat','general','file',1,1,?3,?4,?5,'ready')",params![d.attachment_id,SqlU64(d.size_bytes),d.key_id,d.ciphertext_sha256,relative]).unwrap();
     drop(conn);
     let path = upload_service::confined_path(f.dir.path(), &relative, true).unwrap();
     fs::write(path, &f.bytes).unwrap();
@@ -1471,7 +1474,7 @@ fn descriptor_fixture() -> Fixture {
     )
     .unwrap();
     conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,lifecycle) VALUES(1,?1,?2,'encrypted.bin','application/octet-stream',?3,'chat','general','file',1,1,?4,?5,?6,'ready')",
-        params![d.attachment_id,ALICE,d.size_bytes,d.key_id,d.ciphertext_sha256,format!("chat/files/{}.bin",d.attachment_id)]).unwrap();
+        params![d.attachment_id,ALICE,SqlU64(d.size_bytes),d.key_id,d.ciphertext_sha256,format!("chat/files/{}.bin",d.attachment_id)]).unwrap();
     drop(conn);
     f
 }
@@ -1497,7 +1500,7 @@ fn bootstrap_fixture(plaintext: bool) -> Fixture {
     fs::write(path, &f.bytes).unwrap();
     let conn = f.state.pool.get().unwrap();
     conn.execute("UPDATE uploads SET storage_path=?1,encrypted=?2,epoch=?3,key_id=?4,size_bytes=?5,ciphertext_sha256=?6,original_filename=?7,content_type=?8 WHERE upload_id=?9",
-        params![relative,!plaintext,(!plaintext).then_some(d.epoch),(!plaintext).then_some(d.key_id.as_str()),d.size_bytes,d.ciphertext_sha256,d.filename(),d.content_type(),d.attachment_id]).unwrap();
+        params![relative,!plaintext,(!plaintext).then_some(SqlU64(d.epoch)),(!plaintext).then_some(d.key_id.as_str()),SqlU64(d.size_bytes),d.ciphertext_sha256,d.filename(),d.content_type(),d.attachment_id]).unwrap();
     conn.execute(
         "INSERT INTO message_uploads(server_id,message_id,upload_id) VALUES(1,'message',?1)",
         [&d.attachment_id],

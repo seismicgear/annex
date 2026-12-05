@@ -20,8 +20,7 @@ Upstream issue: https://github.com/webrtc-rs/webrtc/issues/417
 
 The November 8, 2026 dependency repair moves only the P-256/P-384 parents to
 0.14.0, explicitly enables P-384 ECDH, and aligns sec1 to 0.8. The adapter uses
-the current `Generate` and `Sec1Point` APIs. It retains X25519's existing generator
-and supports all three original named groups. The active application and DTLS
+the current `Generate` and `Sec1Point` APIs. It supports all three original named groups. The active application and DTLS
 harness locks resolve elliptic-curve 0.14.3 and crypto-bigint 0.7.10, removing
 RUSTSEC-2026-0387 without a local arithmetic backport. Additional tests in the
 existing mandatory supported-group filter cover mutual ECDH, independent ring
@@ -30,6 +29,13 @@ agreement, invalid SEC1 encodings and private-key/group mismatches.
 The original published `Cargo.toml.orig` and `Cargo.lock` remain source-custody
 inventory. Cargo uses the explicitly patched normalized manifest and the active
 workspace or standalone regression lockfile.
+
+The December 1, 2026 repair upgrades X25519 to 3.0.0, allowing the repaired
+curve25519-dalek 5.1 arithmetic (RUSTSEC-2026-0620). Its existing operating-system
+RNG fills the 32-byte seed through a fallible API before StaticSecret construction.
+No local arithmetic fork or advisory exception is used. The mandatory source and
+resolved-graph gate rejects older X25519/curve copies; the independent ring and
+wire-negotiation tests remain mandatory.
 
 ## webrtc-util 0.9.0
 
@@ -119,11 +125,13 @@ builder API; every assertion is retained.
 
 ## Verification
 
-The updater 2.14.0 archive is also preserved byte for byte. Its only patch is
-the Windows ZIP dependency requirement, from withdrawn major 4 to exact 9.0.3.
-Updater verification, installation and rollback code are unchanged. Cargo
+The updater 2.14.0 archive is also preserved byte for byte. Its Windows ZIP dependency is exact 9.0.5, with explicit local/central header
+consistency validation before any installer bytes are extracted. This addresses
+RUSTSEC-2026-0548, whose upstream check is opt-in. Signature verification,
+installation and rollback behavior are retained. Cargo
 metadata must resolve only that reviewed reader, and the preflight exercises
-its actual extraction API with installer bytes and a path-traversal fixture.
+its actual validation/extraction API with installer bytes, path traversal, and
+inconsistent local filename/CRC fixtures.
 This is a dependency compatibility patch, not a claimed upstream updater release.
 No yanked-package exception or audit bypass is configured.
 

@@ -598,9 +598,9 @@ mod tests {
         ChunkRequest,
         ChunkResponse,
     ) {
-        let requester = SigningKey::generate(&mut rand::rngs::OsRng);
-        let origin = SigningKey::generate(&mut rand::rngs::OsRng);
-        let authority = SigningKey::generate(&mut rand::rngs::OsRng);
+        let requester = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+        let origin = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+        let authority = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
         let bytes = vec![0x93; CHUNK_BYTES as usize];
         let intent = ReadIntent {
             version: 1,

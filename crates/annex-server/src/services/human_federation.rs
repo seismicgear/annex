@@ -89,7 +89,7 @@ impl MembershipReceipt {
             || self.authority_identity != request.authority_identity
             || self.request_hash != authority::digest(&request.signing_value())
             || self.expires_at != request.expires_at
-            || self.expires_at <= chrono::Utc::now().timestamp()
+            || self.expires_at <= annex_types::clock::Timestamp::now().timestamp()
             || authority::server_identity(key)? != self.authority_identity
         {
             return Err(Error::Forbidden(
@@ -133,7 +133,7 @@ pub fn build(
     }
     let certificate = channel_manifest::require_certified_device(conn, state, pid, device)?;
     device_certificates::validate_publication(conn, state, pid, &certificate)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     let mut request = HumanMembership {
         version: 1,
         participant_type: "HUMAN".into(),
@@ -166,7 +166,7 @@ pub fn accept(
     state: &AppState,
     request: &HumanMembership,
 ) -> Result<MembershipReceipt, Error> {
-    let now = chrono::Utc::now().timestamp();
+    let now = annex_types::clock::Timestamp::now().timestamp();
     if request.version != 1
         || request.participant_type != "HUMAN"
         || request.channel_id.is_empty()
