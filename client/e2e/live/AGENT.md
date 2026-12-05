@@ -1,5 +1,22 @@
 # Real model agent session
 
+<!-- BEGIN KI-MODEL-INSTRUCTION-ROUTING -->
+## Model-specific instruction routing
+
+This scoped `AGENT.md` supplements the applicable `AGENTS.md` instructions.
+
+`CLAUDE.md` is for Claude agents. Non-Claude agents follow all applicable
+`AGENTS.md` files, including inherited root and scoped instructions. They fall
+back to `CLAUDE.md` only when no applicable `AGENTS.md` exists; absence in the
+current directory alone does not satisfy that condition.
+
+This routing takes precedence over generic `CLAUDE.md` references, including
+subordinate or preserved source copies. Claude-specific safeguards remain Claude-only. Claude
+agents also follow applicable `AGENTS.md`. Architecture, security and
+cryptographic floors, current owner authorization, owner Stop and substantive
+non-model-specific `AGENTS.md` rules remain unchanged.
+<!-- END KI-MODEL-INSTRUCTION-ROUTING -->
+
 This lane requires a fresh isolated server, native voice, functioning Piper
 TTS and Whisper STT, and an installed real Ollama model. It launches the actual
 `scripts/live/agent.mjs` runtime, which registers the founder and two independent
