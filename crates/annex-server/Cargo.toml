@@ -16,6 +16,7 @@ name = "annex-server"
 path = "src/main.rs"
 
 [dependencies]
+protected-webrtc = { package = "webrtc", version = "=0.20.0-beta.2", path = "../../third_party/webrtc" }
 annex-pq = { workspace = true }
 annex-membership-proof = { workspace = true }
 anyhow = "1"
@@ -39,6 +40,10 @@ futures-util = "0.3"
 tower = { workspace = true }
 tower-http = { workspace = true }
 http-body-util = { workspace = true }
+hyper = { version = "1.9", features = ["server", "http1"] }
+hyper-util = { version = "0.1.20", features = ["tokio", "service"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

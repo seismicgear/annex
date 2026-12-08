@@ -6,7 +6,7 @@ use rusqlite::{params,Connection,OptionalExtension};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use std::{collections::VecDeque,sync::{Mutex,OnceLock}};
+use std::{cell::RefCell,collections::VecDeque,sync::{Mutex,OnceLock}};
 use crate::{AppState,device_authority as authority,services::e2e_service::{self,E2eError}};
 pub const SUITE:&str="x25519+ml-kem768/ed25519+ml-dsa87";
 pub const PURPOSE:&str="annex-device-ownership";
@@ -188,22 +188,64 @@ pub fn admit_device_ownership(state:&AppState,c:&DeviceCertificate)->Result<Veri
 impl VerifiedDeviceOwnership{
     pub fn certificate_sha256(&self)->&str{&self.digest}
     pub fn certificate(&self)->&DeviceCertificate{&self.certificate}
+    pub(crate) fn check_current(&self,conn:&Connection,state:&AppState)->anyhow::Result<()>{
+        if state.shutdown.is_cancelled(){anyhow::bail!("device ownership was stopped");}
+        admitted_issuer(state,&self.certificate,false)?;
+        current_row(conn,state,&self.certificate,&self.digest)?;
+        Ok(())
+    }
     pub fn with_current<T>(&self,state:&AppState,effect:impl FnOnce(&Connection)->anyhow::Result<T>)->anyhow::Result<T>{
         crate::device_authority_peer::with_transaction(state,||{
-            if state.shutdown.is_cancelled(){anyhow::bail!("device ownership was stopped");}
-            // Capture every independent issuer lease before the SQL writer.
+            // Hold the independent issuer floor before the writer reservation.
             admitted_issuer(state,&self.certificate,false)?;
-            let mut conn=state.pool.get()?;
-            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            current_row(&tx,state,&self.certificate,&self.digest)?;
-            let value=effect(&tx)?;
-            current_row(&tx,state,&self.certificate,&self.digest)?;
-            admitted_issuer(state,&self.certificate,false)?;
-            crate::device_authority_peer::check_transaction()?;
-            if state.shutdown.is_cancelled(){anyhow::bail!("device ownership was stopped");}
-            tx.commit()?;Ok(value)
+            with_device_effect_connection(state,|conn|{
+                self.check_current(conn,state)?;
+                DEVICE_EFFECT.with(|slot|->anyhow::Result<()>{
+                    let mut slot=slot.borrow_mut();let scope=slot.as_mut().ok_or_else(||anyhow::anyhow!("device effect scope absent"))?;
+                    if !scope.ownerships.iter().any(|held|held.digest==self.digest){
+                        if scope.ownerships.len()>=128{anyhow::bail!("too many independently admitted devices in one effect");}
+                        scope.ownerships.push(self.clone());
+                    }Ok(())
+                })?;
+                let result=effect(conn)?;self.check_current(conn,state)?;Ok(result)
+            })
         })
     }
+}
+struct DeviceEffectScope{state:usize,ownerships:Vec<VerifiedDeviceOwnership>}
+thread_local!{static DEVICE_EFFECT:RefCell<Option<DeviceEffectScope>>=const{RefCell::new(None)};}
+struct DeviceEffectGuard;
+impl Drop for DeviceEffectGuard{fn drop(&mut self){DEVICE_EFFECT.with(|slot|{slot.borrow_mut().take();});}}
+fn check_device_effect(conn:&Connection,state:&AppState)->anyhow::Result<()>{
+    let ownerships=DEVICE_EFFECT.with(|slot|->anyhow::Result<Vec<VerifiedDeviceOwnership>>{
+        let slot=slot.borrow();let scope=slot.as_ref().ok_or_else(||anyhow::anyhow!("device effect scope absent"))?;
+        if scope.state!=std::ptr::from_ref(state) as usize{anyhow::bail!("device effect changed its AppState");}
+        Ok(scope.ownerships.clone())
+    })?;
+    for ownership in &ownerships{ownership.check_current(conn,state)?;}
+    crate::device_authority_peer::check_transaction()?;
+    if state.shutdown.is_cancelled(){anyhow::bail!("device effect was stopped");}Ok(())
+}
+/// One synchronous, same-process SQL reservation for the actual native effect.
+/// Composed source/destination media leases reuse the same held connection.
+/// Every admitted device is rechecked before the outer reservation commits;
+/// no proof mathematics or connection reference escapes this callback.
+pub fn with_device_effect_connection<T>(state:&AppState,effect:impl FnOnce(&Connection)->anyhow::Result<T>)->anyhow::Result<T>{
+    crate::device_authority_peer::with_transaction(state,||{
+        if state.shutdown.is_cancelled(){anyhow::bail!("device effect was stopped");}
+        let state_id=std::ptr::from_ref(state) as usize;
+        if let Some(existing)=DEVICE_EFFECT.with(|slot|slot.borrow().as_ref().map(|scope|scope.state)){
+            if existing!=state_id{anyhow::bail!("nested device effect changed its AppState");}
+            return crate::federation_application::with_effect_database(state,|conn|{
+                let result=effect(conn)?;check_device_effect(conn,state)?;Ok(result)
+            });
+        }
+        DEVICE_EFFECT.with(|slot|{*slot.borrow_mut()=Some(DeviceEffectScope{state:state_id,ownerships:Vec::new()});});
+        let _scope=DeviceEffectGuard;
+        crate::federation_application::with_effect_database(state,|conn|{
+            let result=effect(conn)?;check_device_effect(conn,state)?;Ok(result)
+        })
+    })
 }
 pub(crate) fn verify_historical_certificate_proof(conn:&Connection,state:&AppState,c:&DeviceCertificate,pid:&str,
     history:&crate::authority_history::HistoricalRecord)->Result<String,E2eError>{

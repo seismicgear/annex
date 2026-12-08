@@ -614,7 +614,10 @@ async fn send_handshake(
         .map_err(|_| "invalid authority clock")?.as_secs().checked_add(120).ok_or("invalid authority deadline")?;
     let gate = EffectGate::from_fence(Arc::new(HandshakePolicyFence { state: state.clone(), expected, public_url }), not_after);
     let gate = if let Some(extra) = extra { gate.and(extra) } else { gate };
-    let body = handshake_payload(&state, &handshake)?.to_string();
+    let body = crate::federation_authority::with_transaction(&state, || {
+        gate.with_current(|| handshake_payload(&state, &handshake).map(|value| value.to_string()))
+            .map_err(anyhow::Error::msg)
+    }).map_err(|_| "current native, moderator, or policy authority refused the handshake".to_string())?;
     let response = crate::services::federation_delivery::request_typed_guarded(
         state, peer_id, "/api/federation/handshake", &body, gate,
     ).await.map_err(|e| e.to_string())?;

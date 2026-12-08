@@ -2,6 +2,7 @@
 
 pub mod authority;
 pub mod payload;
+pub mod record_transport;
 pub(crate) mod engine;
 
 use authority::PeerAuthorization;

@@ -295,6 +295,10 @@ const MIGRATIONS: &[Migration] = &[
         name: "069_rtx_authority",
         sql: include_str!("migrations/069_rtx_authority.sql"),
     },
+    Migration {
+        name: "070_post_quantum_content_custody",
+        sql: include_str!("migrations/070_post_quantum_content_custody.sql"),
+    },
 ];
 
 /// Errors that can occur during migration execution.

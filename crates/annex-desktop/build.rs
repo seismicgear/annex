@@ -1,4 +1,8 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=ANNEX_RELEASE_ROOT_SHA256");
+    let root = std::env::var("ANNEX_RELEASE_ROOT_SHA256").unwrap_or_default();
+    assert!(root.is_empty() || (root.len()==64 && root.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))),"Invalid independent release root pin");
+    println!("cargo:rustc-env=ANNEX_RELEASE_ROOT_SHA256={root}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/macos_installer.m");
         cc::Build::new()

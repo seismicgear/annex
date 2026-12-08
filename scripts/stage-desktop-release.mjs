@@ -6,6 +6,7 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateInventory } from './array-release.mjs';
+import { publishRelease } from './release-provenance.mjs';
 
 const platforms = [
   { key: 'windows-x86_64', kind: 'nsis', group: 'annex-windows-x86_64', installer: /\.exe$/, name: 'annex-desktop-windows-x86_64.exe', updater: /\.exe$/, updateName: 'annex-desktop-windows-x86_64.exe', optional: [{ kind: 'msi', pattern: /\.msi$/, name: 'annex-desktop-windows-x86_64.msi' }] },
@@ -117,6 +118,7 @@ export async function stageRelease({ artifacts, output, version, tag, repository
         const signature = await readFile(`${file}.sig`, 'utf8');
         const verifiedSignature = await verifyUpdaterSignature(file, signature, publicKey);
         await stage(`${file}.sig`, `${extra.name}.sig`);
+        await writeFile(join(out, `${extra.name}.sig`), verifiedSignature + '\n', { mode: 0o600 });
         updates[`${platform.key}-${extra.kind}`] = { signature: verifiedSignature, url: `${base}/${extra.name}` };
       }
     }
@@ -126,6 +128,7 @@ export async function stageRelease({ artifacts, output, version, tag, repository
       const verifiedSignature = await verifyUpdaterSignature(updater, signature, publicKey);
       await stage(updater, platform.updateName);
       await stage(`${updater}.sig`, `${platform.updateName}.sig`);
+      await writeFile(join(out, `${platform.updateName}.sig`), verifiedSignature + '\n', { mode: 0o600 });
       updates[platform.key] = { signature: verifiedSignature, url: `${base}/${platform.updateName}` };
       updates[`${platform.key}-${platform.kind}`] = updates[platform.key];
     }
@@ -159,7 +162,11 @@ export async function stageRelease({ artifacts, output, version, tag, repository
       : `zk-${basename(file)}`;
     await stage(file, name);
   }
-  if (!unsignedDryRun && !windowsOnly) await writeFile(join(out, 'latest.json'), JSON.stringify({ version, notes: `Annex ${version}`, pub_date: publishedAt, platforms: updates }, null, 2) + '\n');
+  const annexRelease = unsignedDryRun ? null : await publishRelease({
+    artifactsRoot: root, output: out, sourceCommit, version, baseUrl: base, stagedNames: new Set(copied.keys()), updates,
+    groups: windowsOnly ? platforms.filter(p => p.key === 'windows-x86_64') : platforms,
+  });
+  if (!unsignedDryRun && !windowsOnly) await writeFile(join(out, 'latest.json'), JSON.stringify({ version, notes: `Annex ${version}`, pub_date: publishedAt, platforms: updates, annex_release: annexRelease }, null, 2) + '\n');
   await writeFile(join(out, 'downloads.json'), JSON.stringify({ version, tag, sourceCommit, unsignedDryRun, releaseScope: windowsOnly ? 'windows' : 'all', platforms: downloads }, null, 2) + '\n');
   const sums = [];
   for (const name of (await readdir(out)).sort()) sums.push(`${await digest(join(out, name))}  ${name}`);

@@ -376,6 +376,22 @@ export class E2eChannelManagerV2 {
     return key;
   }
 
+  /** Worker-only replacement of private migration metadata at its original admitted epoch. */
+  async rebindMigrationEnvelope(channelId: string, previousWire: string, plaintext: string,
+    purpose: 'post-quantum-migration'): Promise<string> {
+    if (purpose !== 'post-quantum-migration') throw new E2eError('Explicit content migration is required');
+    const op = this.operation();
+    await op.wait(this.decrypt(channelId, previousWire));
+    const context = await this.readState(channelId, op), previous = parseMessageV2(previousWire);
+    const key = context.keys.get(keyReference({ purpose: 'current', epoch: previous.epoch, keyId: previous.keyId }));
+    if (!key) throw new E2eKeyPendingError(channelId);
+    op.check();
+    const encrypted = encryptMessageV2(plaintext, key.cek, { ...key, channelId });
+    if (decryptMessageV2(encrypted, key.cek, { ...key, channelId }) !== plaintext)
+      throw new E2eError('The migration descriptor did not restore its exact metadata');
+    return encrypted;
+  }
+
   /** Refresh membership and seal only missing tuples in the captured snapshot. */
   async reconcile(channelId: string): Promise<void> { await this.synchronize(channelId); }
 

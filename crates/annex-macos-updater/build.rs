@@ -1,4 +1,8 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=ANNEX_RELEASE_ROOT_SHA256");
+    let root = std::env::var("ANNEX_RELEASE_ROOT_SHA256").unwrap_or_default();
+    assert!(root.is_empty() || (root.len()==64 && root.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))),"Invalid independent release root pin");
+    println!("cargo:rustc-env=ANNEX_RELEASE_ROOT_SHA256={root}");
     println!("cargo:rerun-if-env-changed=TAURI_SIGNING_PUBLIC_KEY");
     let key = std::env::var("TAURI_SIGNING_PUBLIC_KEY").unwrap_or_default();
     // A public verification key, never the private release authority. Builds

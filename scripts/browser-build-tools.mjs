@@ -56,3 +56,37 @@ export async function sourceInventory(source, files) {
   for(const name of files)result[name]=sha256(await boundedFile(path.join(source,name),8*1024*1024));
   return result;
 }
+
+/** Expand only the admitted, exact upstream CLI lock closure into mutable storage. */
+export async function materializeToolSources(sourceRoot, environment = process.env) {
+  const { admitBuildSource, buildPaths, buildEnvironment } = await import('./native-build-environment.mjs');
+  const selected = buildPaths(sourceRoot, environment), env = buildEnvironment(sourceRoot, environment);
+  const admitted = await admitBuildSource(selected.sourceRoot, env);
+  const directory = path.join(selected.sourceRoot, 'third_party/rust/toolchains/wasm-bindgen-0.2.108');
+  const manifestPath = path.join(directory, 'source-manifest.json');
+  const raw = await boundedFile(manifestPath, 16 * 1024 * 1024);
+  const manifestSha256 = sha256(raw), manifest = JSON.parse(raw.toString('utf8'));
+  if (manifest.schema !== 'annex-offline-tool-sources-v1' || manifest.version !== 1
+    || manifest.repository !== 'seismicgear/annex' || manifest.tool?.name !== 'wasm-bindgen-cli'
+    || manifest.tool.version !== '0.2.108'
+    || manifest.tool.packageSha256 !== '44ec68e22cd8878c34e01b55fc514eaf75bd3b1c2d095deeb022fa6f8856d174'
+    || !/^[0-9a-f]{64}$/.test(manifest.tool.lockSha256)
+    || !Array.isArray(manifest.packages) || manifest.packages.length > 512
+    || !Array.isArray(manifest.files) || manifest.files.length > 32768)
+    throw new Error('ANNEX_OFFLINE_TOOL_SOURCE_SCOPE');
+  const cache = path.join(selected.root, 'tool-sources');
+  await fs.mkdir(cache, { recursive: true, mode: 0o700 });
+  const output = path.join(cache, manifestSha256);
+  const python = environment.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const result = JSON.parse(await command(python, ['-B', '-I',
+    path.join(selected.sourceRoot, 'scripts/offline-tool-sources.py'), 'materialize',
+    '--directory', directory, '--output', output, '--sha256', manifestSha256],
+    { cwd: selected.root, env }, { maximum: 4096, timeout: 10 * 60 * 1000 }));
+  if (result.directory !== output || result.manifestSha256 !== manifestSha256
+    || result.packages !== manifest.packages.length || result.files !== manifest.files.length
+    || sha256(await boundedFile(manifestPath, 16 * 1024 * 1024)) !== manifestSha256)
+    throw new Error('ANNEX_OFFLINE_TOOL_SOURCE_RESULT');
+  const current = await admitBuildSource(selected.sourceRoot, env);
+  if (current.manifestSha256 !== admitted.manifestSha256) throw new Error('ANNEX_OFFLINE_TOOL_SOURCE_CHANGED');
+  return Object.freeze({ directory: output, manifestSha256, lockSha256: manifest.tool.lockSha256 });
+}

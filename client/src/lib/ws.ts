@@ -29,6 +29,7 @@ const FRAME_TYPES_REQUIRING_CHANNEL_ID = new Set<WsReceiveFrame['type']>([
   // track set changes. Without this in the allow-list the frame is dropped
   // before it reaches the session and the call never grows.
   'webrtc_offer',
+  'webrtc_native_context',
   'webrtc_ice_candidate',
   'webrtc_media_state',
 ]);
@@ -251,8 +252,16 @@ export class AnnexWebSocket {
    * renegotiation offer from a peer already in the room does not need one, so
    * passing `null` is legitimate there and refused on entry.
    */
-  sendWebRtcOffer(channelId: string, sdp: string, voiceToken: string | null): void { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return; this.ws.send(JSON.stringify({ type: 'webrtc_offer', channelId, sdp, voiceToken } as WsSendFrame)); }
-  sendWebRtcConnect(channelId: string, voiceToken: string | null): void { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return; this.ws.send(JSON.stringify({ type: 'webrtc_connect', channelId, voiceToken } as WsSendFrame)); }
+  sendWebRtcOffer(_channelId: string, _sdp: string, _voiceToken: string | null): void { throw new Error('Voice requires current native media preparation'); }
+  sendWebRtcNativePrepare(channelId: string, deviceCertificate: NonNullable<WsSendFrame['deviceCertificate']>, voiceToken: string | null): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Voice signaling is not connected');
+    this.ws.send(JSON.stringify({ type: 'webrtc_native_prepare', channelId, deviceCertificate, voiceToken } satisfies WsSendFrame));
+  }
+  sendWebRtcConnect(channelId: string, voiceToken: string | null, nativeMediaOffer?: WsSendFrame['nativeMediaOffer']): void {
+    if (!nativeMediaOffer) throw new Error('A current native media offer is required');
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) throw new Error('Voice signaling is not connected');
+    this.ws.send(JSON.stringify({ type: 'webrtc_connect', channelId, voiceToken, nativeMediaOffer } satisfies WsSendFrame));
+  }
   sendWebRtcMediaState(channelId: string, generation: number, state: VoiceMediaState): void { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return; this.ws.send(JSON.stringify({ type: 'webrtc_media_state', channelId, generation, state } satisfies WsSendFrame)); }
   sendWebRtcAnswer(channelId: string, sdp: string): void { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return; this.ws.send(JSON.stringify({ type: 'webrtc_answer', channelId, sdp } as WsSendFrame)); }
   sendIceCandidate(channelId: string, candidate: string, sdpMid: string | null = null, sdpMLineIndex: number | null = null): void { if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return; this.ws.send(JSON.stringify({ type: 'webrtc_ice_candidate', channelId, candidate, sdpMid, sdpMLineIndex } as WsSendFrame)); }

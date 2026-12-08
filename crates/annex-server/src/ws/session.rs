@@ -228,6 +228,7 @@ impl WsSession {
                 let outbound = OutgoingMessage::WebRtcOffer {
                     channel_id: event.channel_id,
                     sdp: event.sdp,
+                    native_media_answer: None,
                 };
                 match serde_json::to_string(&outbound) {
                     Ok(json) => {

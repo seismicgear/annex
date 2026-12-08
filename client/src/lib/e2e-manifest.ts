@@ -208,7 +208,7 @@ export function parseWrapAuthorization(value: unknown): WrapAuthorizationReceipt
   exact(item, ['version', 'suite', 'authority_identity', 'channel_id', 'sender_pseudonym_id', 'sender_device_id',
     'sender_certificate_sha256', 'sender_trust_epoch', 'manifest_seq', 'manifest_hash', 'operation', 'expected_revision',
     'epoch', 'key_id', 'wrap_digests', 'signature_hex', 'ml_dsa87_signature_hex', 'authorization_sha256']);
-  if (item.version !== 2 || item.suite !== CHANNEL_SUITE || !['commit_epoch', 'admit_devices', 'admit_history_devices', 'admit_legacy_devices'].includes(String(item.operation))
+  if (item.version !== 2 || item.suite !== CHANNEL_SUITE || !['commit_epoch', 'commit_migration_epoch', 'admit_devices', 'admit_history_devices', 'admit_legacy_devices'].includes(String(item.operation))
     || !Array.isArray(item.wrap_digests) || item.wrap_digests.length < 1 || item.wrap_digests.length > 10000) return fail('Invalid key authorization receipt');
   return { version: 2, suite: CHANNEL_SUITE, authority_identity: authority(item.authority_identity), channel_id: string(item.channel_id),
     sender_pseudonym_id: hash(item.sender_pseudonym_id), sender_device_id: hash(item.sender_device_id), sender_certificate_sha256: hash(item.sender_certificate_sha256), sender_trust_epoch: number(item.sender_trust_epoch, 1),
@@ -475,6 +475,10 @@ export function bindManifestHead(history: Map<number, VerifiedManifest>, final: 
     requireVerifiedManifestHead(head, { authorityIdentity: state.authorityIdentity, channelId: state.channelId, seq: state.head.seq });
     witnessed.set(state, { head, snapshot: manifestSnapshot(state) });
   }
+}
+export function currentManifestWitness(state: VerifiedManifest): VerifiedManifestHead {
+  assertManifestCurrent(state, true);
+  return witnessed.get(state)!.head;
 }
 export function assertManifestCurrent(state: VerifiedManifest, latest = false): void {
   const evidence = witnessed.get(state);

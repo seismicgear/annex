@@ -9,6 +9,11 @@
  */
 
 import type { VoiceMediaState, VoiceMediaStateEvent } from '@/types';
+import { getE2eControls } from './e2e-store';
+import { NativeVoiceClient } from './native-voice-client';
+import { NativeVoiceMedia, type NativeCaptureSender } from './native-voice-media';
+import type { DeviceCertificate } from './device-certificate';
+import type { NativeVoiceContext, NativeMediaOffer, NativeMediaAnswer } from './native-voice-authority';
 
 // ── Track source enum ──
 
@@ -77,9 +82,10 @@ export interface RemoteVideoTrack {
 // ── Signaling callbacks injected by the consumer ──
 
 export interface SignalingCallbacks {
-  sendOffer(channelId: string, sdp: string): void;
+  sendOffer?(channelId: string, sdp: string): void;
+  prepareNative?(channelId: string, certificate: DeviceCertificate): void;
   /** Use server-initiated negotiation for the entire call. */
-  connect?(channelId: string): void;
+  connect?(channelId: string, offer: NativeMediaOffer): void;
   sendMediaState?(channelId: string, generation: number, state: VoiceMediaState): void;
   /** Answer an offer the SERVER initiated — see `handleRemoteOffer`. */
   sendAnswer(channelId: string, sdp: string): void;
@@ -118,10 +124,20 @@ export class WebRtcSession {
   onRemoteTracksChanged?: () => void;
   /** Fires when local publication state changes (mic/camera/screen). */
   onLocalTrackChanged?: () => void;
+  onCaption?: (speaker: string, text: string) => void;
 
   // ── Private ──
 
   private pc: RTCPeerConnection | null = null;
+  private native: NativeVoiceClient | null = null;
+  private media: NativeVoiceMedia | null = null;
+  private nativeSetup: AbortController | null = null;
+  private connectionRequest = 0;
+  private renewing = false;
+  private initialMicrophoneEnabled = true;
+  private answered = false;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private retiring: { pc: RTCPeerConnection | null; native: NativeVoiceClient | null; media: NativeVoiceMedia | null } | null = null;
   private channelId: string;
   private _identity: string;
   private signaling: SignalingCallbacks;
@@ -129,11 +145,11 @@ export class WebRtcSession {
 
   // Local tracks
   private micTrack: MediaStreamTrack | null = null;
-  private micSender: RTCRtpSender | null = null;
+  private micSender: NativeCaptureSender | null = null;
   private cameraTrack: MediaStreamTrack | null = null;
-  private cameraSender: RTCRtpSender | null = null;
+  private cameraSender: NativeCaptureSender | null = null;
   private screenTrack: MediaStreamTrack | null = null;
-  private screenSender: RTCRtpSender | null = null;
+  private screenSender: NativeCaptureSender | null = null;
   /** Newer user intent supersedes pending permission/device requests. */
   private mediaRequests: Record<TrackSource, number> = {
     microphone: 0, camera: 0, screen_share: 0,
@@ -168,13 +184,14 @@ export class WebRtcSession {
       || (event.generation === previous.generation && event.revision <= previous.revision))) return;
     this.remoteMediaStates.set(event.peerId, event);
     if (event.peerId === this.identity) {
-      if (event.present && this.mediaGeneration !== event.generation) {
-        this.mediaGeneration = event.generation;
-        this.publishMediaState();
-      }
+      if (event.present && this.mediaGeneration === event.generation) this.publishMediaState();
       return;
     }
-    this.remoteVideoTracks = this.remoteVideoTracks.map(publication => {
+    this.media?.restrict(event.peerId, event.generation, 0, event.present && event.state?.microphone === true);
+    this.media?.restrict(event.peerId, event.generation, 1, event.present && event.state?.camera === true);
+    this.media?.restrict(event.peerId, event.generation, 2, event.present && event.state?.screenShare === true);
+    this.remoteAudioTracks = this.remoteAudioTracks.filter(publication => publication.track.readyState === 'live');
+    this.remoteVideoTracks = this.remoteVideoTracks.filter(publication => publication.track.readyState === 'live').map(publication => {
       if (publication.sender !== event.peerId) return publication;
       const isPublished = this.isRemoteVideoPublished(publication.id, publication.sender);
       return publication.isPublished === isPublished ? publication : { ...publication, isPublished };
@@ -184,7 +201,7 @@ export class WebRtcSession {
 
   private isRemoteVideoPublished(id: string, sender: string | null): boolean {
     const event = sender ? this.remoteMediaStates.get(sender) : undefined;
-    if (!event) return true; // Compatibility with servers/clients predating intent signaling.
+    if (!event) return true; // An authenticated native frame may arrive before its media-state hint.
     return event.present && (id.startsWith('screen-') ? event.state?.screenShare : event.state?.camera) !== false;
   }
 
@@ -273,152 +290,123 @@ export class WebRtcSession {
    * The caller must wire up handleAnswer/handleIceCandidate from WS messages.
    */
   async connect(options?: { microphoneEnabled?: boolean; inputDeviceId?: string | null }): Promise<void> {
+    if (this.pc || this.nativeSetup) throw new Error('A voice connection is already active');
+    this.initialMicrophoneEnabled = options?.microphoneEnabled !== false;
     this.setConnectionState(ConnectionState.Connecting);
-    this.remoteDescriptionSet = false;
-    this.pendingCandidates = [];
+    await this.beginNative(options);
+  }
 
-    const pc = new RTCPeerConnection({
-      iceServers: this.iceServers,
-      bundlePolicy: 'max-bundle',
-    });
-    this.pc = pc;
-
-    // Track connection state
+  private async beginNative(options?: { microphoneEnabled?: boolean; inputDeviceId?: string | null }): Promise<void> {
+    if (!this.signaling.prepareNative || !this.signaling.connect) throw new Error('This voice client requires current native media signaling');
+    // This peer carries only inner authenticated records. It must never send
+    // application credentials to a browser-managed TURN/TLS connection.
+    for (const server of this.iceServers) {
+      const urls = typeof server.urls === 'string' ? [server.urls] : server.urls;
+      if (!Array.isArray(urls) || !urls.length || urls.some(url => typeof url !== 'string' || !/^stuns?:[^@?#\s]+$/i.test(url)) ||
+        server.username !== undefined || server.credential !== undefined)
+        throw new Error('Browser voice requires credential-free STUN or the protected native relay');
+    }
+    const request = ++this.connectionRequest, setup = new AbortController(); this.nativeSetup?.abort(); this.nativeSetup = setup;
+    const certified = await getE2eControls(this.identity).ensureCertifiedDevice();
+    if (request !== this.connectionRequest || setup.signal.aborted) return;
+    let client: NativeVoiceClient | null = null;
+    client = await NativeVoiceClient.create(certified.certificate, this.channelId, {
+      connected: generation => {
+        if (this.native !== client) return;
+        this.mediaGeneration = generation;
+        if (this.handshakeTimer !== null) { clearTimeout(this.handshakeTimer); this.handshakeTimer = null; }
+        this.releaseRetiring(); this.renewing = false; this.publishMediaState(); this.setConnectionState(ConnectionState.Connected);
+      },
+      renew: () => { if (this.native === client) void this.renewNative(); },
+      caption: (speaker, text) => { if (this.native === client) this.onCaption?.(speaker, text); },
+      audio: (sender, generation, samples) => {
+        if (this.native === client && this.media) this.media.receiveAudio(sender, generation, samples); else samples.fill(0);
+      },
+      video: (sender, generation, kind, frame) => {
+        if (this.native === client && this.media) this.media.receiveVideo(sender, generation, kind, frame); else frame.close();
+      },
+      failure: error => { if (this.native === client) this.failNative(error); },
+    }, setup.signal);
+    if (request !== this.connectionRequest || setup.signal.aborted) { client.close(); return; }
+    this.retiring = { pc: this.pc, native: this.native, media: this.media };
+    this.native = client;
+    const pc = new RTCPeerConnection({ iceServers: this.iceServers, bundlePolicy: 'max-bundle' }); this.pc = pc;
+    this.mediaGeneration = null; this.answered = false; this.remoteDescriptionSet = false; this.pendingCandidates = [];
+    this.remoteMediaStates.clear(); this.remoteAudioTracks = []; this.remoteVideoTracks = []; this.onRemoteTracksChanged?.();
+    this.signalingUpdates = Promise.resolve();
+    this.media = await NativeVoiceMedia.create(client, {
+      audio: (sender, stream) => {
+        if (this.pc !== pc) { stream.getTracks().forEach(track => track.stop()); return; }
+        const track = stream.getAudioTracks()[0]; if (!track) throw new Error('Native audio output is missing');
+        const id = 'audio-' + sender;
+        this.remoteAudioTracks = [...this.remoteAudioTracks.filter(value => value.id !== id), { id, sender, track, stream }];
+        track.onended = () => { if (this.pc === pc) { this.remoteAudioTracks = this.remoteAudioTracks.filter(value => value.track !== track); this.onRemoteTracksChanged?.(); } };
+        this.onRemoteTracksChanged?.();
+      },
+      video: (sender, kind, stream) => {
+        if (this.pc !== pc) { stream.getTracks().forEach(track => track.stop()); return; }
+        const track = stream.getVideoTracks()[0]; if (!track) throw new Error('Native video output is missing');
+        const id = (kind === 2 ? 'screen-' : 'video-') + sender;
+        this.remoteVideoTracks = [...this.remoteVideoTracks.filter(value => value.id !== id),
+          { id, sender, track, stream, isPublished: this.isRemoteVideoPublished(id, sender) }];
+        track.onended = () => { if (this.pc === pc) { this.remoteVideoTracks = this.remoteVideoTracks.filter(value => value.track !== track); this.onRemoteTracksChanged?.(); } };
+        this.onRemoteTracksChanged?.();
+      },
+    }, () => this.pc === pc && this.native === client, error => this.failNative(error));
+    if (request !== this.connectionRequest || this.pc !== pc) { this.media?.close(); client.close(); return; }
+    this.micSender = this.media.publisher(0); this.cameraSender = this.media.publisher(1); this.screenSender = this.media.publisher(2);
     pc.onconnectionstatechange = () => {
       if (this.pc !== pc) return;
-      if (pc.connectionState !== 'disconnected' && this.reconnectTimer !== null) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
-      switch (pc.connectionState) {
-        case 'new':
-        case 'connecting':
-          this.setConnectionState(ConnectionState.Connecting);
-          break;
-        case 'connected':
-          this.setConnectionState(ConnectionState.Connected);
-          break;
-        case 'disconnected':
-          // A lost ICE check can recover on the same connection. Keep its
-          // tracks and grant alive while ICE tries; only a terminal failure,
-          // explicit leave, or a bounded recovery timeout ends the call.
-          this.setConnectionState(ConnectionState.Reconnecting);
-          if (this.reconnectTimer === null) {
-            this.reconnectTimer = setTimeout(() => {
-              this.reconnectTimer = null;
-              if (this.pc === pc && pc.connectionState === 'disconnected') {
-                this.setConnectionState(ConnectionState.Disconnected);
-              }
-            }, 30_000);
-          }
-          break;
-        case 'failed':
-          this.setConnectionState(ConnectionState.Disconnected);
-          break;
-        case 'closed':
-          this.setConnectionState(ConnectionState.Disconnected);
-          break;
-      }
+      if (pc.connectionState !== 'disconnected' && this.reconnectTimer !== null) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { this.failNative(new Error('Native voice carrier stopped')); return; }
+      if (pc.connectionState === 'disconnected') {
+        this.setConnectionState(ConnectionState.Reconnecting);
+        if (this.reconnectTimer === null) this.reconnectTimer = setTimeout(() => { if (this.pc === pc) this.failNative(new Error('Native voice reconnection timed out')); }, 30000);
+      } else if (pc.connectionState === 'connected' && this.mediaGeneration !== null) this.setConnectionState(ConnectionState.Connected);
     };
-
-    // Trickle ICE — send candidates as they're discovered
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        this.signaling.sendIceCandidate(
-          this.channelId,
-          event.candidate.candidate,
-          event.candidate.sdpMid,
-          event.candidate.sdpMLineIndex,
-        );
-      }
+    pc.onicecandidate = event => { if (this.pc === pc && event.candidate) this.signaling.sendIceCandidate(this.channelId,
+      event.candidate.candidate, event.candidate.sdpMid, event.candidate.sdpMLineIndex); };
+    pc.ontrack = event => { event.track.stop(); if (this.pc === pc) this.failNative(new Error('Unprotected RTP tracks are outside the native media session')); };
+    pc.ondatachannel = event => {
+      if (this.pc !== pc || !this.answered || event.channel.label !== 'annex-native-voice-records-v1') { event.channel.close(); return; }
+      void client!.attachCarrier(event.channel).catch(error => { if (this.pc === pc) this.failNative(error); });
     };
-
-    // Remote tracks from the SFU (peer audio + agent audio)
-    pc.ontrack = (event) => {
-      if (this.pc !== pc) return;
-      const track = event.track;
-      const stream = event.streams[0] ?? new MediaStream([track]);
-
-      if (track.kind === 'audio') {
-        const remoteTrack: RemoteAudioTrack = {
-          id: track.id,
-          sender: senderFromTrackId(track.id),
-          track,
-          stream,
-        };
-        // Re-enabling an existing m-line can dispatch ontrack again for the
-        // same receiver. One publication must have only one playback sink.
-        this.remoteAudioTracks = [...this.remoteAudioTracks.filter(t => t.id !== track.id), remoteTrack];
-        this.onRemoteTracksChanged?.();
-
-        track.onended = () => {
-          if (this.pc !== pc) return;
-          this.remoteAudioTracks = this.remoteAudioTracks.filter((t) => t.track !== track);
-          this.onRemoteTracksChanged?.();
-        };
-      } else if (track.kind === 'video') {
-        // Remote camera forwarded by the SFU — surface it so the grid renders
-        // the real video tile (not a "?" avatar). A muted track id (the SFU
-        // sends a placeholder until a peer publishes) still creates the slot;
-        // the <video> simply shows nothing until frames arrive.
-        const remoteVideo: RemoteVideoTrack = {
-          id: track.id,
-          sender: senderFromTrackId(track.id),
-          track,
-          stream,
-          isPublished: this.isRemoteVideoPublished(track.id, senderFromTrackId(track.id)),
-        };
-        this.remoteVideoTracks = [...this.remoteVideoTracks.filter(t => t.id !== track.id), remoteVideo];
-        this.onRemoteTracksChanged?.();
-
-        track.onended = () => {
-          if (this.pc !== pc) return;
-          this.remoteVideoTracks = this.remoteVideoTracks.filter((t) => t.track !== track);
-          this.onRemoteTracksChanged?.();
-        };
-        track.onmute = () => { if (this.pc === pc) this.onRemoteTracksChanged?.(); };
-        track.onunmute = () => { if (this.pc === pc) this.onRemoteTracksChanged?.(); };
-      }
-    };
-
-    // All publishing slots must exist in the initial offer. A later addTrack
-    // needs renegotiation; without it screen capture only worked locally.
-    // The first video MID is camera and the second is screen, a stable source
-    // contract with the SFU even when replaceTrack changes capture devices.
-    // Publishing and receiving use distinct m-lines. Reusing a pre-created
-    // receive slot leaves its immutable browser-generated track ID in place,
-    // losing the SFU's audio/video/screen sender attribution for late joiners.
-    // The SFU introduces each inbound publication in its follow-up offer.
-    if (!this.signaling.connect) {
-      this.micSender = pc.addTransceiver('audio', { direction: 'sendonly' }).sender;
-      this.cameraSender = pc.addTransceiver('video', { direction: 'sendonly' }).sender;
-      this.screenSender = pc.addTransceiver('video', { direction: 'sendonly' }).sender;
+    for (const [track, sender] of [[this.micTrack, this.micSender], [this.cameraTrack, this.cameraSender], [this.screenTrack, this.screenSender]] as const) {
+      if (track?.readyState === 'live' && track.enabled) await sender.replaceTrack(track);
+      if (request !== this.connectionRequest || this.pc !== pc) return;
     }
-
-    if (options?.microphoneEnabled !== false) {
-      try {
-        await this.setMicrophoneEnabled(true,
-          options?.inputDeviceId ? { deviceId: options.inputDeviceId } : undefined);
-      } catch (err) {
-        // Keep the negotiated publishing slot so enabling the microphone later
-        // works even when the first permission request was declined.
-        console.warn('[webrtc] microphone unavailable, connecting in listen-only mode:', err);
-      }
+    if (!this.micTrack && this.initialMicrophoneEnabled && !this.renewing) {
+      try { await this.setMicrophoneEnabled(true, options?.inputDeviceId ? { deviceId: options.inputDeviceId } : undefined); }
+      catch { this.localMediaError = 'Microphone capture is unavailable. Unmute to try again.'; this.localMediaErrorSource = TrackSource.Microphone; this.onLocalTrackChanged?.(); }
     }
-    if (this.pc !== pc) return;
+    if (request !== this.connectionRequest || this.pc !== pc) return;
+    this.nativeSetup = null;
+    if (this.handshakeTimer !== null) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = setTimeout(() => { if (this.pc === pc) this.failNative(new Error('Native voice establishment timed out')); }, 60000);
+    this.signaling.prepareNative(this.channelId, certified.certificate);
+  }
 
-    // A single offerer keeps ICE roles stable through joins and rejoining.
-    if (this.signaling.connect) {
-      this.signaling.connect(this.channelId);
-      return;
-    }
-
-    // Compatibility with signaling consumers that initiate their own offer.
-    const offer = await pc.createOffer();
-    if (this.pc !== pc) return;
-    await pc.setLocalDescription(offer);
-    if (this.pc !== pc) return;
-    this.signaling.sendOffer(this.channelId, offer.sdp!);
+  handleNativeContext(context: NativeVoiceContext): Promise<void> {
+    return this.enqueueSignaling(async pc => {
+      const client = this.native; if (!client || this.answered) throw new Error('Native voice preparation is out of sequence');
+      const offer = await client.prepare(context);
+      if (this.pc !== pc || this.native !== client) return;
+      this.signaling.connect!(this.channelId, offer);
+    });
+  }
+  private async renewNative(): Promise<void> {
+    if (this.renewing || !this.native) return;
+    this.renewing = true; this.setConnectionState(ConnectionState.Reconnecting);
+    try { await this.beginNative({ microphoneEnabled: false }); }
+    catch (error) { this.failNative(error); }
+  }
+  private releaseRetiring(): void {
+    const old = this.retiring; this.retiring = null;
+    old?.media?.close(); old?.native?.close(); old?.pc?.close();
+  }
+  private failNative(error: unknown): void {
+    const message = error instanceof Error ? error.message : 'Native voice failed';
+    this.disconnect(); this.localMediaError = message; this.onLocalTrackChanged?.();
   }
 
   /** Apply WebSocket signaling in wire order, including asynchronous SDP work. */
@@ -429,8 +417,8 @@ export class WebRtcSession {
       if (this.pc !== pc) return;
       await operation(pc);
     });
-    this.signalingUpdates = update.catch(() => {
-      if (this.pc === pc) this.setConnectionState(ConnectionState.Disconnected);
+    this.signalingUpdates = update.catch(error => {
+      if (this.pc === pc) this.failNative(error);
     });
     return update;
   }
@@ -456,34 +444,14 @@ export class WebRtcSession {
    * tracks never become live — a call stays frozen at whoever was in it when
    * this peer joined.
    */
-  handleRemoteOffer(sdp: string): Promise<void> {
-    return this.enqueueSignaling(async (pc) => {
+  handleRemoteOffer(sdp: string, authority?: NativeMediaAnswer): Promise<void> {
+    return this.enqueueSignaling(async pc => {
+      if (!authority || !this.native || this.answered || sdp.length > 256 * 1024) throw new Error('A current native media answer is required');
+      const client = this.native; await client.accept(authority);
+      if (this.pc !== pc || this.native !== client) return;
+      this.releaseRetiring(); this.answered = true;
       await this.applyRemoteDescription(pc, 'offer', sdp);
       if (this.pc !== pc) return;
-      if (this.signaling.connect) {
-        // Transceivers created with addTransceiver before a remote offer are
-        // not eligible for its m-lines in Chromium. Bind the actual offered
-        // publication slots; remote participants keep their own receive slots.
-        const sources = [TrackSource.Microphone, TrackSource.Camera, TrackSource.ScreenShare];
-        const bindings = sources.map((source, index) => {
-          const transceiver = pc.getTransceivers().find(item => item.mid === String(index));
-          if (!transceiver) throw new Error('Voice server omitted a publishing slot');
-          transceiver.direction = 'sendonly';
-          if (source === TrackSource.Microphone) this.micSender = transceiver.sender;
-          else if (source === TrackSource.Camera) this.cameraSender = transceiver.sender;
-          else this.screenSender = transceiver.sender;
-          const binding = this.mediaUpdates[source].then(async () => {
-            if (this.pc !== pc) return;
-            const track = source === TrackSource.Microphone ? this.micTrack
-              : source === TrackSource.Camera ? this.cameraTrack : this.screenTrack;
-            await transceiver.sender.replaceTrack(track?.readyState === 'live' ? track : null);
-          });
-          this.mediaUpdates[source] = binding.catch(() => {});
-          return binding;
-        });
-        await Promise.all(bindings);
-        if (this.pc !== pc) return;
-      }
       const answer = await pc.createAnswer();
       if (this.pc !== pc) return;
       await pc.setLocalDescription(answer);
@@ -491,14 +459,15 @@ export class WebRtcSession {
     });
   }
 
-  /** Handle the initial SDP answer before processing any follow-up offers. */
-  handleAnswer(sdp: string): Promise<void> {
-    return this.enqueueSignaling((pc) => this.applyRemoteDescription(pc, 'answer', sdp));
+  handleAnswer(_sdp: string): Promise<void> {
+    const error = new Error('Voice requires a server offer with current native media authority');
+    this.failNative(error); return Promise.reject(error);
   }
 
   /** Handle an ICE candidate from the SFU. */
   handleIceCandidate(init: RTCIceCandidateInit): Promise<void> {
     return this.enqueueSignaling(async (pc) => {
+      if (typeof init.candidate !== 'string' || init.candidate.length > 8192 || this.pendingCandidates.length >= 128) throw new Error('Native ICE candidate bound exceeded');
       if (!this.remoteDescriptionSet) this.pendingCandidates.push(init);
       else await pc.addIceCandidate(init);
     });
@@ -506,6 +475,10 @@ export class WebRtcSession {
 
   /** Tear down the peer connection and all local tracks. */
   disconnect(): void {
+    this.connectionRequest++; this.nativeSetup?.abort(); this.nativeSetup = null;
+    if (this.handshakeTimer !== null) { clearTimeout(this.handshakeTimer); this.handshakeTimer = null; }
+    this.media?.close(); this.media = null; this.native?.close(); this.native = null;
+    this.releaseRetiring(); this.renewing = false; this.answered = false;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -546,6 +519,7 @@ export class WebRtcSession {
       this.pc.onconnectionstatechange = null;
       this.pc.onicecandidate = null;
       this.pc.ontrack = null;
+      this.pc.ondatachannel = null;
       this.pc.close();
       this.pc = null;
     }
@@ -586,6 +560,8 @@ export class WebRtcSession {
     // Turning capture off is immediate, even while an earlier permission
     // prompt or replaceTrack is pending. Its eventual result is invalidated.
     if (!enabled) {
+      const publisher = source === TrackSource.Microphone ? this.micSender : source === TrackSource.Camera ? this.cameraSender : this.screenSender;
+      void publisher?.replaceTrack(null);
       const previous = getTrack();
       if (previous) { previous.onended = null; previous.stop(); }
       setTrack(null);
@@ -625,12 +601,7 @@ export class WebRtcSession {
       try {
         if (sender) {
           await sender.replaceTrack(newTrack ?? null);
-        } else if (newTrack && stream) {
-          const added = pc.addTrack(newTrack, stream);
-          if (source === TrackSource.Microphone) this.micSender = added;
-          else if (source === TrackSource.Camera) this.cameraSender = added;
-          else this.screenSender = added;
-        }
+        } else if (newTrack) throw new Error('Native capture publisher is unavailable');
       } catch (err) {
         stopCapture();
         throw err;
@@ -693,6 +664,8 @@ export class WebRtcSession {
   }
 
   async setMicrophoneEnabled(enabled: boolean, opts?: { deviceId?: string }): Promise<void> {
+    this.initialMicrophoneEnabled = enabled;
+    if (!enabled && !this.pc) { this.mediaRequests.microphone++; return; }
     await this.updateLocalMedia(TrackSource.Microphone, enabled, async () => {
       // Acquire new mic track (respects device selection)
       const constraints: MediaTrackConstraints = {
@@ -736,7 +709,7 @@ export class WebRtcSession {
   async setScreenShareEnabled(enabled: boolean): Promise<void> {
     await this.updateLocalMedia(TrackSource.ScreenShare, enabled, () =>
       navigator.mediaDevices.getDisplayMedia({
-        video: true,
+        video: { width: { max: 3840 }, height: { max: 2160 }, frameRate: { max: 30 } },
         audio: false,
       }),
     );

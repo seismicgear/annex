@@ -20,6 +20,8 @@ use crate::api;
 use crate::api_admin;
 use crate::api_agent;
 use crate::api_channels;
+use crate::api_content_migration;
+use crate::api_native_federation;
 use crate::api_e2e;
 use crate::api_federation;
 use crate::api_graph;
@@ -352,6 +354,34 @@ pub fn app(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
+            "/api/channels/{channelId}/pq-content-migration",
+            get(api_content_migration::page).post(api_content_migration::commit)
+                .layer(DefaultBodyLimit::max(crate::services::content_migration::MAX_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/channels/{channelId}/pq-content-migration/receipt",
+            get(api_content_migration::receipt),
+        )
+        .route(
+            "/api/channels/{channelId}/pq-content-migration/finish",
+            get(api_content_migration::finish_get).post(api_content_migration::finish_post)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/channels/{channelId}/pq-content-migration/attachments/{attachmentId}",
+            get(api_content_migration::attachment_get).put(api_content_migration::attachment_put)
+                .layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 28)),
+        )
+        .route(
+            "/api/identity/federation/attest",
+            post(api_native_federation::attest_outgoing)
+                .layer(DefaultBodyLimit::max(api_native_federation::ATTEST_REQUEST_BYTES)),
+        )
+        .route(
+            "/api/channels/{channelId}/federation/join",
+            post(api_native_federation::join_outgoing),
+        )
+        .route(
             "/api/channels/{channelId}/key-status",
             get(api_e2e::get_channel_key_status_handler),
         )
@@ -593,6 +623,8 @@ pub fn app(state: AppState) -> Router {
             .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/device-proofs/chunk"))))
         .route("/api/federation/author-head", post(crate::federation_application::http_receive)
             .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/author-head"))))
+        .route("/api/federation/content-migration", post(crate::federation_application::http_receive)
+            .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/content-migration"))))
         .route("/api/public/events", get(api_observe::get_events_handler))
         .route(
             "/api/public/events/chain",

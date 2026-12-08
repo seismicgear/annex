@@ -1,8 +1,13 @@
 use crate::audio;
 use crate::error::VoiceError;
+use crate::service::VoiceSource;
+use std::io::{self, Read};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use zeroize::Zeroizing;
 use tokio::process::Command;
 
 /// Maximum audio input size for STT (10 MiB). Prevents OOM from oversized payloads.
@@ -10,6 +15,70 @@ const MAX_STT_INPUT_BYTES: usize = 10 * 1024 * 1024;
 
 /// Timeout for STT process execution.
 const STT_TIMEOUT: Duration = Duration::from_secs(120);
+
+const MAX_STT_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn with_source<T>(
+    source: Option<&VoiceSource>,
+    effect: impl FnOnce() -> T,
+) -> Result<T, VoiceError> {
+    if let Some(source) = source {
+        return source.with_current(effect);
+    }
+    #[cfg(test)]
+    { Ok(effect()) }
+    #[cfg(not(test))]
+    { let _ = effect; Err(VoiceError::Stt("current audio authority is required".into())) }
+}
+
+/// The child is private local inference; every actual pipe poll retains the
+/// original speaker's current media receipt and publication revision.
+struct AdmittedPipe<'a, T> {
+    inner: T,
+    source: Option<&'a VoiceSource>,
+}
+impl<T: AsyncRead + Unpin> AsyncRead for AdmittedPipe<'_, T> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>)
+        -> Poll<io::Result<()>>
+    {
+        let this = self.get_mut();
+        with_source(this.source, || Pin::new(&mut this.inner).poll_read(cx, buf))
+            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied, "audio authority retired"))))
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for AdmittedPipe<'_, T> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8])
+        -> Poll<io::Result<usize>>
+    {
+        let this = self.get_mut();
+        with_source(this.source, || Pin::new(&mut this.inner).poll_write(cx, bytes))
+            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied, "audio authority retired"))))
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        with_source(this.source, || Pin::new(&mut this.inner).poll_flush(cx))
+            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied, "audio authority retired"))))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        with_source(this.source, || Pin::new(&mut this.inner).poll_shutdown(cx))
+            .unwrap_or_else(|_| Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied, "audio authority retired"))))
+    }
+}
+async fn bounded_pipe(pipe: impl AsyncRead + Unpin) -> Result<Zeroizing<Vec<u8>>, VoiceError> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    pipe.take((MAX_STT_OUTPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes).await
+        .map_err(|_| VoiceError::Stt("failed to read bounded provider output".into()))?;
+    if bytes.len() > MAX_STT_OUTPUT_BYTES {
+        return Err(VoiceError::Stt("provider output exceeds size limit".into()));
+    }
+    Ok(bytes)
+}
 
 /// Why STT is or is not usable, in the operator's terms.
 ///
@@ -134,94 +203,122 @@ impl SttService {
     /// and then rejects anything that is not 16 kHz 16-bit mono/stereo.
     /// Headerless 48 kHz PCM failed at the first check, every time, in
     /// every deployment. See [`crate::audio`] for the conversion.
+    pub async fn transcribe_authorized(
+        &self,
+        pcm_s16le_48k: &[u8],
+        authority: &VoiceSource,
+    ) -> Result<String, VoiceError> {
+        self.transcribe_inner(pcm_s16le_48k, Some(authority)).await
+    }
+
+    #[cfg(test)]
     pub async fn transcribe(&self, pcm_s16le_48k: &[u8]) -> Result<String, VoiceError> {
+        self.transcribe_inner(pcm_s16le_48k, None).await
+    }
+
+    async fn transcribe_inner(
+        &self,
+        pcm_s16le_48k: &[u8],
+        source: Option<&VoiceSource>,
+    ) -> Result<String, VoiceError> {
         if pcm_s16le_48k.len() > MAX_STT_INPUT_BYTES {
             return Err(VoiceError::Stt(format!(
                 "audio data exceeds maximum size: {} bytes (limit: {} bytes)",
-                pcm_s16le_48k.len(),
-                MAX_STT_INPUT_BYTES
+                pcm_s16le_48k.len(), MAX_STT_INPUT_BYTES
             )));
         }
-
-        let wav = audio::sfu_pcm_to_whisper_wav(pcm_s16le_48k);
-        // A container with no frames is not worth a process. whisper.cpp
-        // would load it, transcribe silence and return nothing, at the
-        // cost of a fork and a model load.
+        let wav = with_source(source, || {
+            Zeroizing::new(audio::sfu_pcm_to_whisper_wav(pcm_s16le_48k))
+        })?;
         if wav.len() <= 44 {
             return Ok(String::new());
         }
 
-        // In current whisper.cpp, stdin input selects output-file "-" and
-        // suppresses the ordinary stdout callback. Exit 0 plus empty stdout
-        // therefore does not mean silence. Request a concrete text artifact.
-        // The private directory is removed on success, error or cancellation;
-        // it never stores the source audio, only this short transcript window.
-        let output_dir = tempfile::Builder::new()
-            .prefix("annex-caption-")
-            .tempdir()
-            .map_err(|e| VoiceError::Stt(format!("Failed to create caption output: {e}")))?;
+        // This directory contains only the short transcript artifact and is
+        // removed on completion, provider failure, retirement or cancellation.
+        let output_dir = with_source(source, || {
+            tempfile::Builder::new().prefix("annex-caption-").tempdir()
+        })?.map_err(|e| VoiceError::Stt(format!("Failed to create caption output: {e}")))?;
         let output_base = output_dir.path().join("transcript");
         let output_file = output_base.with_extension("txt");
         let mut command = Command::new(&self.binary_path);
         command
-            .arg("-m")
-            .arg(&self.model_path)
-            .arg("-f")
-            .arg("-")
-            .arg("-nt")
-            .arg("-otxt")
-            .arg("-of")
-            .arg(&output_base)
+            .arg("-m").arg(&self.model_path)
+            .arg("-f").arg("-").arg("-nt").arg("-otxt")
+            .arg("-of").arg(&output_base)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
+        let mut child = with_source(source, || command.spawn())?
             .map_err(|e| VoiceError::Stt(format!("Failed to spawn STT binary: {e}")))?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| VoiceError::Stt("Failed to open stdin".into()))?;
-        // Drain both output pipes while writing input: model initialization can
-        // fill stderr before the provider reads stdin. The deadline also covers
-        // that write, so a stuck process cannot retain a room permit forever.
-        let output = tokio::time::timeout(STT_TIMEOUT, async {
+        let mut stdin = AdmittedPipe {
+            inner: child.stdin.take().ok_or_else(|| VoiceError::Stt("Failed to open stdin".into()))?,
+            source,
+        };
+        let stdout = AdmittedPipe {
+            inner: child.stdout.take().ok_or_else(|| VoiceError::Stt("Failed to open stdout".into()))?,
+            source,
+        };
+        let stderr = AdmittedPipe {
+            inner: child.stderr.take().ok_or_else(|| VoiceError::Stt("Failed to open stderr".into()))?,
+            source,
+        };
+
+        // All pipes are drained concurrently and bounded. Owning the child in
+        // this future makes kill_on_drop apply when the source retires.
+        let running = async move {
             let write = async {
                 let result = stdin.write_all(&wav).await;
                 drop(stdin);
                 match result {
                     Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
                     Err(e) => Err(VoiceError::Stt(format!("Failed to write to stdin: {e}"))),
                 }
             };
-            let (written, output) = tokio::join!(write, child.wait_with_output());
-            written?;
-            output.map_err(|e| VoiceError::Stt(format!("Failed to read provider output: {e}")))
-        })
-        .await
-        .map_err(|_| {
-            VoiceError::Stt(format!(
-                "STT process timed out after {} seconds",
-                STT_TIMEOUT.as_secs()
-            ))
-        })??;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(VoiceError::Stt(format!("STT binary failed: {stderr}")));
+            let wait = async {
+                child.wait().await
+                    .map_err(|_| VoiceError::Stt("failed to wait for STT provider".into()))
+            };
+            let (_, stdout, stderr, status) =
+                tokio::try_join!(write, bounded_pipe(stdout), bounded_pipe(stderr), wait)?;
+            Ok::<_, VoiceError>((status, stdout, stderr))
+        };
+        let mut running = Box::pin(tokio::time::timeout(STT_TIMEOUT, running));
+        let mut retirement = tokio::time::interval(Duration::from_millis(20));
+        retirement.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (status, _stdout, _stderr) = loop {
+            tokio::select! {
+                result = &mut running => {
+                    break result.map_err(|_| VoiceError::Stt(format!(
+                        "STT process timed out after {} seconds", STT_TIMEOUT.as_secs()
+                    )))??;
+                }
+                _ = retirement.tick() => { with_source(source, || ())?; }
+            }
+        };
+        with_source(source, || ())?;
+        if !status.success() {
+            return Err(VoiceError::Stt(format!("STT binary failed with status {status}")));
         }
 
-        let metadata = std::fs::metadata(&output_file).map_err(|e| {
-            VoiceError::Stt(format!("STT exited without its requested transcript: {e}"))
-        })?;
-        if metadata.len() > 1024 * 1024 {
-            return Err(VoiceError::Stt("STT transcript exceeds size limit".into()));
-        }
-        let text = std::fs::read_to_string(&output_file)
-            .map_err(|e| VoiceError::Stt(format!("Failed to read STT transcript: {e}")))?;
-        Ok(text.trim().to_owned())
+        with_source(source, || {
+            let file = std::fs::File::open(&output_file)
+                .map_err(|e| VoiceError::Stt(format!("STT exited without its requested transcript: {e}")))?;
+            let metadata = file.metadata()
+                .map_err(|_| VoiceError::Stt("failed to read transcript metadata".into()))?;
+            if !metadata.is_file() || metadata.len() > MAX_STT_OUTPUT_BYTES as u64 {
+                return Err(VoiceError::Stt("STT transcript exceeds size limit".into()));
+            }
+            let mut text = Zeroizing::new(String::new());
+            file.take((MAX_STT_OUTPUT_BYTES + 1) as u64).read_to_string(&mut text)
+                .map_err(|_| VoiceError::Stt("failed to read STT transcript".into()))?;
+            if text.len() > MAX_STT_OUTPUT_BYTES {
+                return Err(VoiceError::Stt("STT transcript exceeds size limit".into()));
+            }
+            Ok(text.trim().to_owned())
+        })?
     }
 }
 

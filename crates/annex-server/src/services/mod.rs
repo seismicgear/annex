@@ -33,6 +33,8 @@ pub mod manifest_migration;
 pub mod channel_policy;
 pub mod channel_replication;
 pub mod channel_service;
+pub mod content_migration;
+pub mod content_migration_attachments;
 pub mod e2e_service;
 pub mod federated_upload_service;
 pub mod federated_upload_types;

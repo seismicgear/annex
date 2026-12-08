@@ -149,6 +149,33 @@ pub type OnBeforeExit = Arc<dyn Fn() + Send + Sync + 'static>;
 /// Function that customizes the `reqwest` client builder used for the updater requests.
 /// See [`UpdaterBuilder::configure_client`].
 pub type OnBeforeRequest = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static>;
+/// Independently selected release custody, retained through each final install effect.
+pub trait InstallAdmission: Send + Sync {
+    fn verify_artifact(&self, bytes: &[u8]) -> Result<()>;
+    fn with_current(&self, effect: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+}
+const MAX_UPDATE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAX_UPDATE_METADATA_BYTES: usize = 512 * 1024;
+fn release_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let target = attempt.url();
+        let previous = attempt.previous();
+        let Some(first) = previous.first() else { return attempt.stop(); };
+        let same = first.scheme() == target.scheme() && first.host_str() == target.host_str()
+            && first.port_or_known_default() == target.port_or_known_default();
+        // Preserve GitHub's existing public release asset delivery topology.
+        // Reqwest strips sensitive cross-origin headers before this fresh admitted TLS connection.
+        let github_asset = first.host_str() == Some("github.com")
+            && matches!(target.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"));
+        if previous.len() >= 8 || target.scheme() != "https" || target.port_or_known_default() != Some(443)
+            || !target.username().is_empty() || target.password().is_some() || target.fragment().is_some()
+            || (!same && !github_asset) { return attempt.error("Release redirect refused"); }
+        attempt.follow()
+    })
+}
+fn release_refused() -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Current release authority is required"))
+}
 /// Function that decides whether a remote release must be installed.
 ///
 /// It receives the current application version and the remote release,
@@ -165,6 +192,7 @@ type RunOnMainThread = Arc<dyn Fn(MainThreadClosure) -> tauri::Result<()> + Send
 struct UpdaterContext {
     config: Config,
     configure_client: Option<OnBeforeRequest>,
+    install_admission: Option<Arc<dyn InstallAdmission>>,
     #[cfg(target_os = "macos")]
     run_on_main_thread: RunOnMainThread,
     /// App name, used for creating named tempfiles
@@ -214,6 +242,7 @@ impl UpdaterBuilder {
                     .unwrap_or_default(),
                 config,
                 configure_client: None,
+                install_admission: None,
                 #[cfg(target_os = "macos")]
                 run_on_main_thread,
                 #[cfg(windows)]
@@ -573,15 +602,10 @@ impl Updater {
                 .replace("{{bundle_type}}", installer)
                 .parse()?;
 
-            log::debug!("checking for updates {url}");
+            if url.scheme() != "https" { return Err(Error::InsecureTransportProtocol); }
 
-            #[cfg(feature = "rustls-tls")]
-            if rustls::crypto::CryptoProvider::get_default().is_none() {
-                // This can only fail if there is already a default provider which we checked for already.
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-
-            let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT);
+            let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT)
+                .redirect(release_redirect_policy()).no_gzip().no_brotli().no_deflate().no_zstd();
             if self.context.config.dangerous_accept_invalid_certs {
                 request = request.danger_accept_invalid_certs(true);
             }
@@ -595,7 +619,7 @@ impl Updater {
                 log::debug!("disabling proxy");
                 request = request.no_proxy();
             } else if let Some(ref proxy) = self.proxy {
-                log::debug!("using proxy {proxy}");
+                log::debug!("using configured proxy");
                 let proxy = reqwest::Proxy::all(proxy.as_str())?;
                 request = request.proxy(proxy);
             }
@@ -612,7 +636,7 @@ impl Updater {
                 .await;
 
             match response {
-                Ok(res) => {
+                Ok(mut res) => {
                     if res.status().is_success() {
                         // no updates found!
                         if StatusCode::NO_CONTENT == res.status() {
@@ -620,21 +644,30 @@ impl Updater {
                             return Ok(None);
                         };
 
-                        let update_response: serde_json::Value = res.json().await?;
-                        log::debug!("update response: {update_response:?}");
+                        if res.content_length().is_some_and(|n| n > MAX_UPDATE_METADATA_BYTES as u64) {
+                            return Err(release_refused());
+                        }
+                        let mut metadata = Vec::new();
+                        while let Some(chunk) = res.chunk().await? {
+                            if chunk.len() > MAX_UPDATE_METADATA_BYTES.saturating_sub(metadata.len()) {
+                                return Err(release_refused());
+                            }
+                            metadata.extend_from_slice(&chunk);
+                        }
+                        let update_response: serde_json::Value = serde_json::from_slice(&metadata)?;
                         raw_json = Some(update_response.clone());
                         match serde_json::from_value::<RemoteRelease>(update_response)
                             .map_err(Into::into)
                         {
                             Ok(release) => {
-                                log::debug!("parsed release response {release:?}");
+                                log::debug!("parsed bounded release response");
                                 last_error = None;
                                 remote_release = Some(release);
                                 // we found a release, break the loop
                                 break;
                             }
                             Err(err) => {
-                                log::error!("failed to deserialize update response: {err}");
+                                log::error!("failed to deserialize update response");
                                 last_error = Some(err)
                             }
                         }
@@ -645,7 +678,7 @@ impl Updater {
                     }
                 }
                 Err(err) => {
-                    log::error!("failed to check for updates: {err}");
+                    log::error!("failed to check for updates");
                     last_error = Some(err.into())
                 }
             }
@@ -813,6 +846,22 @@ pub struct Update {
 impl Resource for Update {}
 
 impl Update {
+    pub fn with_install_admission(mut self, admission: Arc<dyn InstallAdmission>) -> Self {
+        self.context.install_admission = Some(admission); self
+    }
+    pub fn configure_client<F>(mut self, configure: F) -> Self
+    where F: Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static {
+        self.context.configure_client = Some(Arc::new(configure)); self
+    }
+    fn with_install_current<T>(&self, effect: impl FnOnce() -> Result<T>) -> Result<T> {
+        let admission = self.context.install_admission.as_ref().ok_or_else(release_refused)?;
+        let mut effect = Some(effect); let mut output = None;
+        admission.with_current(&mut || {
+            let callback = effect.take().ok_or_else(release_refused)?;
+            output = Some(callback()); Ok(())
+        })?;
+        output.ok_or_else(release_refused)?
+    }
     /// Downloads the updater package, verifies it then return it as bytes.
     ///
     /// Use [`Update::install`] to install it
@@ -821,16 +870,9 @@ impl Update {
         mut on_chunk: C,
         on_download_finish: D,
     ) -> Result<Vec<u8>> {
-        // not enforced (unlike for the endpoints) as that would break existing releases, but the
-        // artifact then travels in plaintext: only its signature protects it
-        // TODO(v3): enforce it
-        if self.download_url.scheme() != "https"
-            && !self.context.config.dangerous_insecure_transport_protocol
-        {
-            log::warn!(
-                "the update download URL {} does not use the `https` protocol",
-                self.download_url
-            );
+        self.with_install_current(|| Ok(()))?;
+        if self.download_url.scheme() != "https" {
+            return Err(Error::InsecureTransportProtocol);
         }
 
         // set our headers
@@ -839,7 +881,8 @@ impl Update {
             headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
         }
 
-        let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT);
+        let mut request = ClientBuilder::new().user_agent(UPDATER_USER_AGENT)
+                .redirect(release_redirect_policy()).no_gzip().no_brotli().no_deflate().no_zstd();
         if self.context.config.dangerous_accept_invalid_certs {
             request = request.danger_accept_invalid_certs(true);
         }
@@ -878,17 +921,21 @@ impl Update {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok());
 
+        if content_length.is_some_and(|n| n > MAX_UPDATE_BYTES as u64) { return Err(release_refused()); }
         let mut buffer = Vec::new();
 
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
+            if chunk.len() > MAX_UPDATE_BYTES.saturating_sub(buffer.len()) { return Err(release_refused()); }
+            self.with_install_current(|| Ok(()))?;
             on_chunk(chunk.len(), content_length);
             buffer.extend(chunk);
         }
         on_download_finish();
 
         self.verify(&buffer)?;
+        self.context.install_admission.as_ref().ok_or_else(release_refused)?.verify_artifact(&buffer)?;
 
         Ok(buffer)
     }
@@ -921,6 +968,7 @@ impl Update {
     pub fn install(&self, bytes: impl AsRef<[u8]>) -> Result<()> {
         let bytes = bytes.as_ref();
         self.verify(bytes)?;
+        self.context.install_admission.as_ref().ok_or_else(release_refused)?.verify_artifact(bytes)?;
         self.install_inner(bytes)
     }
 
@@ -937,7 +985,7 @@ impl Update {
     ) -> Result<()> {
         // `download` already verified the bytes
         let bytes = self.download(on_chunk, on_download_finish).await?;
-        self.install_inner(&bytes)
+        self.install(bytes)
     }
 
     /// Updates are not supported on mobile, where apps are updated through the app stores.
@@ -1028,12 +1076,12 @@ impl Update {
         };
         let parameters = self.updater_parameters(&updater_type);
 
-        log::debug!("Executing updater {file:?} with parameters: {parameters:?}");
+        log::debug!("Launching admitted updater");
 
         let file = encode_wide(file);
         let parameters = encode_wide(parameters);
 
-        let result = unsafe {
+        let result = self.with_install_current(|| Ok(unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 w!("open"),
@@ -1041,8 +1089,8 @@ impl Update {
                 parameters.as_ptr(),
                 std::ptr::null(),
                 SW_SHOW,
-            )
-        };
+            ) as isize
+        }))?;
         if result as isize <= 32 {
             return Err(crate::Error::Io(shell_execute_error(result as isize)));
         }
@@ -1221,100 +1269,56 @@ impl Update {
     }
 
     fn install_appimage(&self, bytes: &[u8]) -> Result<()> {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let extract_path_metadata = self.extract_path.metadata()?;
-
-        // check the payload before touching the current AppImage
-        let is_gz = infer::archive::is_gz(bytes);
+        use std::io::{Read, Write};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let current = std::fs::symlink_metadata(&self.extract_path)?;
+        if !current.is_file() || current.file_type().is_symlink() { return Err(release_refused()); }
+        let compressed = infer::archive::is_gz(bytes);
         #[cfg(not(feature = "zip"))]
-        if is_gz {
-            log::error!(
-                "the update is a compressed AppImage, which can only be installed when the updater's `zip` feature is enabled"
-            );
-            return Err(Error::InvalidUpdaterFormat);
-        }
-        // AppImages are ELF executables
-        if !is_gz && !infer::app::is_elf(bytes) {
-            log::error!("the update is neither an AppImage nor a compressed AppImage");
-            return Err(Error::InvalidUpdaterFormat);
-        }
-
-        for tmp_dir_location in self.tmp_dir_locations() {
-            let Some(tmp_dir_location) = tmp_dir_location() else {
-                continue;
-            };
-            // a location that cannot be used moves on to the next one
-            let tmp_dir = match tempfile::Builder::new()
-                .prefix("tauri_current_app")
-                .tempdir_in(&tmp_dir_location)
-            {
-                Ok(tmp_dir) => tmp_dir,
-                Err(err) => {
-                    log::debug!(
-                        "failed to create a temporary directory in {}: {err}",
-                        tmp_dir_location.display()
-                    );
-                    continue;
-                }
-            };
-            if let Ok(tmp_dir_metadata) = tmp_dir.path().metadata()
-                && extract_path_metadata.dev() == tmp_dir_metadata.dev()
-            {
-                let mut perms = tmp_dir_metadata.permissions();
-                perms.set_mode(0o700);
-                std::fs::set_permissions(tmp_dir.path(), perms)?;
-
-                let tmp_app_image = &tmp_dir.path().join("current_app.AppImage");
-
-                let permissions = std::fs::metadata(&self.extract_path)?.permissions();
-
-                // create a backup of our current app image
-                match std::fs::rename(&self.extract_path, tmp_app_image) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => continue,
-                    Err(err) => return Err(err.into()),
-                }
-
-                #[cfg(feature = "zip")]
-                if is_gz {
-                    log::debug!("extracting AppImage");
-                    // extract the buffer to the tmp_dir
-                    // we extract our signed archive into our final directory without any temp file
-                    let archive = std::io::Cursor::new(bytes);
-                    let decoder = flate2::read::GzDecoder::new(archive);
+        if compressed { return Err(Error::InvalidUpdaterFormat); }
+        if !compressed && !infer::app::is_elf(bytes) { return Err(Error::InvalidUpdaterFormat); }
+        for location in self.tmp_dir_locations() {
+            let Some(location) = location() else { continue; };
+            let Ok(directory) = tempfile::Builder::new().prefix("tauri_admitted_app").tempdir_in(location) else { continue; };
+            if directory.path().metadata()?.dev() != current.dev() { continue; }
+            let staged = directory.path().join("next.AppImage");
+            let backup = directory.path().join("previous.AppImage");
+            let mut output = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&staged)?;
+            if compressed {
+                #[cfg(feature = "zip")] {
+                    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
                     let mut archive = tar::Archive::new(decoder);
-                    for mut entry in archive.entries()?.flatten() {
-                        if let Ok(path) = entry.path()
-                            && path.extension() == Some(OsStr::new("AppImage"))
-                        {
-                            // if something went wrong during the extraction, we should restore previous app
-                            if let Err(err) = entry.unpack(&self.extract_path) {
-                                std::fs::rename(tmp_app_image, &self.extract_path)?;
-                                return Err(err.into());
-                            }
-                            // early finish we have everything we need here
-                            return Ok(());
-                        }
+                    let mut found = false;
+                    for (index, entry) in archive.entries()?.enumerate() {
+                        if index >= 100_000 { return Err(Error::InvalidUpdaterFormat); }
+                        let mut entry = entry?;
+                        let selected = entry.path()?.extension() == Some(OsStr::new("AppImage"));
+                        if !selected { continue; }
+                        if found || !entry.header().entry_type().is_file() || entry.size() > MAX_UPDATE_BYTES as u64 { return Err(Error::InvalidUpdaterFormat); }
+                        let mut header = [0u8; 4]; entry.read_exact(&mut header)?;
+                        if header != [0x7f, b'E', b'L', b'F'] { return Err(Error::InvalidUpdaterFormat); }
+                        output.write_all(&header)?;
+                        let copied = std::io::copy(&mut entry.take(MAX_UPDATE_BYTES as u64), &mut output)?;
+                        if copied + 4 > MAX_UPDATE_BYTES as u64 { return Err(Error::InvalidUpdaterFormat); }
+                        found = true;
                     }
-                    // if we have not returned early we should restore the backup
-                    std::fs::rename(tmp_app_image, &self.extract_path)?;
-                    return Err(Error::BinaryNotFoundInArchive);
+                    if !found { return Err(Error::BinaryNotFoundInArchive); }
                 }
-
-                log::debug!("rewriting AppImage");
-                return match std::fs::write(&self.extract_path, bytes)
-                    .and_then(|_| std::fs::set_permissions(&self.extract_path, permissions))
-                {
-                    Err(err) => {
-                        // if something went wrong during the extraction, we should restore previous app
-                        std::fs::rename(tmp_app_image, &self.extract_path)?;
-                        Err(err.into())
-                    }
-                    Ok(_) => Ok(()),
-                };
-            }
+            } else { output.write_all(bytes)?; }
+            output.set_permissions(std::fs::Permissions::from_mode(current.mode() & 0o777))?;
+            output.sync_all()?;
+            drop(output);
+            return self.with_install_current(|| {
+                let live = std::fs::symlink_metadata(&self.extract_path)?;
+                if live.dev() != current.dev() || live.ino() != current.ino() || !live.is_file() { return Err(release_refused()); }
+                std::fs::rename(&self.extract_path, &backup)?;
+                if let Err(error) = std::fs::rename(&staged, &self.extract_path) {
+                    std::fs::rename(&backup, &self.extract_path)?;
+                    return Err(error.into());
+                }
+                Ok(())
+            });
         }
-
         Err(Error::TempDirNotOnSameMountPoint)
     }
 
@@ -1382,12 +1386,12 @@ impl Update {
         install_arg: &str,
     ) -> Result<()> {
         // 1. First try using pkexec (graphical sudo prompt)
-        if let Ok(status) = std::process::Command::new("pkexec")
+        if let Ok(mut child) = self.with_install_current(|| Ok(std::process::Command::new("pkexec")
             .arg(install_cmd)
             .arg(install_arg)
             .arg(pkg_path)
-            .status()
-            && status.success()
+            .spawn()?))
+            && child.wait()?.success()
         {
             log::debug!("installed {pkg_path:?} with pkexec");
             return Ok(());
@@ -1402,11 +1406,12 @@ impl Update {
         }
 
         // 3. Final fallback: terminal sudo
-        let status = std::process::Command::new("sudo")
+        let mut child = self.with_install_current(|| Ok(std::process::Command::new("sudo")
             .arg(install_cmd)
             .arg(install_arg)
             .arg(pkg_path)
-            .status()?;
+            .spawn()?))?;
+        let status = child.wait()?;
 
         if status.success() {
             log::debug!("installed {pkg_path:?} with sudo");
@@ -1456,7 +1461,7 @@ impl Update {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("sudo")
+        let mut child = self.with_install_current(|| Ok(Command::new("sudo")
             .arg("-S") // read password from stdin
             .arg(install_cmd)
             .arg(install_arg)
@@ -1464,11 +1469,11 @@ impl Update {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()?))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             // Write password to stdin
-            writeln!(stdin, "{password}")?;
+            self.with_install_current(|| { writeln!(stdin, "{password}")?; Ok(()) })?;
         }
 
         let status = child.wait()?;
@@ -1485,7 +1490,12 @@ impl Update {
     /// │      └── Contents                          # Application contents...
     /// │          └── ...
     /// └── ...
-    fn install_inner(&self, bytes: &[u8]) -> Result<()> {
+    fn install_inner(&self, _bytes: &[u8]) -> Result<()> {
+        // The authenticated Annex XPC service owns the actual macOS swap.
+        Err(release_refused())
+    }
+    #[allow(dead_code)]
+    fn retained_upstream_install_inner(&self, bytes: &[u8]) -> Result<()> {
         use flate2::read::GzDecoder;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 

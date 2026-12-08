@@ -460,8 +460,8 @@ fn persist_upload(
             ));
         }
         tx.execute("INSERT INTO uploads (server_id, upload_id, uploader_pseudonym, original_filename, content_type, size_bytes,
-            purpose, channel_id, category, encrypted, epoch, key_id, ciphertext_sha256, storage_path, staging_path, lifecycle)
-            VALUES (?1,?2,?3,?4,?5,?6,?15,?7,?8,?9,?10,?11,?12,?13,?14,'staging')",
+            purpose, channel_id, category, encrypted, epoch, key_id, ciphertext_sha256, storage_path, staging_path, lifecycle,crypto_version)
+            VALUES (?1,?2,?3,?4,?5,?6,?15,?7,?8,?9,?10,?11,?12,?13,?14,'staging',CASE WHEN ?9=1 THEN 2 ELSE 1 END)",
             params![state.server_id, metadata.upload_id, metadata.uploader, metadata.original_filename, metadata.content_type,
                 bytes.len() as i64, if branding {None} else {Some(metadata.channel_id.as_str())}, metadata.category, epoch.is_some(), epoch.map(|value| value.0),
                 epoch.map(|value| value.1), hash, relative, staged, if branding {"server_image"} else {"chat"}])?;
@@ -978,7 +978,9 @@ pub fn expire_abandoned_uploads(state: &AppState) -> Result<(), UploadError> {
     tx.execute("DELETE FROM uploads WHERE server_id = ?1 AND (
         (purpose <> 'federated_chat' AND lifecycle = 'staging' AND created_at < datetime('now', '-1 hour')) OR
         (purpose = 'chat' AND lifecycle = 'ready' AND created_at < datetime('now', '-1 day') AND NOT EXISTS (
-            SELECT 1 FROM message_uploads WHERE message_uploads.server_id = uploads.server_id AND message_uploads.upload_id = uploads.upload_id)))",
+            SELECT 1 FROM message_uploads WHERE message_uploads.server_id = uploads.server_id AND message_uploads.upload_id = uploads.upload_id)
+            AND NOT EXISTS(SELECT 1 FROM pq_attachment_publications p JOIN messages m ON m.server_id=p.server_id AND m.message_id=p.message_id
+              WHERE p.server_id=uploads.server_id AND p.upload_id=uploads.upload_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')))))",
         [state.server_id])?;
     tx.commit()?;
     Ok(())

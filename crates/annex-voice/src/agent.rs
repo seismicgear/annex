@@ -1,5 +1,5 @@
 use crate::error::VoiceError;
-use crate::service::VoiceService;
+use crate::service::{AgentVoiceSource, VoiceService, VoiceSource};
 use crate::stt::SttService;
 use crate::tts::encode_pcm_to_opus_frames;
 use std::collections::HashMap;
@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 const DEFAULT_TRANSCRIPTION_BROADCAST_CAPACITY: usize = 256;
 
@@ -39,8 +40,9 @@ const STT_IDLE_FLUSH: Duration = Duration::from_millis(700);
 const STT_IDLE_POLL: Duration = Duration::from_millis(100);
 
 struct TranscriptionWindow {
-    pcm: Vec<u8>,
+    pcm: Zeroizing<Vec<u8>>,
     last_frame: Instant,
+    authority: VoiceSource,
 }
 
 /// Never transcribe a window shorter than this. Below ~200 ms whisper
@@ -110,15 +112,16 @@ fn spawn_transcription(
     warned: Arc<AtomicBool>,
     channel_id: String,
     speaker: String,
-    pcm: Vec<u8>,
+    pcm: Zeroizing<Vec<u8>>,
+    authority: VoiceSource,
 ) {
-    if pcm.len() < STT_MIN_WINDOW_BYTES {
+    if pcm.len() < STT_MIN_WINDOW_BYTES || !authority.matches(&channel_id, &speaker) || !authority.current() {
         return;
     }
     // Readiness is two `stat` calls and is checked per window rather than
     // once at connect, so a server that gains a model while a call is
     // running starts captioning without a reconnect.
-    let readiness = stt.readiness();
+    let Ok(readiness) = authority.with_current(|| stt.readiness()) else { return; };
     if !readiness.is_ready() {
         if !warned.swap(true, Ordering::Relaxed) {
             warn!(
@@ -144,16 +147,14 @@ fn spawn_transcription(
     // inference, which also kills the provider child through kill_on_drop.
     tasks.spawn(async move {
         let _permit = permit;
-        match stt.transcribe(&pcm).await {
+        match stt.transcribe_authorized(&pcm, &authority).await {
             Ok(text) => {
-                let Some(text) = speech_or_none(&text) else {
+                let Some(text) = speech_or_none(&text).filter(|text| text.len() <= 32768) else {
                     return;
                 };
-                let _ = tx.send(TranscriptionEvent {
-                    channel_id,
-                    speaker_pseudonym: speaker,
-                    text,
-                });
+                let _ = authority.with_current(|| tx.send(TranscriptionEvent {
+                    channel_id, speaker_pseudonym: speaker, text, authority: authority.clone(),
+                }));
             }
             Err(e) => {
                 // The first failure of a call is reported at warn. It was
@@ -175,6 +176,7 @@ pub struct TranscriptionEvent {
     pub channel_id: String,
     pub speaker_pseudonym: String,
     pub text: String,
+    pub authority: VoiceSource,
 }
 
 #[derive(Debug)]
@@ -185,6 +187,7 @@ pub struct AgentVoiceClient {
     pub transcription_tx: broadcast::Sender<TranscriptionEvent>,
     voice_service: Arc<VoiceService>,
     agent_id: String,
+    publication: Option<AgentVoiceSource>,
     closed: AtomicBool,
     /// Handle to the spawned STT-tap → transcription forwarding task.
     /// Aborted on `Drop` so the task does not outlive the agent.
@@ -207,12 +210,7 @@ pub struct AgentVoiceClient {
 
 impl Drop for AgentVoiceClient {
     fn drop(&mut self) {
-        // tokio's abort is fire-and-forget; the task observes
-        // cancellation at its next `.await` point (the
-        // `tap_rx.recv().await` inside the loop body).
-        if let Some(task) = &self.transcription_task {
-            task.abort();
-        }
+        self.close();
     }
 }
 
@@ -280,6 +278,7 @@ impl AgentVoiceClient {
         if publish {
             voice_service.add_agent(room_name, &agent_id).await?;
         }
+        let publication = if publish { Some(voice_service.agent_source(room_name, &agent_id)?) } else { None };
 
         let mut tap_rx = voice_service.subscribe_stt_taps();
         let tx_clone = tx.clone();
@@ -320,6 +319,7 @@ impl AgentVoiceClient {
                                     room.clone(),
                                     speaker,
                                     window.pcm,
+                                    window.authority,
                                 );
                             }
                             continue;
@@ -346,27 +346,37 @@ impl AgentVoiceClient {
                                     room.clone(),
                                     speaker,
                                     window.pcm,
+                                    window.authority,
                                 );
                             }
                             while tasks.join_next().await.is_some() {}
                             break;
                         }
                     };
-                    if frame.channel_id != room {
+                    if frame.channel_id != room || !frame.authority.matches(&room, &frame.speaker_pseudonym)
+                        || frame.pcm_s16le.len() > 11520 || !frame.authority.current() {
                         continue;
                     }
-
+                    // A privacy revision or rekey retires the entire old window.
+                    // Its authority cannot be transferred to newly admitted PCM.
+                    if windows.get(&frame.speaker_pseudonym).is_some_and(|window|
+                        !window.authority.same_publication(&frame.authority) || !window.authority.current()) {
+                        windows.remove(&frame.speaker_pseudonym);
+                    }
+                    if windows.len() >= 64 && !windows.contains_key(&frame.speaker_pseudonym) { continue; }
                     let window = windows
                         .entry(frame.speaker_pseudonym.clone())
                         .or_insert_with(|| TranscriptionWindow {
-                            pcm: Vec::new(),
+                            pcm: Zeroizing::new(Vec::new()),
                             last_frame: Instant::now(),
+                            authority: frame.authority.clone(),
                         });
-                    window.last_frame = Instant::now();
-                    window.pcm.extend_from_slice(&frame.pcm_s16le);
+                    if frame.authority.with_current(|| {
+                        window.last_frame = Instant::now();
+                        window.pcm.extend_from_slice(&frame.pcm_s16le);
+                    }).is_err() { windows.remove(&frame.speaker_pseudonym); continue; }
                     if window.pcm.len() >= STT_WINDOW_BYTES {
-                        let pcm = std::mem::take(&mut window.pcm);
-                        windows.remove(&frame.speaker_pseudonym);
+                        let Some(window) = windows.remove(&frame.speaker_pseudonym) else { continue; };
                         spawn_transcription(
                             &mut tasks,
                             Arc::clone(&stt),
@@ -374,8 +384,9 @@ impl AgentVoiceClient {
                             Arc::clone(&inflight),
                             Arc::clone(&warned),
                             room.clone(),
-                            frame.speaker_pseudonym,
-                            pcm,
+                            frame.speaker_pseudonym.clone(),
+                            window.pcm,
+                            window.authority,
                         );
                     }
                 }
@@ -391,6 +402,7 @@ impl AgentVoiceClient {
             transcription_tx: tx,
             voice_service,
             agent_id,
+            publication,
             closed: AtomicBool::new(false),
             transcription_task,
         })
@@ -412,7 +424,8 @@ impl AgentVoiceClient {
             ));
         }
 
-        let opus_frames = encode_pcm_to_opus_frames(pcm_data, sample_rate, channels)?;
+        let authority = self.publication.as_ref().ok_or_else(|| VoiceError::RoomService("current agent publication is required".into()))?;
+        let opus_frames = authority.with_current(|| encode_pcm_to_opus_frames(pcm_data, sample_rate, channels))??;
         let mut cadence = tokio::time::interval(Duration::from_millis(20));
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for frame in opus_frames {
@@ -423,9 +436,8 @@ impl AgentVoiceClient {
                 ));
             }
             self.voice_service
-                .inject_agent_opus(
-                    &self.room_name,
-                    &self.agent_id,
+                .inject_agent_opus_authorized(
+                    authority,
                     &frame,
                     std::time::Duration::from_millis(20),
                 )
@@ -443,6 +455,7 @@ impl AgentVoiceClient {
     /// Stop receiving and publishing even when an in-flight operation holds an Arc.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Some(publication) = &self.publication { publication.retire(); }
         if let Some(task) = &self.transcription_task {
             task.abort();
         }
@@ -452,22 +465,40 @@ impl AgentVoiceClient {
         self.connected && !self.closed.load(Ordering::Acquire)
     }
 
-    pub async fn process_incoming_audio(
+    pub fn publication_authority(&self) -> Result<AgentVoiceSource, VoiceError> {
+        if !self.is_connected() { return Err(VoiceError::RoomService("agent voice session ended".into())); }
+        let source = self.publication.clone().ok_or_else(|| VoiceError::RoomService("current agent publication is required".into()))?;
+        source.with_current(|| ())?; Ok(source)
+    }
+
+    pub async fn process_admitted_audio(
         &self,
         audio: &[u8],
         speaker: &str,
+        authority: &VoiceSource,
     ) -> Result<(), VoiceError> {
-        let text = self.stt_service.transcribe(audio).await?;
-        let _ = self.transcription_tx.send(TranscriptionEvent {
+        if !self.is_connected() || !authority.matches(&self.room_name, speaker) {
+            return Err(VoiceError::Stt("current speaker authority is required".into()));
+        }
+        let text = self.stt_service.transcribe_authorized(audio, authority).await?;
+        if !self.is_connected() { return Err(VoiceError::Stt("voice session ended".into())); }
+        let _ = authority.with_current(|| self.transcription_tx.send(TranscriptionEvent {
             channel_id: self.room_name.clone(),
             speaker_pseudonym: speaker.to_string(),
             text,
-        });
+            authority: authority.clone(),
+        }))?;
         Ok(())
     }
 
-    pub async fn simulate_hearing(&self, audio: &[u8], speaker: &str) -> Result<(), VoiceError> {
-        self.process_incoming_audio(audio, speaker).await
+    /// Retained rejection boundary for old callers. Raw PCM does not authorize
+    /// voice inference or caption publication.
+    pub async fn process_incoming_audio(&self, _audio: &[u8], _speaker: &str) -> Result<(), VoiceError> {
+        Err(VoiceError::Stt("current speaker authority is required".into()))
+    }
+
+    pub async fn simulate_hearing(&self, _audio: &[u8], _speaker: &str) -> Result<(), VoiceError> {
+        Err(VoiceError::Stt("simulated audio cannot authorize production voice".into()))
     }
 
     pub fn subscribe_transcriptions(&self) -> broadcast::Receiver<TranscriptionEvent> {

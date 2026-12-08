@@ -1,5 +1,14 @@
 [workspace]
 resolver = "2"
+# Imported providers remain dependencies of the Annex applications. Their
+# standalone examples and dev targets are not root workspace members.
+exclude = [
+    "third_party/webrtc",
+    "third_party/rtc",
+    "third_party/rtc/*",
+    "third_party/rust/vendor/*",
+    "native-authority/transport/*",
+]
 members = [
     "crates/annex-pq",
     "crates/annex-membership-proof",

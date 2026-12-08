@@ -52,11 +52,8 @@ export function useVoiceRoom({
       // either side of it. Reading through `getState()` means the offer
       // carries whatever grant is current when it actually leaves, rather
       // than whatever was in the store when this closure was built.
-      sendOffer: (ch, sdp) =>
-        ws.sendWebRtcOffer(ch, sdp, useVoiceStore.getState().voiceToken),
-      ...(useVoiceStore.getState().serverOffers ? {
-        connect: (ch: string) => ws.sendWebRtcConnect(ch, useVoiceStore.getState().voiceToken),
-      } : {}),
+      prepareNative: (ch, certificate) => ws.sendWebRtcNativePrepare(ch, certificate, useVoiceStore.getState().voiceToken),
+      connect: (ch, offer) => ws.sendWebRtcConnect(ch, useVoiceStore.getState().voiceToken, offer),
       sendAnswer: (ch, sdp) => ws.sendWebRtcAnswer(ch, sdp),
       sendMediaState: (ch, generation, state) => ws.sendWebRtcMediaState(ch, generation, state),
       sendIceCandidate: (ch, candidate, sdpMid, sdpMLineIndex) =>
@@ -66,6 +63,9 @@ export function useVoiceRoom({
     sess.onConnectionStateChange = (state) => setConnState(state);
     sess.onRemoteTracksChanged = () => setTrackVersion((v) => v + 1);
     sess.onLocalTrackChanged = () => setTrackVersion((v) => v + 1);
+    sess.onCaption = (speaker, text) => useVoiceStore.getState().appendTranscript({
+      channelId, speakerPseudonym: speaker, text, at: Date.now(),
+    });
 
     sessionRef.current = sess;
     const unsubscribeStatus = ws.onStatus((_connected, state) => {

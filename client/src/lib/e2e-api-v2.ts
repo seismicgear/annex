@@ -2,12 +2,13 @@ import type { CredentialContext } from '@/api/core';
 import { E2eError, toHex } from '@/lib/e2e';
 import { decodeCanonicalBase64, decodeHex32, deviceIdForPublicKey, requireSafeInteger } from '@/lib/e2e-v2';
 import { createDeviceCertificate, verifyCertificateContext, parseDeviceCertificate, verifyDeviceCertificate,
-  type CertificateContext, type DeviceCertificate } from '@/lib/device-certificate';
+  certificateDigest, type CertificateContext, type DeviceCertificate } from '@/lib/device-certificate';
+import { signBoth } from './post-quantum';
 import { getDeviceSigningMaterial, getStoredDeviceCertificate, indexedDbKeyringV2,
   pinEncryptionServer, retainDeviceCertificate, getChannelManifestPin, retainChannelManifestPin, retainChannelManifestMigration, assertPinnedEncryptionServer } from '@/lib/e2e-keyring-v2';
 import { checkManifestRecipient, manifestProjection, parseManifestEvent, parseManifestPage, parseManifestProjection,
   parseWrapAuthorization, signWrapAuthorization, verifyWrapAuthorization, parseManifestOperation,
-  emptyManifest, applyManifestEvent, signManifestEvent, type ManifestMigrationOperation, type JoinPolicy } from '@/lib/e2e-manifest';
+  emptyManifest, applyManifestEvent, signManifestEvent, assertManifestCurrent, type ManifestMigrationOperation, type JoinPolicy } from '@/lib/e2e-manifest';
 import { ChannelManifestSession, type ManifestHistory, type ManifestTrustPrompt } from '@/lib/e2e-manifest-session';
 import { projectVerifiedChannel, type VerifiedChannelView } from '@/lib/verified-channel-view';
 import type {
@@ -197,8 +198,13 @@ export interface WorkerE2eEnvironment {
   observe(history: ManifestHistory): void;
   externalWrapSigner?: ExternalWrapSigner;
 }
+export interface MigrationScope { state: ChannelKeyState; lineage: ManifestHistory; certificate: DeviceCertificate }
+export interface WorkerMigrationApi {
+  migrationScope(channelId: string, purpose: 'post-quantum-migration'): Promise<MigrationScope>;
+  signMigration(scope: MigrationScope, bytes: Uint8Array): Promise<{ signature_hex: string; ml_dsa87_signature_hex: string }>;
+}
 /** Private worker implementation; the UI facade never receives keyring material. */
-export function workerE2eApiV2(pseudonym: string, environment: WorkerE2eEnvironment): E2eApiV2 & E2eControls {
+export function workerE2eApiV2(pseudonym: string, environment: WorkerE2eEnvironment): E2eApiV2 & E2eControls & WorkerMigrationApi {
   const { context } = environment;
   const assertCurrent = () => {
     environment.assertCurrent();
@@ -390,8 +396,36 @@ export function workerE2eApiV2(pseudonym: string, environment: WorkerE2eEnvironm
     }
     return { value, lineage };
   };
+  const migrationScope = async (id: string, purpose: 'post-quantum-migration'): Promise<MigrationScope> => {
+    if (purpose !== 'post-quantum-migration') throw new E2eError('Explicit content migration is required');
+    const { state, lineage } = await inspect(id); manifests.requireTrusted(lineage);
+    if (lineage.final.members.get(pseudonym)?.role !== 'moderator') throw new E2eError('Content migration requires an admitted channel moderator');
+    const own = await signer();
+    try {
+      assertCurrent(); assertManifestCurrent(lineage.final, true);
+      const admitted = lineage.final.members.get(pseudonym)?.devices.get(own.certificate.device_id);
+      if (!admitted || certificateDigest(admitted) !== certificateDigest(own.certificate) || lineage.final.revokedDevices.has(own.certificate.device_id))
+        throw new E2eError('Content migration requires this exact admitted encryption device');
+      return { state, lineage, certificate: own.certificate };
+    } finally { own.secret.fill(0); own.mlDsaSecret.fill(0); }
+  };
   return {
     assertCurrent,
+    migrationScope,
+    signMigration: async (scope, bytes) => {
+      if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > 2 * 1024 * 1024) throw new E2eError('Invalid migration signing input');
+      const fresh = await migrationScope(scope.lineage.final.channelId, 'post-quantum-migration');
+      if (fresh.lineage.final.authorityIdentity !== scope.lineage.final.authorityIdentity ||
+        fresh.lineage.final.head?.hash !== scope.lineage.final.head?.hash ||
+        certificateDigest(fresh.certificate) !== certificateDigest(scope.certificate)) throw new E2eError('Migration signing authority changed');
+      const own = await signer();
+      try {
+        assertCurrent(); assertManifestCurrent(fresh.lineage.final, true);
+        if (certificateDigest(own.certificate) !== certificateDigest(fresh.certificate)) throw new E2eError('Migration device changed');
+        const signatures = signBoth(bytes, own.secret, own.mlDsaSecret);
+        return { signature_hex: toHex(signatures.classical), ml_dsa87_signature_hex: toHex(signatures.mlDsa) };
+      } finally { own.secret.fill(0); own.mlDsaSecret.fill(0); }
+    },
     ensureCertifiedDevice: async () => {
       // Attachment precedes any local replica channel, so this enrollment must
       // use the local registry context rather than a nonexistent key-status URL.

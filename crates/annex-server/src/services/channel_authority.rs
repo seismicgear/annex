@@ -202,6 +202,8 @@ pub enum EventKind {
     DeviceHistoryImported,
     KeyHistoryImported,
     ManifestHistoryImported,
+    ContentMigrated,
+    KeysRetired,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1004,7 +1006,10 @@ pub fn accept_operation(
                     "message belongs to another channel".into(),
                 ));
             }
-            state.message_cipher().decrypt(&prior.content)?;
+            let prior_plain = state.message_cipher().decrypt(&prior.content)?;
+            if super::content_migration::legacy(&prior_plain) {
+                return Err(AuthorityError::Forbidden("migrate the retained ciphertext before editing this message".into()));
+            }
             if let Some(ref descriptors) = attachments {
                 validate_attachment_descriptors(
                     tx,
@@ -2025,7 +2030,7 @@ pub fn verify_record(state: &AppState, bound: &AuthorityBinding, record: &EventR
                 || !super::e2e_service::lower_hex(&event.removal_hash)
                 || !matches!(
                     event.reason.as_str(),
-                    "deleted" | "retention" | "channel_deleted"
+                    "deleted" | "retention" | "channel_deleted" | "post_quantum_migration"
                 )
             {
                 return Err(AuthorityError::Forbidden(
@@ -2383,6 +2388,7 @@ fn remove_materialized_message(
     seq: i64,
     hash: &str,
 ) -> Result<(), AuthorityError> {
+    if reason == "post_quantum_migration" { return Ok(()); }
     tx.execute("UPDATE messages SET content='',deleted_at=COALESCE(deleted_at,datetime('now')) WHERE server_id=?1 AND channel_id=?2 AND message_id=?3",params![state.server_id,channel,message])?;
     tx.execute("DELETE FROM message_edits WHERE message_id IN(SELECT message_id FROM messages WHERE server_id=?1 AND channel_id=?2 AND message_id=?3)",params![state.server_id,channel,message])?;
     super::federated_upload_service::remove_expected(
@@ -2562,6 +2568,8 @@ fn materialize_present(
 ) -> Result<(), AuthorityError> {
     let channel = &event.header.channel_id;
     match event.header.event_kind {
+        EventKind::ContentMigrated => super::content_migration::materialize(tx,state,event,_fetch_member,_fetch_device)?,
+        EventKind::KeysRetired => super::content_migration::materialize_retirement(tx,state,event)?,
         EventKind::HistoryImported => {
             super::authority_bootstrap::materialize_message(tx, state, event)?
         }

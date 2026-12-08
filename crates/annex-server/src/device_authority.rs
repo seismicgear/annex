@@ -371,6 +371,28 @@ fn media_possession(value:&MediaLeafDelegation)->Result<()>{
 }
 pub fn issue_media_leaf(conn:&rusqlite::Connection,state:&crate::AppState,scope:MediaLeafScope,leaf_public:&[u8],
     leaf_possession:&[u8],device:Option<(&crate::device_certificates::DeviceCertificate,&[u8])>)->Result<MediaLeafDelegation>{
+    issue_media_leaf_checked(state,scope,leaf_public,leaf_possession,device,|certificate|{
+        crate::device_certificates::verify_published_certificate(conn,state,certificate,&certificate.pseudonym_id)?;Ok(())
+    })
+}
+/// Issue only from a retained, independently verified ownership capability.
+/// The proof is admitted before this short writer; issuance checks the same
+/// current issuer and published row while holding the effect's SQL reservation.
+pub fn issue_media_leaf_verified(state:&crate::AppState,scope:MediaLeafScope,leaf_public:&[u8],leaf_possession:&[u8],
+    device:Option<(&crate::device_certificates::VerifiedDeviceOwnership,&[u8])>)->Result<MediaLeafDelegation>{
+    match device{
+        Some((ownership,signature))=>ownership.with_current(state,|conn|{
+            issue_media_leaf_checked(state,scope,leaf_public,leaf_possession,Some((ownership.certificate(),signature)),|certificate|{
+                if crate::device_certificates::certificate_digest(certificate)!=ownership.certificate_sha256(){bail!("media issuance changed its admitted device");}
+                ownership.check_current(conn,state)
+            })
+        }),
+        None=>issue_media_leaf_checked(state,scope,leaf_public,leaf_possession,None,|_|bail!("server media leaf cannot acquire client authority")),
+    }
+}
+fn issue_media_leaf_checked(state:&crate::AppState,scope:MediaLeafScope,leaf_public:&[u8],leaf_possession:&[u8],
+    device:Option<(&crate::device_certificates::DeviceCertificate,&[u8])>,
+    check_device:impl FnOnce(&crate::device_certificates::DeviceCertificate)->Result<()>)->Result<MediaLeafDelegation>{
     media_scope(&scope)?;
     if scope.transport!="voice"{bail!("direct host transport uses its separately pinned host-root issuer");}
     let authority=current(state)?;
@@ -386,7 +408,7 @@ pub fn issue_media_leaf(conn:&rusqlite::Connection,state:&crate::AppState,scope:
             device_certificate:device.map(|(certificate,_)|certificate.clone()),signature_hex:String::new()};
         media_possession(&value)?;
         if let Some(certificate)=&value.device_certificate{
-            crate::device_certificates::verify_published_certificate(conn,state,certificate,&certificate.pseudonym_id)?;
+            check_device(certificate)?;
         }
         value.signature_hex=hex::encode(lease.sign_for("annex-native-media",&media_delegation_bytes(&value)?)?);
         lease.check()?;Ok(value)

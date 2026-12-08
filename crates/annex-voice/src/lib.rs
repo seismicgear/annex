@@ -5,6 +5,8 @@ pub mod audio;
 pub mod config;
 pub mod error;
 pub mod media_state;
+pub mod native_frame;
+#[path = "native_service.rs"]
 pub mod service;
 mod speech_dsp;
 pub mod stt;
@@ -26,4 +28,4 @@ pub use token::{
     VoiceTokenError, VOICE_TOKEN_DEFAULT_TTL_SECS,
 };
 pub use tts::TtsService;
-pub use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+pub use untrusted_webrtc_carrier::ice_transport::ice_candidate::RTCIceCandidateInit;

@@ -147,10 +147,18 @@ export async function buildMembershipProof(sourceRoot = process.env.ANNEX_ADMITT
       path.join(selected.cargoTarget, 'wasm32-unknown-unknown', 'release', 'annex_membership_proof.wasm')], options);
     const wasm = await boundedFile(path.join(staging, 'membership_proof_bg.wasm'), MAX_ARTIFACT);
     admitWasmMemory(wasm);
+    const javascript = await boundedFile(path.join(staging, 'membership_proof.js'), MAX_ARTIFACT);
     const artifact = { schema: 'annex-membership-provider-v3', wasmSha256: createHash('sha256').update(wasm).digest('hex'),
       sourceSha256: receipt.manifestSha256, wasmMaximumBytes: WASM_MAXIMUM, peakBytes: SOURCE_PEAK, descriptors, resources };
     await fs.writeFile(path.join(staging, 'provider.ts'), providerSource(artifact), { flag: 'wx', mode: 0o644 });
     await fs.writeFile(path.join(staging, 'artifact.json'), `${JSON.stringify(artifact)}\n`, { flag: 'wx', mode: 0o644 });
+    // Owner installation pins this public descriptor independently; the Node
+    // worker loads only these held exact provider bytes.
+    const nodeProvider = { schema: 'annex-membership-node-provider-v3', sourceSha256: receipt.manifestSha256,
+      wasmMaximumBytes: WASM_MAXIMUM, peakBytes: SOURCE_PEAK, descriptors,
+      javascript: { file: 'membership_proof.js', sha256: createHash('sha256').update(javascript).digest('hex'), bytes: javascript.length },
+      wasm: { file: 'membership_proof_bg.wasm', sha256: artifact.wasmSha256, bytes: wasm.length } };
+    await fs.writeFile(path.join(staging, 'node-provider.json'), JSON.stringify(nodeProvider)+'\n', { flag:'wx', mode:0o644 });
     const current = await admitBuildSource(selected.sourceRoot, env);
     if (current.manifestSha256 !== receipt.manifestSha256) throw new Error('Proof source admission changed during compilation');
     const previous = `${selected.membershipProof}.previous-${process.pid}`;

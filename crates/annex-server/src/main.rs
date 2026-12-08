@@ -176,6 +176,7 @@ async fn run_server() -> Result<(), StartupError> {
     let prepared = prepare_server(config).await?;
     let annex_server::PreparedServer {
         listener,
+        native_https,
         router,
         shutdown,
         workers,
@@ -185,12 +186,22 @@ async fn run_server() -> Result<(), StartupError> {
     // ANNEX_OPEN_BROWSER: "true" → force open, "false" → suppress, absent → auto-detect.
     maybe_open_browser(&listener);
 
+    let mut native_task = native_https.map(|native| native.spawn(router.clone()));
+
     // Serve with graceful shutdown
     let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown({
+        let shutdown = shutdown.clone();
+        async move {
+            tokio::select! {
+                _ = shutdown_signal() => shutdown.cancel(),
+                _ = shutdown.cancelled() => {},
+            }
+        }
+    })
     .await;
 
     // `with_graceful_shutdown` drains in-flight HTTP requests and knows
@@ -198,7 +209,15 @@ async fn run_server() -> Result<(), StartupError> {
     // them, then wait — bounded, because a worker that will not stop must not
     // turn a SIGTERM into a SIGKILL either.
     shutdown.cancel();
+    let native_result = if let Some(task) = native_task.as_mut() {
+        match tokio::time::timeout(WORKER_DRAIN_TIMEOUT, &mut *task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(std::io::Error::other("native HTTPS listener task failed")),
+            Err(_) => { task.abort(); let _ = task.await; Err(std::io::Error::other("native HTTPS listener did not stop")) },
+        }
+    } else { Ok(()) };
     drain_workers(workers).await;
+    native_result.map_err(StartupError::IoError)?;
 
     serve_result.map_err(|e| {
         tracing::error!("server runtime error: {}", e);

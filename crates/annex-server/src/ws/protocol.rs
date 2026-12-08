@@ -23,6 +23,15 @@ pub struct WsConnectParams {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum IncomingMessage {
+    #[serde(rename = "webrtc_native_prepare")]
+    WebRtcNativePrepare {
+        #[serde(rename = "channelId")]
+        channel_id: String,
+        #[serde(rename = "voiceToken", default)]
+        voice_token: Option<String>,
+        #[serde(rename = "deviceCertificate")]
+        device_certificate: crate::device_certificates::DeviceCertificate,
+    },
     #[serde(rename = "webrtc_media_state")]
     WebRtcMediaState {
         #[serde(rename = "channelId")]
@@ -137,6 +146,8 @@ pub enum IncomingMessage {
         channel_id: String,
         #[serde(rename = "voiceToken", default)]
         voice_token: Option<String>,
+        #[serde(rename = "nativeMediaOffer", default)]
+        native_media_offer: Option<crate::native_media::NativeMediaOffer>,
     },
     /// The client's answer to an offer the SERVER initiated.
     ///
@@ -211,6 +222,12 @@ impl From<Message> for WsMessagePayload {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub enum OutgoingMessage {
+    #[serde(rename = "webrtc_native_context")]
+    WebRtcNativeContext {
+        #[serde(rename = "channelId")]
+        channel_id: String,
+        context: crate::native_media::NativeVoiceContext,
+    },
     #[serde(rename = "webrtc_media_state")]
     WebRtcMediaState {
         #[serde(flatten)]
@@ -305,6 +322,8 @@ pub enum OutgoingMessage {
         channel_id: String,
         #[serde(rename = "sdp")]
         sdp: String,
+        #[serde(rename = "nativeMediaAnswer", skip_serializing_if = "Option::is_none")]
+        native_media_answer: Option<crate::native_media::NativeMediaAnswer>,
     },
     #[serde(rename = "webrtc_ice_candidate")]
     WebRtcIceCandidate {

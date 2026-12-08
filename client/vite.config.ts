@@ -16,10 +16,12 @@ export default defineConfig({
     alias: {
       '@': path.resolve(__dirname, './src'),
       '@annex-membership-proof/provider': path.join(generated.membershipProof, 'provider.ts'),
+      '@annex-browser-dtls': generated.browserDtls,
+      '@annex-browser-media': generated.browserMedia,
     },
   },
   server: {
-    fs: { allow: [path.resolve(__dirname, '..'), generated.browserGenerated, generated.membershipProof] },
+    fs: { allow: [path.resolve(__dirname, '..'), generated.browserGenerated, generated.membershipProof, generated.browserDtls, generated.browserMedia] },
     port: 5173,
     proxy: {
       '/api': {

@@ -1513,9 +1513,12 @@ impl ChannelService {
             }
             // Validate the original before moving it into immutable edit history.
             // Corruption must not be hidden by replacing the current body.
-            cipher
+            let prior_plain = cipher
                 .decrypt(&existing.content)
                 .map_err(|error| storage_error(error, &mid))?;
+            if super::content_migration::legacy(&prior_plain) {
+                return Err(ChannelServiceError::Forbidden("migrate the retained ciphertext before editing this message".into()));
+            }
             let encrypted_epoch =
                 super::e2e_service::validate_message_body(&tx, &state, &cid, &pseudo, &content)?;
             let stored = cipher
@@ -2033,7 +2036,7 @@ impl ChannelService {
         self.ensure_voice_allowed(identity, channel_id).await?;
         self.ensure_room_transcription(channel_id).await?;
         let client = self
-            .connect_voice_client(&identity.pseudonym_id, channel_id, false, true)
+            .connect_voice_client(&identity.pseudonym_id, channel_id, false, true, Some(identity))
             .await?;
         if let Err(error) = self.ensure_voice_allowed(identity, channel_id).await {
             self.disconnect_voice_participant(&identity.pseudonym_id)
@@ -2048,7 +2051,7 @@ impl ChannelService {
         &self,
         channel_id: &str,
     ) -> Result<(), ChannelServiceError> {
-        self.connect_voice_client("", channel_id, true, false)
+        self.connect_voice_client("", channel_id, true, false, None)
             .await?;
         Ok(())
     }
@@ -2187,6 +2190,7 @@ impl ChannelService {
         channel_id: &str,
         transcribe: bool,
         publish: bool,
+        publisher: Option<&PlatformIdentity>,
     ) -> Result<Arc<annex_voice::AgentVoiceClient>, ChannelServiceError> {
         let key = (pseudonym_id.to_string(), channel_id.to_string());
         let existing = {
@@ -2197,7 +2201,21 @@ impl ChannelService {
             sessions.get(&key).cloned()
         };
         if let Some(client) = existing {
-            return Ok(client);
+            if client.is_connected() && (!publish || client.publication_authority().is_ok()) {
+                return Ok(client);
+            }
+            client.close();
+            self.state.voice_sessions.write()
+                .map_err(|e| ChannelServiceError::Internal(format!("voice_sessions write: {e}")))?
+                .remove(&key);
+        }
+        if publish {
+            let identity = publisher.filter(|identity| identity.pseudonym_id == pseudonym_id)
+                .ok_or_else(|| ChannelServiceError::Forbidden("current voice publisher is required".into()))?;
+            self.state.voice_service.admit_agent(
+                channel_id, pseudonym_id,
+                crate::native_media::agent_authority(&self.state, identity, channel_id),
+            ).map_err(|_| ChannelServiceError::Forbidden("current voice publisher was refused".into()))?;
         }
 
         let subject = if pseudonym_id.is_empty() {
@@ -2273,51 +2291,16 @@ impl ChannelService {
                         {
                             break;
                         }
-                        if !state
-                            .policy
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .voice_enabled
-                        {
-                            continue;
-                        }
-                        let participants =
-                            state.voice_service.participant_ids(&event.channel_id).await;
-                        let allowed = tokio::task::spawn_blocking({
-                            let pool = state.pool.clone();
-                            let server_id = state.server_id;
-                            let channel_id = event.channel_id.clone();
-                            move || -> Result<Vec<String>, String> {
-                                let conn = pool.get().map_err(|e| e.to_string())?;
-                                let mut allowed = Vec::new();
-                                for participant in participants {
-                                    let active: bool = conn.query_row(
-                                        "SELECT EXISTS(SELECT 1 FROM platform_identities pi JOIN channel_members cm ON pi.server_id = cm.server_id AND pi.pseudonym_id = cm.pseudonym_id WHERE pi.server_id = ?1 AND pi.pseudonym_id = ?2 AND pi.active = 1 AND pi.can_voice = 1 AND cm.channel_id = ?3)",
-                                        params![server_id, participant, channel_id], |r| r.get(0),
-                                    ).map_err(|e| e.to_string())?;
-                                    if active && agent_policy::check_agent_action(&conn, server_id, &participant, agent_policy::AgentAction::VoiceMedia).is_ok() {
-                                        allowed.push(participant);
-                                    }
-                                }
-                                Ok(allowed)
-                            }
-                        }).await;
-                        let Ok(Ok(allowed)) = allowed else {
-                            tracing::warn!("could not authorize room caption recipients");
-                            continue;
-                        };
-                        let message = crate::api_ws::OutgoingMessage::Transcription {
-                            channel_id: event.channel_id,
-                            speaker_pseudonym: event.speaker_pseudonym,
-                            text: event.text,
-                        };
-                        if let Ok(json) = serde_json::to_string(&message) {
-                            for recipient in allowed {
-                                state
-                                    .connection_manager
-                                    .send(&recipient, json.clone())
-                                    .await;
-                            }
+                        // The original admitted speaker receipt and every recipient's
+                        // current native session remain attached to stream 1 output.
+                        // No caption plaintext is sent through the outer WebSocket.
+                        if let Err(error) = state.voice_service.publish_caption(
+                            &event.channel_id,
+                            &event.speaker_pseudonym,
+                            &event.text,
+                            &event.authority,
+                        ) {
+                            tracing::debug!(%error, "retired native caption was discarded");
                         }
                     }
                 });

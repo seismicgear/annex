@@ -5,7 +5,7 @@
 #import <xpc/xpc.h>
 
 extern int annex_install_signed_archive(const unsigned char *, size_t,
-                                        const char *, const char *, void **);
+                                        const char *, const char *, const unsigned char *, size_t, int, void **);
 extern void annex_release_replaced_bundle(void *);
 static SecRequirementRef callerRequirement;
 
@@ -50,8 +50,14 @@ static void receive(xpc_connection_t connection, xpc_object_t message, void **re
             xpc_object_t archive = xpc_dictionary_get_value(message, "archive");
             xpc_object_t signature = xpc_dictionary_get_value(message, "signature");
             xpc_object_t version = xpc_dictionary_get_value(message, "version");
-            // No paths, public keys, executable commands or environment overrides.
-            if (xpc_dictionary_get_count(message) == 3 &&
+            xpc_object_t provenance=xpc_dictionary_get_value(message,"provenance");
+            xpc_object_t custody=xpc_dictionary_get_value(message,"release_custody");
+            // Exact public provenance plus an already-open independently pinned custody descriptor.
+            if (xpc_dictionary_get_count(message) == 5 &&
+                provenance && xpc_get_type(provenance) == XPC_TYPE_DATA &&
+                custody && xpc_get_type(custody) == XPC_TYPE_FD &&
+                xpc_data_get_length(provenance) > 0 &&
+                xpc_data_get_length(provenance) <= 512UL * 1024UL &&
                 archive && xpc_get_type(archive) == XPC_TYPE_DATA &&
                 signature && xpc_get_type(signature) == XPC_TYPE_STRING &&
                 version && xpc_get_type(version) == XPC_TYPE_STRING &&
@@ -59,9 +65,11 @@ static void receive(xpc_connection_t connection, xpc_object_t message, void **re
                 xpc_data_get_length(archive) <= 1024UL * 1024UL * 1024UL &&
                 xpc_string_get_length(signature) <= 8192 &&
                 xpc_string_get_length(version) <= 128) {
-                result = annex_install_signed_archive(
+                int descriptor=xpc_dictionary_dup_fd(message,"release_custody");
+                if (descriptor >= 0) result = annex_install_signed_archive(
                     xpc_data_get_bytes_ptr(archive), xpc_data_get_length(archive),
-                    xpc_string_get_string_ptr(signature), xpc_string_get_string_ptr(version), retained);
+                    xpc_string_get_string_ptr(signature), xpc_string_get_string_ptr(version),
+                    xpc_data_get_bytes_ptr(provenance), xpc_data_get_length(provenance), descriptor, retained);
             }
         }
     }

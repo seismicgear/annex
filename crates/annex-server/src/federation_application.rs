@@ -117,16 +117,26 @@ pub fn peer(state:Arc<AppState>,id:i64,endpoint:&str)->Result<Peer>{
     result.check_current()?;Ok(result)
 }
 pub fn make_request(state:Arc<AppState>,peer_id:i64,endpoint:&str,body:&str)->Result<(Peer,Envelope)>{
+    make_request_guarded(state,peer_id,endpoint,body,None)
+}
+/// The same independent peer and request-subject leases protect the outer
+/// application signature and the later carrier I/O. No caller gate is sampled
+/// and dropped before the statement is issued.
+pub fn make_request_guarded(state:Arc<AppState>,peer_id:i64,endpoint:&str,body:&str,extra:Option<EffectGate>)->Result<(Peer,Envelope)>{
     if body.len()>plain_request_limit(endpoint){bail!("federation request exceeds its bound");}
     let peer=peer(state.clone(),peer_id,endpoint)?;
-    let envelope=device_authority::current(&state)?.with_current(|lease|{
+    let local=device_authority::current(&state)?;
+    let deadline=device_authority::now()?.checked_add(120).context("application clock overflow")?;
+    let gate=peer.gate(deadline);let gate=if let Some(extra)=extra{gate.and(extra)}else{gate};
+    let envelope=gate.with_current(||local.with_current(|lease|{
         lease.require_purpose(PURPOSE)?;let now=device_authority::now()?;
         let mut request=Envelope{version:3,suite:SUITE.into(),kind:"request".into(),issuer:lease.server_identity().into(),
             recipient:peer.identity.clone(),endpoint:endpoint.into(),nonce:format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple()),
             issued_at:now,expires_at:now.saturating_add(120).min(lease.checkpoint().expires_at),request_sha256:None,status:None,
             body_sha256:hash(body.as_bytes()),body_bytes:body.len(),body_b64:STANDARD.encode(body.as_bytes()),authority:String::new()};
         request.fresh()?;request.authority=federation_authority::sign(&state,PURPOSE,&request.canonical())?;Ok(request)
-    })?;Ok((peer,envelope))
+    }).map_err(|error|error.to_string())).map_err(anyhow::Error::msg)?;
+    Ok((peer,envelope))
 }
 pub fn open_response(state:&AppState,peer:&Peer,request:&Envelope,wire:&str)->Result<(u16,String)>{
     if wire.len()>wire_response_limit(){bail!("federation response exceeds its bound");}

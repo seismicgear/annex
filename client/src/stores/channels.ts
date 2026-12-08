@@ -72,6 +72,7 @@ interface ChannelsState {
   /** Re-attempt resolving the active channel's key, and reload if it lands. */
   retryChannelKey: (pseudonymId: string) => Promise<void>;
   refreshChannelEncryption: (pseudonymId: string, channelId: string) => Promise<void>;
+  refreshMigratedContent: (pseudonymId: string, channelId: string) => Promise<void>;
   disableChannelE2e: (pseudonymId: string) => Promise<void>;
   /**
    * Whether this client can actually read the active E2E channel. `pending`
@@ -431,6 +432,46 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
     await get().refreshChannelEncryption(pseudonymId, channelId);
   },
 
+  refreshMigratedContent: async (pseudonymId, channelId) => {
+    const generation = serverGeneration, selection = selectionGeneration;
+    const current = () => generation === serverGeneration && selection === selectionGeneration
+      && get().activeChannelId === channelId && get().joinedChannelIds.has(channelId);
+    if (!current()) return;
+    await get().refreshChannelEncryption(pseudonymId, channelId);
+    if (!current()) return;
+    const snapshot = new Map(get().messages.map(message => [message.message_id, message]));
+    const replacements = new Map<string, Message>();
+    let before: string | undefined;
+    // Refresh the bounded visible history without discarding pending sends, edits, or reply state.
+    for (let page = 0; page < Math.ceil(MAX_MESSAGE_WINDOW / PAGE_SIZE); page++) {
+      const messages = await api.getMessages(pseudonymId, channelId, before, PAGE_SIZE);
+      if (!current()) return;
+      for (const message of messages) {
+        const previous = snapshot.get(message.message_id);
+        if (!previous || previous.pending || previous.failed || previous.deleted_at || message.deleted_at) continue;
+        const wire = message.content;
+        if (!isE2eBody(wire)) continue;
+        const content = await decryptForDisplay(channelId, wire);
+        if (!current()) return;
+        replacements.set(message.message_id, { ...message, encrypted_content: wire, content });
+      }
+      if (messages.length < PAGE_SIZE) break;
+      const next = messages.at(-1)?.message_id;
+      if (!next || next === before) throw new Error('The channel history cursor did not advance');
+      before = next;
+    }
+    if (!current()) return;
+    set(state => {
+      const pending = new Set([...state.pendingMessageOps.values()].map(operation => operation.messageId));
+      const replace = (message: Message): Message => {
+        if (message !== snapshot.get(message.message_id) || pending.has(message.message_id)) return message;
+        return replacements.get(message.message_id) ?? message;
+      };
+      return { messages: state.messages.map(replace),
+        replyToMessage: state.replyToMessage ? replace(state.replyToMessage) : null };
+    });
+  },
+
   refreshChannelEncryption: async (pseudonymId, channelId) => {
     if (!get().joinedChannelIds.has(channelId)) return;
     keyChecks.set(channelId, (keyChecks.get(channelId) ?? 0) + 1);
@@ -704,15 +745,9 @@ export const useChannelsStore = create<ChannelsState>((set, get) => ({
       // necessarily the channel they are looking at — voice keeps running
       // while you read another channel. The voice store decides whether the
       // line is for the call in progress.
-      if (frame.type === 'transcription' && frame.channelId && frame.text) {
-        useVoiceStore.getState().appendTranscript({
-          channelId: frame.channelId,
-          speakerPseudonym: frame.speakerPseudonym ?? 'unknown',
-          text: frame.text,
-          at: Date.now(),
-        });
-        return;
-      }
+      // Captions are admitted inside the native media record channel by the
+      // voice session. A legacy signaling frame cannot populate that stream.
+      if (frame.type === 'transcription') return;
 
       // Handle resume acknowledgement
       if (frame.type === 'resumed') {

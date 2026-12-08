@@ -19,13 +19,13 @@ export const E2E_MANAGER_OPERATIONS = [
 export type E2eApiOperation = typeof E2E_API_OPERATIONS[number];
 export type E2eManagerOperation = typeof E2E_MANAGER_OPERATIONS[number];
 export type E2eBrokerKind = 'request' | 'observe' | 'external-wrap-sign'
-  | 'authority-context' | 'authority-root' | 'membership-proof';
+  | 'authority-context' | 'authority-root' | 'membership-proof' | 'migration-binary';
 export interface E2eWorkerFailure {
   name: string; message: string; status?: number; channelId?: string; prompt?: unknown;
 }
 export type E2eWorkerInput =
-  | { version: 1; kind: 'start'; generation: number; context: CredentialContext; pseudonym: string; externalWrapSigner: boolean }
-  | { version: 1; kind: 'call'; generation: number; id: number; target: 'api' | 'manager' | 'close'; operation: string; args: unknown[] }
+  | { version: 1; kind: 'start'; generation: number; context: CredentialContext; pseudonym: string; externalWrapSigner: boolean; mode: 'normal' | 'post-quantum-migration' }
+  | { version: 1; kind: 'call'; generation: number; id: number; target: 'api' | 'manager' | 'migration' | 'close'; operation: string; args: unknown[] }
   | { version: 1; kind: 'broker-result'; generation: number; id: number; value?: unknown; error?: E2eWorkerFailure }
   | { version: 1; kind: 'retire'; generation: number };
 export type E2eWorkerOutput =

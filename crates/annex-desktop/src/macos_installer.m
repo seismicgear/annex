@@ -6,7 +6,9 @@
 #import <xpc/xpc.h>
 
 int annex_macos_install(const unsigned char *bytes, size_t length,
-                        const char *signature, const char *version) {
+                        const char *signature, const char *version,
+                        const unsigned char *provenance, size_t provenanceLength,
+                        int releaseCustody) {
     @autoreleasepool {
         NSURL *service = [[[NSBundle mainBundle] bundleURL]
             URLByAppendingPathComponent:@"Contents/XPCServices/com.annex.desktop.installer.xpc"];
@@ -41,6 +43,8 @@ int annex_macos_install(const unsigned char *bytes, size_t length,
         xpc_dictionary_set_data(request, "archive", bytes, length);
         xpc_dictionary_set_string(request, "signature", signature);
         xpc_dictionary_set_string(request, "version", version);
+        xpc_dictionary_set_data(request, "provenance", provenance, provenanceLength);
+        xpc_dictionary_set_fd(request, "release_custody", releaseCustody);
 
         // Blocks copy __block storage to the heap. The callback owns a second
         // semaphore reference, so timeout cannot leave a dangling stack

@@ -703,7 +703,7 @@ pub fn record_expected(
     // include a generation so a delayed cleanup attempt can never remove a
     // fresh retry's bytes, even when two cleanup drains overlapped earlier.
     let (staging, storage) = replica_paths(&d.attachment_id);
-    conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,staging_path,lifecycle) VALUES(?1,?2,?3,?4,?5,?6,'federated_chat',?7,?8,?9,?10,?11,?12,?13,?14,'staging')",
+    conn.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,category,encrypted,epoch,key_id,ciphertext_sha256,storage_path,staging_path,lifecycle,crypto_version) VALUES(?1,?2,?3,?4,?5,?6,'federated_chat',?7,?8,?9,?10,?11,?12,?13,?14,'staging',CASE WHEN ?9 THEN 2 ELSE 1 END)",
         params![state.server_id,d.attachment_id,author,d.filename(),d.content_type(),SqlU64(d.size_bytes),accepted.channel_id,d.category,!d.is_plaintext(),
             (!d.is_plaintext()).then_some(SqlU64(d.epoch)),(!d.is_plaintext()).then_some(d.key_id.as_str()),d.ciphertext_sha256,storage,staging])?;
     conn.execute(
@@ -712,6 +712,190 @@ pub fn record_expected(
     )?;
     conn.execute("INSERT INTO federated_upload_transfers(server_id,upload_id,authority_identity,channel_id,message_id,accepted_event_seq,accepted_event_hash,accepted_json,origin_identity,origin_peer_id,origin_public_key,member_pseudonym,device_id,staging_path,storage_path,size_bytes,ciphertext_sha256,prefix_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         params![state.server_id,d.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash,serde_json::to_string(accepted)?,d.origin_identity,origin_peer,key,fetch_member,fetch_device,staging,storage,SqlU64(d.size_bytes),d.ciphertext_sha256,EMPTY_SHA256])?;
+    Ok(())
+}
+
+
+/// Replace a retained attachment only while applying its independently verified
+/// ContentMigrated receipt. The public UUID and original publication stay reserved;
+/// each new download receives fresh private paths and a fresh transfer lease.
+pub(crate) fn replace_for_migration(
+    tx: &rusqlite::Transaction<'_>,
+    state: &AppState,
+    accepted: &AcceptedAttachment,
+    source_sha256: &str,
+    fetch_member: &str,
+    fetch_device: &str,
+) -> Result<(), TransferError> {
+    require_transaction(tx)?;
+    accepted.validate()?;
+    let descriptor = &accepted.descriptor;
+    if !wire::hex_32(source_sha256) || descriptor.is_plaintext()
+        || source_sha256 == descriptor.ciphertext_sha256
+    {
+        return Err(TransferError::BadRequest("invalid migrated attachment source".into()));
+    }
+    let bound = super::channel_authority::binding(tx,state,&accepted.channel_id).map_err(authority_error)?;
+    if bound.deleted_seq.is_some() || accepted.authority_identity != bound.authority_identity
+        || descriptor.origin_identity != bound.authority_identity
+        || descriptor.originating_server.trim_end_matches('/') != bound.authority_url.trim_end_matches('/')
+    {
+        return Err(TransferError::Forbidden("replacement is not held by the current channel authority".into()));
+    }
+    let sender: Option<String> = tx.query_row(
+        "SELECT sender_pseudonym FROM messages WHERE server_id=?1 AND channel_id=?2 AND message_id=?3
+         AND deleted_at IS NULL AND (expires_at IS NULL OR datetime(expires_at)>datetime('now'))",
+        params![state.server_id,accepted.channel_id,accepted.message_id],|r|r.get(0)).optional()?;
+    let sender = sender.ok_or_else(|| TransferError::Forbidden("migrated attachment parent is no longer live".into()))?;
+    let current: Option<(String,u64,String,Option<String>)> = tx.query_row(
+        "SELECT descriptor_json,accepted_seq,accepted_hash,removed_reason FROM channel_authority_attachment_bindings
+         WHERE server_id=?1 AND channel_id=?2 AND message_id=?3 AND attachment_id=?4",
+        params![state.server_id,accepted.channel_id,accepted.message_id,descriptor.attachment_id],
+        |r|Ok((r.get(0)?,r.get::<_,SqlU64>(1)?.0,r.get(2)?,r.get(3)?))).optional()?;
+    let (encoded,sequence,event_hash,removed) = current.ok_or_else(|| TransferError::Forbidden("accepted replacement binding is absent".into()))?;
+    let current_descriptor: wire::AttachmentDescriptor = serde_json::from_str(&encoded)?;
+    if current_descriptor != *descriptor || sequence != accepted.accepted_event_seq
+        || event_hash != accepted.accepted_event_hash || removed.is_some()
+    {
+        return Err(TransferError::Forbidden("replacement differs from the current accepted event".into()));
+    }
+    let receipt: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pq_content_migrations WHERE server_id=?1 AND channel_id=?2
+         AND object_kind='attachment' AND object_id=?3 AND source_sha256=?4 AND target_sha256=?5
+         AND target_epoch=?6 AND source_message_id=?7
+         AND EXISTS(SELECT 1 FROM channel_authority_events event WHERE event.server_id=?1 AND event.channel_id=?2
+           AND event.event_seq=?8 AND event.event_hash=?9 AND event.event_kind=?10))",
+        params![state.server_id,accepted.channel_id,descriptor.attachment_id,source_sha256,
+            descriptor.ciphertext_sha256,SqlU64(descriptor.epoch),accepted.message_id,
+            SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash,
+            "\"content_migrated\""],|r|r.get(0))?;
+    let reused: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_uploads WHERE server_id=?1 AND upload_id=?2 AND message_id<>?3
+         UNION ALL SELECT 1 FROM pq_attachment_publications WHERE server_id=?1 AND upload_id=?2
+           AND (message_id<>?3 OR channel_id<>?4))",
+        params![state.server_id,descriptor.attachment_id,accepted.message_id,accepted.channel_id],|r|r.get(0))?;
+    if !receipt || reused {
+        return Err(TransferError::Forbidden("replacement has no exact retained migration receipt".into()));
+    }
+    let mut retained_query = tx.prepare(
+        "SELECT accepted_json,removed_reason FROM federated_upload_origins WHERE server_id=?1 AND upload_id=?2
+         UNION ALL SELECT accepted_json,COALESCE(removed_reason,CASE WHEN status='removed' THEN 'deleted' END)
+         FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2")?;
+    let retained = retained_query.query_map(params![state.server_id,descriptor.attachment_id],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?
+        .collect::<Result<Vec<_>,_>>()?;
+    drop(retained_query);
+    let mut already_current = false;
+    for (raw,removed) in retained {
+        let previous: AcceptedAttachment = serde_json::from_str(&raw)?;
+        if previous == *accepted && removed.is_none() { already_current = true; continue; }
+        if previous.channel_id != accepted.channel_id || previous.message_id != accepted.message_id
+            || previous.authority_identity != accepted.authority_identity
+            || previous.descriptor.attachment_id != descriptor.attachment_id
+            || previous.descriptor.ciphertext_sha256 != source_sha256
+            || previous.accepted_event_seq >= accepted.accepted_event_seq
+            || removed.as_deref().is_some_and(|reason| reason != "detached")
+        {
+            return Err(TransferError::Conflict("retained attachment provenance or retirement differs".into()));
+        }
+    }
+    if already_current {
+        return record_expected(tx,state,accepted,&sender,fetch_member,fetch_device);
+    }
+
+    let local = descriptor.origin_identity == local_identity(state);
+    let local_storage: Option<String> = if local {
+        let actual = local_origin_descriptor(tx,state,&descriptor.attachment_id)?
+            .ok_or_else(|| TransferError::NotFound("staged authority ciphertext is absent".into()))?;
+        if actual.0 != accepted.channel_id || actual.1 != sender || actual.2 != *descriptor {
+            return Err(TransferError::Conflict("staged authority ciphertext does not match the accepted replacement".into()));
+        }
+        Some(tx.query_row("SELECT storage_path FROM uploads WHERE server_id=?1 AND upload_id=?2 AND crypto_version=2",
+            params![state.server_id,descriptor.attachment_id],|r|r.get(0))?)
+    } else { None };
+    let mut paths_query = tx.prepare(
+        "SELECT storage_path FROM uploads WHERE server_id=?1 AND upload_id=?2 AND storage_path IS NOT NULL
+         UNION SELECT staging_path FROM uploads WHERE server_id=?1 AND upload_id=?2 AND staging_path IS NOT NULL
+         UNION SELECT storage_path FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2
+         UNION SELECT staging_path FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2")?;
+    let old_paths = paths_query.query_map(params![state.server_id,descriptor.attachment_id],|r|r.get::<_,String>(0))?
+        .collect::<Result<Vec<_>,_>>()?;
+    drop(paths_query);
+    for relative in old_paths {
+        if local_storage.as_deref() == Some(relative.as_str()) { continue; }
+        tx.execute("INSERT OR IGNORE INTO pq_migration_cleanup(server_id,channel_id,relative_path,source_sha256) VALUES(?1,?2,?3,?4)",
+            params![state.server_id,accepted.channel_id,relative,source_sha256])?;
+        tx.execute("INSERT OR IGNORE INTO upload_deletion_queue(server_id,relative_path) VALUES(?1,?2)",
+            params![state.server_id,relative])?;
+    }
+    if local {
+        // The immutable migration receipt preserves the original remote origin.
+        // Its obsolete transfer can never remain an alternate reader/writer.
+        tx.execute("DELETE FROM federated_upload_transfers WHERE server_id=?1 AND upload_id=?2",
+            params![state.server_id,descriptor.attachment_id])?;
+        tx.execute("DELETE FROM federated_upload_origins WHERE server_id=?1 AND upload_id=?2",
+            params![state.server_id,descriptor.attachment_id])?;
+        return record_expected(tx,state,accepted,&sender,fetch_member,fetch_device);
+    }
+    if !wire::hex_32(fetch_device) || fetch_member.is_empty() {
+        return Err(TransferError::BadRequest("replacement requires the admitted fetch member and device".into()));
+    }
+    super::e2e_service::require_member(tx,state,&accepted.channel_id,fetch_member)
+        .map_err(|_|TransferError::Forbidden("replacement fetch membership is no longer current".into()))?;
+    super::e2e_service::require_device(tx,state.server_id,fetch_member,fetch_device)
+        .map_err(|_|TransferError::Forbidden("replacement fetch device is no longer current".into()))?;
+    let (origin_peer,key) = peer_for(tx,state,&descriptor.origin_identity,&descriptor.originating_server)?;
+    let (staging,storage) = replica_paths(&descriptor.attachment_id);
+    let changed = tx.execute(
+        "UPDATE uploads SET uploader_pseudonym=?3,original_filename=?4,content_type=?5,size_bytes=?6,
+         purpose='federated_chat',channel_id=?7,category=?8,encrypted=1,crypto_version=2,epoch=?9,key_id=?10,
+         ciphertext_sha256=?11,storage_path=?12,staging_path=?13,lifecycle='staging'
+         WHERE server_id=?1 AND upload_id=?2",
+        params![state.server_id,descriptor.attachment_id,sender,descriptor.filename(),descriptor.content_type(),
+            SqlU64(descriptor.size_bytes),accepted.channel_id,descriptor.category,SqlU64(descriptor.epoch),
+            descriptor.key_id,descriptor.ciphertext_sha256,storage,staging])?;
+    if changed == 0 {
+        // This one-shot SQL permit is consumed by reserve_upload_id. The permanent
+        // reservation is retained, and the trigger independently binds the same
+        // receipt, current event, live message and replacement descriptor.
+        tx.execute("INSERT INTO pq_attachment_reinstatements(server_id,upload_id,channel_id,message_id,source_sha256,target_sha256,accepted_seq,accepted_hash)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![state.server_id,descriptor.attachment_id,accepted.channel_id,accepted.message_id,source_sha256,
+                descriptor.ciphertext_sha256,SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash])?;
+        tx.execute("INSERT INTO uploads(server_id,upload_id,uploader_pseudonym,original_filename,content_type,size_bytes,purpose,channel_id,
+            category,encrypted,crypto_version,epoch,key_id,ciphertext_sha256,storage_path,staging_path,lifecycle)
+            VALUES(?1,?2,?3,?4,?5,?6,'federated_chat',?7,?8,1,2,?9,?10,?11,?12,?13,'staging')",
+            params![state.server_id,descriptor.attachment_id,sender,descriptor.filename(),descriptor.content_type(),
+                SqlU64(descriptor.size_bytes),accepted.channel_id,descriptor.category,SqlU64(descriptor.epoch),
+                descriptor.key_id,descriptor.ciphertext_sha256,storage,staging])?;
+        let unconsumed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pq_attachment_reinstatements WHERE server_id=?1 AND upload_id=?2)",
+            params![state.server_id,descriptor.attachment_id],|r|r.get(0))?;
+        if unconsumed { return Err(TransferError::Internal("replacement permit was not consumed".into())); }
+    } else if changed != 1 {
+        return Err(TransferError::Conflict("attachment replacement is ambiguous".into()));
+    }
+    tx.execute("DELETE FROM federated_upload_origins WHERE server_id=?1 AND upload_id=?2",
+        params![state.server_id,descriptor.attachment_id])?;
+    tx.execute("INSERT OR IGNORE INTO message_uploads(server_id,message_id,upload_id) VALUES(?1,?2,?3)",
+        params![state.server_id,accepted.message_id,descriptor.attachment_id])?;
+    let encoded = serde_json::to_string(accepted)?;
+    tx.execute("INSERT INTO federated_upload_transfers(server_id,upload_id,authority_identity,channel_id,message_id,
+        accepted_event_seq,accepted_event_hash,accepted_json,origin_identity,origin_peer_id,origin_public_key,
+        member_pseudonym,device_id,staging_path,storage_path,size_bytes,ciphertext_sha256,prefix_sha256)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+        ON CONFLICT(upload_id) DO UPDATE SET authority_identity=excluded.authority_identity,channel_id=excluded.channel_id,
+        message_id=excluded.message_id,accepted_event_seq=excluded.accepted_event_seq,accepted_event_hash=excluded.accepted_event_hash,
+        accepted_json=excluded.accepted_json,origin_identity=excluded.origin_identity,origin_peer_id=excluded.origin_peer_id,
+        origin_public_key=excluded.origin_public_key,member_pseudonym=excluded.member_pseudonym,device_id=excluded.device_id,
+        staging_path=excluded.staging_path,storage_path=excluded.storage_path,size_bytes=excluded.size_bytes,
+        ciphertext_sha256=excluded.ciphertext_sha256,prefix_sha256=excluded.prefix_sha256,committed_bytes=0,status='pending',
+        attempts=0,next_retry_at=unixepoch(),last_error=NULL,lease_token=NULL,lease_expires_at=NULL,cleanup_pending=0,
+        notification_pending=1,notification_seq=federated_upload_transfers.notification_seq+1,
+        removed_reason=NULL,tombstone_seq=NULL,tombstone_hash=NULL,updated_at=unixepoch()
+        WHERE federated_upload_transfers.server_id=excluded.server_id",
+        params![state.server_id,descriptor.attachment_id,accepted.authority_identity,accepted.channel_id,accepted.message_id,
+            SqlU64(accepted.accepted_event_seq),accepted.accepted_event_hash,encoded,descriptor.origin_identity,origin_peer,key,
+            fetch_member,fetch_device,staging,storage,SqlU64(descriptor.size_bytes),descriptor.ciphertext_sha256,EMPTY_SHA256])?;
     Ok(())
 }
 

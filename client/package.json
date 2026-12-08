@@ -22,7 +22,7 @@
     "icons:generate": "node ../scripts/generate-app-icons.cjs ../assets/branding/transparent/annex.png ../crates/annex-desktop/icons 32,128,256 && node -e \"require('node:fs').copyFileSync('../crates/annex-desktop/icons/256x256.png','../crates/annex-desktop/icons/128x128@2x.png')\""
   },
   "dependencies": {
-    "@noble/ciphers": "2.2.0",
+    "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
     "@noble/post-quantum": "0.7.1",
@@ -64,6 +64,6 @@
   },
   "overrides": {
     "underscore": "1.13.8",
-    "ws": "8.22.0"
+    "ws": "8.23.1"
   }
 }

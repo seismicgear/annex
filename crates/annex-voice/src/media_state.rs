@@ -15,7 +15,8 @@ pub struct MediaState {
 #[derive(Debug, Clone, Default)]
 pub(super) struct PublicationState {
     pub revision: u64,
-    // Older clients do not report intent; preserve their RTP-based behavior.
+    // An admitted connection starts with every source disabled. Missing intent
+    // never authorizes a protected media publication.
     pub state: Option<MediaState>,
 }
 
@@ -78,8 +79,9 @@ impl VoiceService {
         if current.state == Some(state) {
             return true;
         }
+        let Some(next_revision) = current.revision.checked_add(1) else { return false; };
         current.state = Some(state);
-        current.revision += 1;
+        current.revision = next_revision;
         let _ = self.media_state_tx.send(MediaStateEvent {
             channel_id: channel_id.to_owned(),
             peer_id: peer_id.to_owned(),

@@ -1,27 +1,6 @@
-//! `IncomingMessage::VoiceIntent` — synthesize TTS audio for an AI agent
-//! and publish it into the channel's voice room.
-//!
-//! Behaviour preserved verbatim from the original inline arm:
-//!
-//!   1. Reject non-`AiAgent` participants with
-//!      `"Only AI agents can use VoiceIntent"`.
-//!   2. Reject empty / overlong text with the same wording, same
-//!      `MAX_VOICE_INTENT_TEXT_LEN` cap.
-//!   3. Same membership gate.
-//!   4. Resolve the assigned profile. Use `default` only for an explicit
-//!      unassigned profile; database failures and missing assignments fail closed.
-//!   5. Synthesize via `tts_service.synthesize(text, voice_profile_id)`.
-//!   6. Reuse an existing `voice_sessions` entry for this pseudonym if
-//!      one is present; otherwise generate a fresh voice-room token,
-//!      connect a new `AgentVoiceClient`, and *atomically* insert the
-//!      handle (winning insert subscribes to transcriptions; losing
-//!      insert drops its client). Same TOCTOU-safe write-lock
-//!      double-check as before.
-//!   7. Publish the synthesized audio. Failures surface
-//!      `"Failed to publish audio: <e>"`; TTS failures surface
-//!      `"TTS failed: <e>"`.
-//!
-//! No protocol or capability changes.
+//! VoiceIntent keeps the existing agent, membership and profile checks.
+//! One current agent publication is retained through provider inference and
+//! every native media handoff. Retirement cancels pending synthesis.
 
 use rusqlite::OptionalExtension;
 
@@ -157,10 +136,25 @@ pub(crate) async fn handle(ctx: &CommandContext<'_>, channel_id: String, text: S
         return;
     }
 
+    let client = match svc.connect_agent_voice_client(ctx.identity, &channel_id).await {
+        Ok(client) => client,
+        Err(error) => {
+            send_ws_error(ctx.tx, format!("Failed to connect voice: {error}"));
+            return;
+        }
+    };
+    let authority = match client.publication_authority() {
+        Ok(authority) => authority,
+        Err(error) => {
+            send_ws_error(ctx.tx, format!("Failed to connect voice: {error}"));
+            return;
+        }
+    };
+
     match ctx
         .state
         .tts_service
-        .synthesize_audio(&text, &voice_profile_id)
+        .synthesize_audio_authorized(&text, &voice_profile_id, &authority)
         .await
     {
         Ok(audio) => {
@@ -183,28 +177,15 @@ pub(crate) async fn handle(ctx: &CommandContext<'_>, channel_id: String, text: S
                 send_ws_error(ctx.tx, e.to_string());
                 return;
             }
-            match svc
-                .connect_agent_voice_client(ctx.identity, &channel_id)
+            if let Err(e) = client
+                .publish_audio_with_format(
+                    &audio.pcm_s16le,
+                    audio.sample_rate,
+                    audio.channels,
+                )
                 .await
             {
-                Ok(client) => {
-                    if let Err(e) = svc.ensure_voice_allowed(ctx.identity, &channel_id).await {
-                        svc.disconnect_voice_participant(ctx.pseudonym).await;
-                        send_ws_error(ctx.tx, e.to_string());
-                        return;
-                    }
-                    if let Err(e) = client
-                        .publish_audio_with_format(
-                            &audio.pcm_s16le,
-                            audio.sample_rate,
-                            audio.channels,
-                        )
-                        .await
-                    {
-                        send_ws_error(ctx.tx, format!("Failed to publish audio: {e}"));
-                    }
-                }
-                Err(e) => send_ws_error(ctx.tx, format!("Failed to connect voice: {e}")),
+                send_ws_error(ctx.tx, format!("Failed to publish audio: {e}"));
             }
         }
         Err(e) => send_ws_error(ctx.tx, format!("TTS failed: {e}")),

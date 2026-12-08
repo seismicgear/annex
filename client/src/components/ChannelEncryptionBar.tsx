@@ -8,6 +8,7 @@ import { getE2eControls } from '@/lib/e2e-store';
 import { EncryptionDevices } from './EncryptionDevices';
 import { EncryptionAccess } from './EncryptionAccess';
 import { DeviceAuthorityImport } from './DeviceAuthorityImport';
+import { ContentMigrationDialog } from './ContentMigrationDialog';
 import { ManifestMigrationImport } from './ManifestMigrationImport';
 import { getVerifiedChannel, subscribeVerifiedChannels } from '@/lib/verified-channel';
 
@@ -39,6 +40,7 @@ function ChannelEncryptionControls() {
   const [accessOpen, setAccessOpen] = useState(false);
   const [authorityOpen, setAuthorityOpen] = useState(false);
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const [contentMigrationOpen, setContentMigrationOpen] = useState(false);
   const trust = keyState === 'unverified' ? getChannelTrustPrompt(channelId) : null;
   const blocked = busy || session === 'taken_over' || session === 'revoked' || !pseudonym;
 
@@ -78,6 +80,7 @@ function ChannelEncryptionControls() {
         {canEnable && <button type="button" disabled={blocked} onClick={() => void perform(enable)}>{busy ? 'Enabling…' : '🔒 Enable encryption'}</button>}
       </>}
       {verified?.trusted && verified.genesisHash && <button type="button" disabled={blocked} onClick={() => setAccessOpen(true)}>Encryption access</button>}
+      {moderator && <button type="button" disabled={blocked} onClick={() => setContentMigrationOpen(true)}>Migrate retained content</button>}
       <button type="button" disabled={blocked} onClick={() => setAuthorityOpen(true)}>Encryption authority</button>
       {(moderator || serverModerator || keyState === 'failed') && <button type="button" disabled={blocked}
         onClick={() => setMigrationOpen(true)}>Migrate encryption history</button>}
@@ -86,6 +89,9 @@ function ChannelEncryptionControls() {
     {devicesOpen && pseudonym && <EncryptionDevices channelId={channelId} pseudonym={pseudonym} onClose={() => setDevicesOpen(false)} />}
     {accessOpen && pseudonym && <EncryptionAccess channelId={channelId} pseudonym={pseudonym} onClose={() => setAccessOpen(false)} />}
     {authorityOpen && <DeviceAuthorityImport onClose={() => setAuthorityOpen(false)} onImported={async () => { if (pseudonym) await retry(pseudonym); }} />}
+    {contentMigrationOpen && pseudonym && <ContentMigrationDialog channelId={channelId} pseudonym={pseudonym}
+      onClose={() => setContentMigrationOpen(false)}
+      onMigrated={() => useChannelsStore.getState().refreshMigratedContent(pseudonym, channelId)} />}
     {migrationOpen && pseudonym && <ManifestMigrationImport channelId={channelId} pseudonym={pseudonym}
       onClose={() => setMigrationOpen(false)} onMigrated={() => retry(pseudonym)} />}
     {verifyOpen && trust && <Modal label="Verify encryption" onClose={() => { if (!busy) setVerifyOpen(false); }}>

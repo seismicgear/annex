@@ -1,6 +1,8 @@
 /** UI-side public actor facade. Device keys and channel keys stay in the worker. */
-import { authHeaders, getCredentialContext, isCredentialContextCurrent, request,
+import { authHeaders, fetchAuthenticated, getCredentialContext, isCredentialContextCurrent, request,
   StaleCredentialContextError, subscribeCredentialContext, type CredentialContext } from '@/api/core';
+import { beginLiveOperation } from './session-ownership';
+import type { MigrationProgress } from './content-migration';
 import { E2eKeyPendingError } from './e2e-channel';
 import { E2eTrustRequiredError, E2eRecoveryRequiredError } from './e2e-manifest-session';
 import { observeVerifiedChannelView, type VerifiedChannelView } from './verified-channel';
@@ -55,7 +57,7 @@ function restoreError(failure: E2eWorkerFailure): Error {
   return error;
 }
 
-function admittedRequest(path: unknown, options: unknown): { path: string; method: string; body?: string } {
+function admittedRequest(path: unknown, options: unknown, migration = false): { path: string; method: string; body?: string } {
   if (typeof path !== 'string' || path.length > 4096 || !path.startsWith('/api/') || path.includes('\\') || path.includes('#')) {
     throw new Error('Invalid encryption request route');
   }
@@ -71,9 +73,22 @@ function admittedRequest(path: unknown, options: unknown): { path: string; metho
   const write = method === 'PUT' && parsed.pathname === '/api/keys/me'
     || method === 'DELETE' && /^\/api\/keys\/me\/[0-9a-f]{64}$/.test(parsed.pathname)
     || method === 'POST' && /^\/api\/channels\/[^/]+\/(?:key-manifest(?:\/migrate)?|key-wraps)$/.test(parsed.pathname);
-  if (!(method === 'GET' && (keyRead || registryRead || channelRead)) && !write) throw new Error('Encryption request route is outside this actor');
+  const migrationRoute = migration && (
+    (method === 'GET' || method === 'POST') && /^\/api\/channels\/[^/]+\/pq-content-migration(?:\/finish)?$/.test(parsed.pathname)
+    || method === 'GET' && /^\/api\/channels\/[^/]+\/pq-content-migration\/receipt$/.test(parsed.pathname));
+  if (!(method === 'GET' && (keyRead || registryRead || channelRead)) && !write && !migrationRoute) throw new Error('Encryption request route is outside this actor');
+  if (!migration && (parsed.searchParams.get('purpose') === 'post-quantum-migration'
+    || [...parsed.searchParams.keys()].some(key => key.startsWith('legacy_') || key.startsWith('classical_')))) {
+    throw new Error('Legacy content is available only to the explicit migration actor');
+  }
   if (value.body !== undefined && (typeof value.body !== 'string' || value.body.length * 2 > E2E_WORKER_BYTES)) throw new Error('Invalid encryption request body');
   if (method === 'GET' && value.body !== undefined) throw new Error('Encryption read cannot carry a body');
+  if (!migration && method === 'POST' && parsed.pathname.endsWith('/key-wraps') && typeof value.body === 'string') {
+    let body: Record<string, unknown>;
+    try { body = JSON.parse(value.body) as Record<string, unknown>; } catch { throw new Error('Invalid encryption request body'); }
+    if (body?.purpose === 'post-quantum-migration' || body?.migration === 'post-quantum-migration' || body?.migration === true
+      || body?.operation === 'commit_migration_epoch') throw new Error('Migration key issuance requires the explicit migration actor');
+  }
   return { path, method, ...(typeof value.body === 'string' ? { body: value.body } : {}) };
 }
 
@@ -90,17 +105,18 @@ export class E2eWorkerActor {
   private readonly pending = new Map<number, Pending>();
   private readonly brokers = new Map<number, AbortController>();
 
-  constructor(private readonly pseudonym: string, private readonly externalWrapSigner?: ExternalWrapSigner) {
+  constructor(private readonly pseudonym: string, private readonly externalWrapSigner?: ExternalWrapSigner,
+    private readonly mode: 'normal' | 'post-quantum-migration' = 'normal') {
     this.context = getCredentialContext();
     if (this.context.pseudonymId !== pseudonym || !Number.isSafeInteger(this.generation)) throw new StaleCredentialContextError('Encryption actor');
-    this.worker = new Worker(new URL('./e2e-worker.ts', import.meta.url), { type: 'module', name: 'annex-e2e' });
+    this.worker = new Worker(new URL('./e2e-worker.ts', import.meta.url), { type: 'module', name: mode === 'normal' ? 'annex-e2e' : 'annex-content-migration' });
     try {
       this.unsubscribe = subscribeCredentialContext(() => this.forget());
       this.worker.onmessage = event => { void this.receive(event.data); };
       this.worker.onerror = () => this.forget(new Error('The encryption worker stopped'));
       this.worker.onmessageerror = () => this.forget(new Error('Invalid encryption worker response'));
       this.send({ version: E2E_WORKER_VERSION, kind: 'start', generation: this.generation,
-        context: this.context, pseudonym, externalWrapSigner: !!externalWrapSigner });
+        context: this.context, pseudonym, externalWrapSigner: !!externalWrapSigner, mode });
       const methods: Record<string, unknown> = { assertCurrent: () => this.assertCurrent(), forget: () => this.forget() };
       for (const operation of E2E_API_OPERATIONS) methods[operation] = (...args: unknown[]) => this.call('api', operation, args);
       this.api = methods as E2eWorkerApi;
@@ -122,7 +138,7 @@ export class E2eWorkerActor {
     if (this.retired || !isCredentialContextCurrent(this.context)) throw new StaleCredentialContextError('Encryption operation');
   }
   private send(message: E2eWorkerInput): void { this.assertCurrent(); e2eMessageBytes(message); this.worker.postMessage(message); }
-  private call(target: 'api' | 'manager' | 'close', operation: E2eApiOperation | E2eManagerOperation | 'database', args: unknown[]): Promise<unknown> {
+  private call(target: 'api' | 'manager' | 'migration' | 'close', operation: E2eApiOperation | E2eManagerOperation | 'database' | 'step', args: unknown[]): Promise<unknown> {
     this.assertCurrent();
     const bytes = e2eMessageBytes(args);
     if (this.pending.size >= E2E_WORKER_QUEUE || this.pendingBytes + bytes > E2E_WORKER_BYTES) return Promise.reject(new Error('Encryption operation queue is full'));
@@ -158,11 +174,14 @@ export class E2eWorkerActor {
         const [first, second] = message.args;
         switch (message.operation) {
           case 'request': {
-            const input = admittedRequest(first, second);
+            const input = admittedRequest(first, second, this.mode === 'post-quantum-migration');
             result = await request(input.path, { method: input.method, body: input.body,
               headers: authHeaders(this.pseudonym), signal: controller.signal }, 120_000, 32 * 1024 * 1024);
             break;
           }
+          case 'migration-binary':
+            if (this.mode !== 'post-quantum-migration' || message.args.length !== 3) throw new Error('Migration attachment custody is not enabled');
+            result = await this.migrationBinary(first, second, message.args[2], controller.signal); break;
           case 'observe':
             observeVerifiedChannelView(this.pseudonym, first as VerifiedChannelView); result = null; break;
           case 'external-wrap-sign':
@@ -184,8 +203,87 @@ export class E2eWorkerActor {
         eraseE2eMessage(result);
         if (!this.retired && isCredentialContextCurrent(this.context)) this.send({ version: 1, kind: 'broker-result',
           generation: this.generation, id: message.id, error: e2eFailure(error) });
-      } finally { this.brokers.delete(message.id); }
+      } finally { eraseE2eMessage(result); eraseE2eMessage(message.args); this.brokers.delete(message.id); }
     } catch (error) { eraseE2eMessage(raw); this.forget(error instanceof Error ? error : new Error('Encryption response failed')); }
+  }
+
+
+  async migrateContentStep(channelId: string): Promise<MigrationProgress> {
+    if (this.mode !== 'post-quantum-migration' || !channelId || channelId.length > 256) throw new Error('Explicit migration custody is required');
+    const progress = await this.call('migration', 'step', [channelId, 'post-quantum-migration']) as MigrationProgress;
+    if (!progress || !['ready', 'migrating', 'finalizing', 'complete'].includes(progress.phase)
+      || !Number.isSafeInteger(progress.completed) || progress.completed < 0) throw new Error('Invalid retained-content migration progress');
+    return progress;
+  }
+
+  private async migrationBinary(path: unknown, method: unknown, body: unknown, controllerSignal: AbortSignal): Promise<unknown> {
+    this.assertCurrent();
+    if (typeof path !== 'string' || path.length > 4096 || path.includes('\\') || path.includes('#')
+      || (method !== 'GET' && method !== 'PUT')) throw new Error('Invalid migration attachment request');
+    const url = new URL(path, 'https://annex.invalid');
+    if (url.origin !== 'https://annex.invalid' || url.pathname + url.search !== path
+      || !/^\/api\/channels\/[^/]+\/pq-content-migration\/attachments\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(url.pathname)) {
+      throw new Error('Migration attachment route is outside this actor');
+    }
+    const allowed = new Set(['purpose', 'device_id', 'source_sha256',
+      ...(method === 'PUT' ? ['target_epoch', 'target_key_id', 'target_sha256'] : [])]);
+    for (const key of url.searchParams.keys()) {
+      if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) throw new Error('Invalid migration attachment query');
+    }
+    if (url.searchParams.get('purpose') !== 'post-quantum-migration'
+      || !/^[0-9a-f]{64}$/.test(url.searchParams.get('device_id') ?? '')
+      || !/^[0-9a-f]{64}$/.test(url.searchParams.get('source_sha256') ?? '')) throw new Error('Invalid migration attachment scope');
+    const maximum = 50 * 1024 * 1024 + 28;
+    if (method === 'GET' && body !== undefined) throw new Error('Migration attachment read cannot carry a body');
+    if (method === 'PUT') {
+      const epoch = url.searchParams.get('target_epoch') ?? '';
+      if (!(body instanceof Uint8Array) || body.byteLength < 28 || body.byteLength > maximum
+        || !/^[1-9][0-9]*$/.test(epoch) || !Number.isSafeInteger(Number(epoch))
+        || !/^[0-9a-f]{64}$/.test(url.searchParams.get('target_key_id') ?? '')
+        || !/^[0-9a-f]{64}$/.test(url.searchParams.get('target_sha256') ?? '')) throw new Error('Invalid migration replacement ciphertext');
+    }
+    const operation = beginLiveOperation(this.context.baseUrl, this.pseudonym);
+    const signal = AbortSignal.any([controllerSignal, operation.signal, AbortSignal.timeout(120_000)]);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const chunks: Uint8Array[] = [];
+    const check = () => { this.assertCurrent(); signal.throwIfAborted(); };
+    try {
+      check();
+      const response = await fetchAuthenticated(this.context.baseUrl + path, {
+        method, headers: { ...authHeaders(this.pseudonym), ...(method === 'PUT' ? { 'Content-Type': 'application/octet-stream' } : {}) },
+        ...(body instanceof Uint8Array ? { body: body.slice().buffer } : {}), signal, redirect: 'error',
+      });
+      check();
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw Object.assign(new Error('Migration attachment request failed (HTTP ' + response.status + ')'), { status: response.status });
+      }
+      const limit = method === 'GET' ? maximum : 64 * 1024;
+      const declared = response.headers.get('Content-Length');
+      if (declared !== null && (!/^[0-9]+$/.test(declared) || !Number.isSafeInteger(Number(declared)) || Number(declared) > limit)) {
+        await response.body?.cancel().catch(() => {}); throw new Error('Migration attachment response exceeded its byte limit');
+      }
+      reader = response.body?.getReader();
+      if (!reader) throw new Error('Migration attachment response is empty');
+      let total = 0;
+      for (;;) {
+        const part = await reader.read(); check();
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > limit) { part.value.fill(0); throw new Error('Migration attachment response exceeded its byte limit'); }
+        chunks.push(part.value);
+      }
+      const bytes = new Uint8Array(total); let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      check();
+      if (method === 'GET') return bytes;
+      try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown; }
+      catch { throw new Error('The migration attachment response is malformed'); }
+      finally { bytes.fill(0); }
+    } finally {
+      for (const chunk of chunks) chunk.fill(0);
+      await reader?.cancel().catch(() => {}); reader?.releaseLock(); operation.release();
+    }
   }
 
   async closeDatabase(): Promise<void> {

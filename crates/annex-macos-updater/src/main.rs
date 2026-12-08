@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod service {
     use annex_macos_updater::*;
+    use annex_pq::release::{ReleaseAuthority, ReleaseEnvelope};
+    use std::{fs::File, os::fd::FromRawFd};
     use std::{
         ffi::{CStr, CString},
         io,
@@ -33,10 +35,17 @@ mod service {
         }
     }
 
-    fn install(bytes: &[u8], signature: &str, version: &str) -> io::Result<tempfile::TempDir> {
+    fn install(bytes: &[u8], signature: &str, version: &str, provenance: &[u8], custody: File) -> io::Result<tempfile::TempDir> {
         let _guard = INSTALLATION
             .lock()
             .map_err(|_| io::Error::other("Installer unavailable"))?;
+        let refused=|_|io::Error::new(io::ErrorKind::PermissionDenied,"Release authority refused");
+        let authority=ReleaseAuthority::from_descriptor(custody,env!("ANNEX_RELEASE_ROOT_SHA256")).map_err(refused)?;
+        let envelope:ReleaseEnvelope=serde_json::from_slice(provenance).map_err(|_|io::Error::other("Release provenance refused"))?;
+        let platform=match std::env::consts::ARCH{"aarch64"=>"darwin-aarch64","x86_64"=>"darwin-x86_64",_=>return Err(io::Error::other("Unsupported release target"))};
+        let name=if platform=="darwin-aarch64"{"annex-desktop-macos-aarch64.app.tar.gz"}else{"annex-desktop-macos-x86_64.app.tar.gz"};
+        let admitted=authority.admit(envelope,platform,name,version,None,signature).map_err(refused)?;
+        admitted.verify_bytes(bytes).map_err(refused)?;
         verify_archive(bytes, signature, env!("ANNEX_INSTALLER_PUBLIC_KEY"))?;
         let executable = std::env::current_exe()?.canonicalize()?;
         let target = containing_application(&executable)?;
@@ -73,7 +82,9 @@ mod service {
         // two-rename gap, a privileged shell or an unverified copy operation.
         // Administrator-managed/read-only installations require the normal
         // installer with the managing user's permission.
-        swap(&target, &staged)?;
+        admitted.verify_native_file(platform,"annex-desktop",&staged.join("Contents/MacOS/annex-desktop")).map_err(refused)?;
+        admitted.verify_native_file(platform,"annex-macos-updater",&staged.join("Contents/XPCServices/com.annex.desktop.installer.xpc/Contents/MacOS/annex-macos-updater")).map_err(refused)?;
+        admitted.with_current(||{swap(&target,&staged)?;Ok(())}).map_err(refused)?;
         // The running service's code now lives in this directory. Keep it
         // present until the client has authenticated our reply and closed its
         // connection. Deleting it here invalidates dynamic code validation
@@ -87,16 +98,21 @@ mod service {
         length: usize,
         signature: *const i8,
         version: *const i8,
+        provenance: *const u8,
+        provenance_length: usize,
+        custody_fd: i32,
         retained: *mut *mut std::ffi::c_void,
     ) -> i32 {
         // The C adapter validates XPC types and bounds before this entrypoint.
         // Never unwind across that boundary or send paths/private errors to it.
         *retained = std::ptr::null_mut();
-        std::panic::catch_unwind(|| {
+        let custody=File::from_raw_fd(custody_fd);
+        std::panic::catch_unwind(move || {
             let bytes = std::slice::from_raw_parts(bytes, length);
             let signature = CStr::from_ptr(signature).to_str().map_err(|_| ())?;
             let version = CStr::from_ptr(version).to_str().map_err(|_| ())?;
-            install(bytes, signature, version).map_err(|error| {
+            let provenance=std::slice::from_raw_parts(provenance,provenance_length);
+            install(bytes, signature, version, provenance, custody).map_err(|error| {
                 eprintln!("Annex installation refused: {:?}", error.kind());
             })
         })

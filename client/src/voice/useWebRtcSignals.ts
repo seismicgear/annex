@@ -31,7 +31,9 @@ export function useWebRtcSignals(
       }
       if (frame.channelId !== channelId) return;
 
-      if (frame.type === 'webrtc_media_state' && typeof frame.peerId === 'string'
+      if (frame.type === 'webrtc_native_context' && frame.context) {
+        void session.handleNativeContext(frame.context).catch(() => session.disconnect());
+      } else if (frame.type === 'webrtc_media_state' && typeof frame.peerId === 'string'
         && Number.isSafeInteger(frame.generation) && Number.isSafeInteger(frame.revision)
         && typeof frame.present === 'boolean' && frame.state !== undefined) {
         session.handleMediaState(frame as VoiceMediaStateEvent);
@@ -44,7 +46,7 @@ export function useWebRtcSignals(
         // peer's track set changed. Answering is what makes the new tracks
         // live; ignoring it leaves the call frozen at the participants it
         // started with.
-        session.handleRemoteOffer(frame.sdp).catch((err) =>
+        session.handleRemoteOffer(frame.sdp, frame.nativeMediaAnswer).catch((err) =>
           console.error('[webrtc] failed to handle server offer:', err),
         );
       } else if (frame.type === 'webrtc_ice_candidate' && frame.candidate) {

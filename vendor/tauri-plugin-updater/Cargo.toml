@@ -67,10 +67,7 @@ default = [
 ]
 native-tls = ["reqwest/native-tls"]
 native-tls-vendored = ["reqwest/native-tls-vendored"]
-rustls-tls = [
-    "reqwest/rustls-no-provider",
-    "dep:rustls",
-]
+rustls-tls = ["reqwest/rustls-tls-native-roots-no-provider"]
 system-proxy = ["reqwest/system-proxy"]
 zip = [
     "dep:zip",
@@ -104,17 +101,11 @@ version = "0.3"
 version = "2.3"
 
 [dependencies.reqwest]
-version = "0.13"
+version = "=0.12.28"
 features = [
     "json",
     "stream",
 ]
-default-features = false
-
-[dependencies.rustls]
-version = "0.23"
-features = ["ring"]
-optional = true
 default-features = false
 
 [dependencies.semver]

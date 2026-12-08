@@ -54,7 +54,7 @@ async fn request_inner(state:Arc<AppState>,peer_id:i64,endpoint:&str,body:&str,e
         let author=crate::rtx_authority::author_effect_gate(state.clone(),&envelope.bundle).map_err(|e|e.to_string())?;
         extra=Some(match extra{Some(existing)=>existing.and(author),None=>author});
     }
-    let(peer,request)=application::make_request(state.clone(),peer_id,endpoint,body).map_err(|e|e.to_string())?;
+    let(peer,request)=application::make_request_guarded(state.clone(),peer_id,endpoint,body,extra.clone()).map_err(|e|e.to_string())?;
     if crate::api_link_preview::is_peer_url_disallowed(&peer.url,state.federation_config.allow_private_peer_addresses){
         return Err("independently admitted peer URL is not permitted by network policy".into());
     }
@@ -113,6 +113,9 @@ pub(crate) async fn receive_plain(state:Arc<AppState>,peer_key:&str,endpoint:&st
     }
     let service = FederationService::new(state.clone());
     let output = match endpoint {
+        "/api/federation/content-migration" => serde_json::to_value(
+            super::content_migration::receive(state,serde_json::from_value(value).map_err(malformed)?).await.map_err(rejection)?
+        ).map_err(malformed)?,
         "/api/federation/handshake"=>serde_json::to_value(service.process_handshake(serde_json::from_value(value).map_err(malformed)?).await.map_err(rejection)?).map_err(malformed)?,
         "/api/federation/root"=>serde_json::to_value(service.current_vrp_root().await.map_err(rejection)?).map_err(malformed)?,
         "/api/federation/attest-membership"=>{

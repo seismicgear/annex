@@ -1,223 +1,75 @@
-//! `IncomingMessage::WebRtcOffer` and
-//! `IncomingMessage::WebRtcIceCandidate` — SDP-offer answering and ICE
-//! relay for the in-process WebRTC voice layer.
-//!
-//! `handle_offer` used to be the whole voice authorization story on this
-//! path, and the story was one sentence: is this pseudonym a member of the
-//! channel. Everything the HTTP join checks — the server's `voice_enabled`
-//! policy, whether the voice service is configured at all, whether the
-//! channel is a Voice or Hybrid channel, and the identity's `can_voice`
-//! capability — was checked on that path and nowhere else. A client that
-//! skipped `POST /api/channels/:id/voice/join` and sent a `webrtc_offer`
-//! frame got a live SFU peer connection with none of it applied. The
-//! operator's kill switch was a client-side suggestion.
-//!
-//! Both halves are closed here: the shared gate
-//! (`ChannelService::ensure_voice_allowed`) so the two paths cannot drift
-//! again, and the join grant the HTTP path already minted, so an offer cannot
-//! outlive the authorization that permitted it.
-//!
-//! Behaviour otherwise preserved from the original inline arms:
-//!
-//!   * `handle_offer` runs the membership gate (same wording on
-//!     Denied / Error), then asks the voice service to answer the
-//!     offer. On success it pushes
-//!     `OutgoingMessage::WebRtcAnswer { channelId, sdp }` directly to
-//!     the originating socket via `tx.send` (NOT a broadcast — the
-//!     answer is a unicast reply). On voice-service error the wording
-//!     is `"WebRTC offer handling failed: <e>"`.
-//!   * `handle_ice` does NOT run a membership check (matching the
-//!     previous inline arm — ICE candidates are just plumbing for an
-//!     already-negotiated session). It builds the
-//!     `RTCIceCandidateInit` and forwards to `voice_service.add_ice_candidate`.
-//!     On failure the wording is `"Failed to add ICE candidate: <e>"`.
-//!
-//! No protocol shape changes; field names on the outgoing answer
-//! frame match the previous inline definition.
-
+//! Authenticated signaling for the existing ICE carrier and current inner
+//! hybrid DTLS, bilateral native possession and protected media session.
 use crate::services::ChannelService;
 use crate::ws::context::CommandContext;
-use crate::ws::dispatch::{check_ws_membership, MembershipResult};
+use crate::ws::dispatch::{check_ws_membership,MembershipResult};
 use crate::ws::error::send_ws_error;
 use crate::ws::protocol::OutgoingMessage;
 
-pub(crate) async fn handle_offer(
-    ctx: &CommandContext<'_>,
-    channel_id: String,
-    sdp: Option<String>,
-    voice_token: Option<String>,
-) {
-    if let Err(error) = crate::services::channel_replication::refresh_for_request(
-        ctx.state.clone(),
-        ctx.identity,
-        &channel_id,
-        None,
-    )
-    .await
-    {
-        send_ws_error(ctx.tx, error.to_string());
-        return;
+async fn enter(ctx:&CommandContext<'_>,channel:&str,token:Option<&str>)->bool {
+    if !matches!(check_ws_membership(ctx.state.pool.clone(),ctx.state.server_id,channel,ctx.pseudonym).await,MembershipResult::Allowed){
+        send_ws_error(ctx.tx,format!("Not a member of channel {channel}"));return false;
     }
-    // Revocation waits for this entry operation, then tears down everything it
-    // created. A request arriving behind revocation must pass a fresh epoch
-    // check in ensure_voice_allowed before any SFU peer can be installed.
-    let _lifecycle = ctx
-        .state
-        .connection_manager
-        .lock_lifecycle(ctx.pseudonym)
-        .await;
-    match check_ws_membership(
-        ctx.state.pool.clone(),
-        ctx.state.server_id,
-        &channel_id,
-        ctx.pseudonym,
-    )
-    .await
-    {
-        MembershipResult::Allowed => {
-            // The same gate the HTTP join runs, from the same function, so the
-            // two cannot drift apart again.
-            if let Err(e) = ChannelService::new(ctx.state.clone())
-                .ensure_voice_allowed(ctx.identity, &channel_id)
-                .await
-            {
-                send_ws_error(ctx.tx, e.to_string());
-                return;
+    if let Err(error)=ChannelService::new(ctx.state.clone()).ensure_voice_allowed(ctx.identity,channel).await{
+        send_ws_error(ctx.tx,error.to_string());return false;
+    }
+    // An existing, still-current peer may renew its five-minute leaf without
+    // obtaining a second entry token. Every renewal rechecks current membership.
+    if !ctx.state.voice_service.has_peer(channel,ctx.pseudonym){
+        let Some(token)=token.map(str::trim).filter(|v|!v.is_empty())else{
+            send_ws_error(ctx.tx,"A voice join grant is required: join the channel before preparing media".into());return false;
+        };
+        if annex_voice::verify_join_token(token,&ctx.state.voice_token_secret,Some(channel),Some(ctx.pseudonym)).is_err(){
+            send_ws_error(ctx.tx,"Your voice join grant is invalid or expired. Rejoin the call.".into());return false;
+        }
+    }
+    true
+}
+async fn refresh(ctx:&CommandContext<'_>,channel:&str)->bool{
+    if let Err(error)=crate::services::channel_replication::refresh_for_request(ctx.state.clone(),ctx.identity,channel,None).await{
+        send_ws_error(ctx.tx,error.to_string());return false;
+    }true
+}
+pub(crate) async fn handle_prepare(ctx:&CommandContext<'_>,channel_id:String,voice_token:Option<String>,certificate:crate::device_certificates::DeviceCertificate){
+    if !refresh(ctx,&channel_id).await{return;}
+    let _lifecycle=ctx.state.connection_manager.lock_lifecycle(ctx.pseudonym).await;
+    if !enter(ctx,&channel_id,voice_token.as_deref()).await{return;}
+    let state=ctx.state.clone();let identity=ctx.identity.clone();let channel=channel_id.clone();
+    let result=tokio::task::spawn_blocking(move||crate::native_media::prepare_voice(state,identity,channel,certificate)).await;
+    match result{
+        Ok(Ok(context))=>{
+            let out=OutgoingMessage::WebRtcNativeContext{channel_id,context};
+            if let Ok(json)=serde_json::to_string(&out){let _=ctx.tx.send(json).await;}
+        }
+        _=>send_ws_error(ctx.tx,"Native media preparation requires a current independently admitted device and channel".into()),
+    }
+}
+pub(crate) async fn handle_offer(ctx:&CommandContext<'_>,channel_id:String,voice_token:Option<String>,native_offer:Option<crate::native_media::NativeMediaOffer>){
+    let Some(native_offer)=native_offer else{send_ws_error(ctx.tx,"A current native media preparation and dedicated leaf possession are required".into());return;};
+    if !refresh(ctx,&channel_id).await{return;}
+    let _lifecycle=ctx.state.connection_manager.lock_lifecycle(ctx.pseudonym).await;
+    if !enter(ctx,&channel_id,voice_token.as_deref()).await{return;}
+    let state=ctx.state.clone();let identity=ctx.identity.clone();let channel=channel_id.clone();
+    let admitted=match tokio::task::spawn_blocking(move||crate::native_media::admit_voice(state,&identity,&channel,native_offer)).await{
+        Ok(Ok(value))=>value,_=>{send_ws_error(ctx.tx,"Native media possession or its current preparation was refused".into());return;}
+    };
+    let negotiated=ctx.state.voice_service.initiate_connection_admitted(&channel_id,ctx.pseudonym,admitted.admission.clone(),None).await;
+    match negotiated{
+        Ok(offer)=>{
+            if admitted.admission.current().is_err(){
+                let _=ctx.state.voice_service.remove_participant(&channel_id,ctx.pseudonym).await;
+                send_ws_error(ctx.tx,"Native media authority changed during signaling".into());return;
             }
-
-            // The join grant, required only to ENTER.
-            //
-            // Not required for a peer already in the room, and that is not a
-            // loophole — it is what keeps a long call alive. The grant's TTL is
-            // five minutes (`VOICE_TOKEN_DEFAULT_TTL_SECS`) and calls run
-            // longer; a flat requirement would refuse the renegotiation offer
-            // that adding a screen-share track produces and drop the user out
-            // of a working call. Entry still costs a fresh, valid grant bound
-            // to this room and this pseudonym, and a peer can only be "already
-            // present" because it presented one.
-            if !ctx.state.voice_service.has_peer(&channel_id, ctx.pseudonym) {
-                let Some(token) = voice_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                else {
-                    send_ws_error(
-                        ctx.tx,
-                        "A voice join grant is required: call POST /api/channels/{id}/voice/join \
-                         first and send its token with the offer."
-                            .to_string(),
-                    );
-                    return;
-                };
-                if let Err(e) = annex_voice::verify_join_token(
-                    token,
-                    &ctx.state.voice_token_secret,
-                    Some(&channel_id),
-                    Some(ctx.pseudonym),
-                ) {
-                    tracing::warn!(
-                        pseudonym = %ctx.pseudonym,
-                        channel_id = %channel_id,
-                        error = %e,
-                        "webrtc offer rejected: voice join grant is not valid for this room"
-                    );
-                    send_ws_error(
-                        ctx.tx,
-                        "Your voice join grant is not valid for this channel, or it has expired. \
-                         Rejoin the call."
-                            .to_string(),
-                    );
-                    return;
-                }
+            if let Err(error)=ChannelService::new(ctx.state.clone()).ensure_room_transcription(&channel_id).await{
+                tracing::warn!(channel_id=%channel_id,error=%error,"could not start room captions");
             }
-
-            let negotiated = match sdp.as_deref() {
-                Some(sdp) => {
-                    ctx.state
-                        .voice_service
-                        .handle_sdp_offer(&channel_id, ctx.pseudonym, sdp)
-                        .await
-                }
-                None => {
-                    ctx.state
-                        .voice_service
-                        .initiate_connection(&channel_id, ctx.pseudonym)
-                        .await
-                }
-            };
-            match negotiated {
-                Ok(answer) => {
-                    if let Err(e) = ChannelService::new(ctx.state.clone())
-                        .ensure_voice_allowed(ctx.identity, &channel_id)
-                        .await
-                    {
-                        let _ = ctx
-                            .state
-                            .voice_service
-                            .remove_participant(&channel_id, ctx.pseudonym)
-                            .await;
-                        send_ws_error(ctx.tx, e.to_string());
-                        return;
-                    }
-                    if let Err(e) = ChannelService::new(ctx.state.clone())
-                        .ensure_room_transcription(&channel_id)
-                        .await
-                    {
-                        tracing::warn!(channel_id = %channel_id, error = %e, "could not start room captions");
-                    }
-                    let out = if sdp.is_some() {
-                        OutgoingMessage::WebRtcAnswer {
-                            channel_id: channel_id.clone(),
-                            sdp: answer.sdp,
-                        }
-                    } else {
-                        OutgoingMessage::WebRtcOffer {
-                            channel_id: channel_id.clone(),
-                            sdp: answer.sdp,
-                        }
-                    };
-                    match serde_json::to_string(&out) {
-                        Ok(json) => {
-                            let _ = ctx.tx.send(json).await;
-                            for event in ctx.state.voice_service.media_states(&channel_id) {
-                                if let Ok(json) =
-                                    serde_json::to_string(&OutgoingMessage::WebRtcMediaState {
-                                        event,
-                                    })
-                                {
-                                    let _ = ctx.tx.send(json).await;
-                                }
-                            }
-                            if sdp.is_some() {
-                                ctx.state
-                                    .voice_service
-                                    .complete_initial_negotiation(&channel_id, ctx.pseudonym)
-                                    .await;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("failed to serialize webrtc answer: {}", e);
-                        }
-                    }
-                }
-                Err(e) => send_ws_error(ctx.tx, format!("WebRTC offer handling failed: {e}")),
+            let out=OutgoingMessage::WebRtcOffer{channel_id:channel_id.clone(),sdp:offer.sdp,native_media_answer:Some(admitted.answer)};
+            if let Ok(json)=serde_json::to_string(&out){let _=ctx.tx.send(json).await;}
+            for event in ctx.state.voice_service.media_states(&channel_id){
+                if let Ok(json)=serde_json::to_string(&OutgoingMessage::WebRtcMediaState{event}){let _=ctx.tx.send(json).await;}
             }
         }
-        MembershipResult::Denied => {
-            send_ws_error(ctx.tx, format!("Not a member of channel {channel_id}"));
-        }
-        MembershipResult::Error(e) => {
-            tracing::error!(
-                pseudonym = %ctx.pseudonym,
-                channel_id = %channel_id,
-                "webrtc offer membership check failed: {}",
-                e
-            );
-            send_ws_error(
-                ctx.tx,
-                "Internal error checking channel membership".to_string(),
-            );
-        }
+        Err(error)=>send_ws_error(ctx.tx,format!("Native media carrier setup failed: {error}")),
     }
 }
 

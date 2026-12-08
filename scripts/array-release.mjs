@@ -184,6 +184,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const inventory = await captureInventory({ bundle: args.bundle,
         platform: args.platform, arch: args.arch, releaseVersion: args.version, sourceCommit: args.commit,
         windowsUnsignedRelease: args.platform === 'win32' && waiver === 'true' });
+      const { captureNativeRelease } = await import('./release-provenance.mjs');
+      await captureNativeRelease({ bundle: args.bundle, platform: args.platform, arch: args.arch,
+        releaseVersion: args.version, sourceCommit: args.commit });
       await fs.writeFile(args.out, JSON.stringify(inventory, null, 2) + '\n', { flag: 'wx' });
       console.log(`Recorded ${inventory.artifacts.length} actual Annex installers for ${inventory.platform}-${inventory.arch}.`);
     } else if (args.mode === 'sign') {

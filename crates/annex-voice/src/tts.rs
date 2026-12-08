@@ -36,6 +36,15 @@ pub struct TtsService {
 }
 
 impl TtsService {
+    /// The actual voice caller retains its enrolled agent generation through
+    /// every provider poll. Retirement drops the child and DSP cancellation
+    /// guards; no native authority lease spans an await.
+    pub async fn synthesize_audio_authorized(
+        &self, text: &str, profile_id: &str, authority: &crate::service::AgentVoiceSource,
+    ) -> Result<SynthesizedAudio, VoiceError> {
+        authority.until_retired(self.synthesize_audio(text, profile_id)).await
+    }
+
     /// Creates a new `TtsService` with the given voices directory, piper binary path,
     /// and bark binary path.
     pub fn new(

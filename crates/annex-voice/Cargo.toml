@@ -11,8 +11,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-tokio = { workspace = true, features = ["process", "io-util", "sync", "rt-multi-thread"] }
-webrtc = "0.11"
+tokio = { workspace = true, features = ["process", "io-util", "sync", "rt-multi-thread", "time"] }
+untrusted-webrtc-carrier = { package = "webrtc", version = "0.11" }
+protected-webrtc = { package = "webrtc", version = "=0.20.0-beta.2", path = "../../third_party/webrtc" }
+futures-util = "0.3"
 dashmap = "6"
 bytes = "1"
 base64 = "0.22"
@@ -26,6 +28,7 @@ rand_core_10 = { package = "rand_core", version = "0.10" }
 hex = "0.4"
 hmac = "0.12"
 sha2 = { workspace = true }
+zeroize = "=1.8.2"
 tempfile = { workspace = true }
 signalsmith-stretch = "=0.1.3"
 

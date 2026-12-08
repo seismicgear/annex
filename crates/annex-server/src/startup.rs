@@ -722,6 +722,8 @@ fn apply_rate_limit_env_overrides(policy: &mut ServerPolicy) {
 #[derive(Debug)]
 pub struct PreparedServer {
     pub listener: TcpListener,
+    /// Explicitly selected local native HTTPS/WSS endpoint; never a plaintext fallback.
+    pub native_https: Option<crate::native_https::NativeHttpsListener>,
     pub router: Router,
     /// Cancel to stop every background worker, then await `workers`.
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -1221,6 +1223,18 @@ pub async fn prepare_server(config: config::Config) -> Result<PreparedServer, St
         Arc::new(state.clone()),
     ));
 
+    // Bind the independently selected native tool endpoint before handing the
+    // router to either real serve caller. A selected invalid endpoint is fatal.
+    let native_https = match crate::native_https::NativeHttpsListener::from_environment(&state).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            shutdown.cancel();
+            return Err(StartupError::ConfigError(config::ConfigError::InvalidValue {
+                field: "ANNEX_NATIVE_HTTPS_CONFIG", reason: error.to_string(),
+            }));
+        }
+    };
+
     // Build application
     let router = routes::app(state);
     let addr = SocketAddr::new(config.server.host, config.server.port);
@@ -1234,6 +1248,7 @@ pub async fn prepare_server(config: config::Config) -> Result<PreparedServer, St
 
     Ok(PreparedServer {
         listener,
+        native_https,
         router,
         shutdown,
         workers,

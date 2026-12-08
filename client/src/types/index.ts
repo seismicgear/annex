@@ -142,9 +142,11 @@ export interface VoiceMediaStateEvent {
 
 /** WebSocket frame for sending messages. */
 export interface WsSendFrame {
+  deviceCertificate?: import('@/lib/device-certificate').DeviceCertificate;
+  nativeMediaOffer?: import('@/lib/native-voice-authority').NativeMediaOffer;
   attachmentIds?: string[];
   type: 'message' | 'edit_message' | 'delete_message' | 'typing' | 'resume'
-    | 'webrtc_offer' | 'webrtc_answer' | 'webrtc_connect' | 'webrtc_ice_candidate' | 'webrtc_media_state';
+    | 'webrtc_offer' | 'webrtc_answer' | 'webrtc_connect' | 'webrtc_native_prepare' | 'webrtc_ice_candidate' | 'webrtc_media_state';
   channelId: string;
   generation?: number;
   state?: VoiceMediaState;
@@ -172,9 +174,11 @@ export interface WsSendFrame {
 
 /** WebSocket frame received from server. */
 export interface WsReceiveFrame {
+  context?: import('@/lib/native-voice-authority').NativeVoiceContext;
+  nativeMediaAnswer?: import('@/lib/native-voice-authority').NativeMediaAnswer;
   type: 'message' | 'message_edited' | 'message_deleted' | 'rtx_bundle' | 'transcription' | 'error'
     | 'channel_created' | 'channel_updated' | 'channel_deleted' | 'channel_e2e_changed' | 'channel_key_state_changed' | 'typing' | 'resumed'
-    | 'webrtc_answer' | 'webrtc_offer' | 'webrtc_ice_candidate' | 'webrtc_media_state' | 'internal_error' | 'federation_history_pruned' | 'attachment_transfer_changed' | 'channel_membership_changed' | 'identity_capabilities_changed';
+    | 'webrtc_answer' | 'webrtc_offer' | 'webrtc_native_context' | 'webrtc_ice_candidate' | 'webrtc_media_state' | 'internal_error' | 'federation_history_pruned' | 'attachment_transfer_changed' | 'channel_membership_changed' | 'identity_capabilities_changed';
   peerId?: string;
   generation?: number;
   present?: boolean;

@@ -180,6 +180,8 @@ struct SendContext { key: EncryptionKey, counter: MonotonicCounter, bytes: u64 }
 struct ReceiveContext { key: DecryptionKey, replay: ReplayAttackProtection, bytes: u64 }
 
 impl PayloadSession {
+    pub(crate) fn same_slot(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    pub(crate) fn slot_order(&self) -> usize { Arc::as_ptr(&self.inner) as usize }
     pub(crate) fn pending() -> Self {
         Self::pending_with_plan(MediaProtectionPlan::default(), false)
     }

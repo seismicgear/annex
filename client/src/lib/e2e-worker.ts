@@ -17,6 +17,9 @@ type Broker = { resolve(value: unknown): void; reject(error: unknown): void; tim
 let generation = 0, retired = false, active = false, brokerId = 0, queuedBytes = 0;
 let api: ReturnType<typeof workerE2eApiV2> | null = null;
 let manager: E2eChannelManagerV2 | null = null;
+let mode: 'normal' | 'post-quantum-migration' = 'normal';
+let migration: import('./content-migration').ContentMigrationActor | null = null;
+let migrationIdentity = '', migrationBase = '';
 const queue: { message: Call; bytes: number }[] = [];
 const brokers = new Map<number, Broker>();
 
@@ -37,7 +40,7 @@ function broker<T>(operation: E2eBrokerKind, args: unknown[]): Promise<T> {
 function retire(): void {
   if (retired) return;
   retired = true;
-  manager?.forget(); manager = null; api = null;
+  manager?.forget(); manager = null; api = null; migration = null;
   for (const pending of queue) eraseE2eMessage(pending.message);
   queue.length = 0; queuedBytes = 0;
   for (const pending of brokers.values()) { clearTimeout(pending.timer); pending.reject(new Error('Encryption context was retired')); }
@@ -55,6 +58,19 @@ async function drain(): Promise<void> {
         current();
         if (message.target === 'close' && message.operation === 'database' && message.args.length === 0) {
           manager!.forget(); await closeE2eKeyringV2(); result = null;
+         } else if (message.target === 'migration' && mode === 'post-quantum-migration' && message.operation === 'step') {
+          if (message.args.length !== 2 || typeof message.args[0] !== 'string' || message.args[0].length < 1
+            || message.args[0].length > 256 || message.args[1] !== mode) throw new Error('Invalid retained-content migration request');
+          if (!migration) {
+            const { ContentMigrationActor } = await import('./content-migration');
+            current();
+            migration = new ContentMigrationActor(migrationIdentity, api!, manager!, {
+              baseUrl: migrationBase, assertCurrent: current,
+              request: (path, options) => broker('request', [path, options]),
+              binary: (path, method, body) => broker('migration-binary', [path, method, body]),
+            });
+          }
+          result = await migration.step(message.args[0], mode);
         } else if (message.target === 'api' && (E2E_API_OPERATIONS as readonly string[]).includes(message.operation)) {
           const method = (api as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[message.operation];
           result = await method(...message.args);
@@ -74,7 +90,8 @@ async function drain(): Promise<void> {
       } catch (error) {
         eraseE2eMessage(result);
         if (!retired) {
-          const failure = e2eFailure(error);
+          const failure = e2eFailure(message.target === 'migration' && error instanceof SyntaxError
+            ? new Error('A retained migration record is malformed') : error);
           if (error instanceof E2eTrustRequiredError) failure.name = 'E2eTrustRequiredError';
           if (error instanceof E2eRecoveryRequiredError) failure.name = 'E2eRecoveryRequiredError';
           if (failure.name === 'E2eKeyPendingError' && typeof message.args[0] === 'string') failure.channelId = message.args[0];
@@ -91,8 +108,10 @@ endpoint.onmessage = event => {
     e2eMessageBytes(input);
     if (!input || input.version !== 1 || !Number.isSafeInteger(input.generation) || input.generation < 1) throw new Error('Invalid encryption actor message');
     if (input.kind === 'start') {
-      if (generation || retired || input.context.pseudonymId !== input.pseudonym) throw new Error('Encryption actor cannot be rebound');
+      if (generation || retired || input.context.pseudonymId !== input.pseudonym
+        || !['normal', 'post-quantum-migration'].includes(input.mode)) throw new Error('Encryption actor cannot be rebound');
       generation = input.generation;
+      mode = input.mode; migrationIdentity = input.pseudonym; migrationBase = input.context.baseUrl;
       installDeviceAuthorityResolver(identity => broker('authority-context', [identity]));
       installDeviceAuthorityRootSource(identity => broker<OwnerDeviceRoot | null>('authority-root', [identity]));
       installDeviceProofSource(reference => broker<string>('membership-proof', [reference]));

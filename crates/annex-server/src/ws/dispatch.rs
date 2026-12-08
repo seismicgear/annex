@@ -74,6 +74,13 @@ pub(crate) async fn check_ws_membership(
 /// arms, executes them inline).
 pub(crate) async fn dispatch(ctx: &CommandContext<'_>, msg: IncomingMessage) {
     match msg {
+        IncomingMessage::WebRtcNativePrepare { channel_id, voice_token, device_certificate } => {
+            if !ctx.command_rate_limiter.try_admit().await {
+                send_ws_error(ctx.tx, RATE_LIMIT_MESSAGE.to_string());
+                return;
+            }
+            webrtc::handle_prepare(ctx, channel_id, voice_token, device_certificate).await;
+        }
         IncomingMessage::WebRtcMediaState {
             channel_id,
             generation,
@@ -184,17 +191,19 @@ pub(crate) async fn dispatch(ctx: &CommandContext<'_>, msg: IncomingMessage) {
                 send_ws_error(ctx.tx, RATE_LIMIT_MESSAGE.to_string());
                 return;
             }
-            webrtc::handle_offer(ctx, channel_id, Some(sdp), voice_token).await;
+            let _ = (channel_id, sdp, voice_token);
+            send_ws_error(ctx.tx, "A current native media preparation and dedicated leaf possession are required".into());
         }
         IncomingMessage::WebRtcConnect {
             channel_id,
             voice_token,
+            native_media_offer,
         } => {
             if !ctx.command_rate_limiter.try_admit().await {
                 send_ws_error(ctx.tx, RATE_LIMIT_MESSAGE.to_string());
                 return;
             }
-            webrtc::handle_offer(ctx, channel_id, None, voice_token).await;
+            webrtc::handle_offer(ctx, channel_id, voice_token, native_media_offer).await;
         }
         IncomingMessage::WebRtcAnswer { channel_id, sdp } => {
             webrtc::handle_answer(ctx, channel_id, sdp).await;

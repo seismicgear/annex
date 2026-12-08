@@ -146,14 +146,16 @@ pub struct PageQuery {
     pub legacy_wrap_after_epoch: Option<i64>,
     pub legacy_after_key_id: Option<String>,
     pub classical_after_epoch: Option<i64>,
+    pub classical_after_key_id: Option<String>,
     pub classical_after_device_id: Option<String>,
+    pub classical_after_purpose: Option<String>,
     pub limit: Option<u32>,
 }
 impl PageQuery {
     fn migration_requested(&self)->Result<bool,E2eError>{
         match self.purpose.as_deref(){
             Some("post-quantum-migration")=>Ok(true),
-            None if self.legacy_after_epoch.is_none()&&self.legacy_wrap_after_epoch.is_none()&&self.legacy_after_key_id.is_none()&&self.classical_after_epoch.is_none()&&self.classical_after_device_id.is_none()=>Ok(false),
+            None if self.legacy_after_epoch.is_none()&&self.legacy_wrap_after_epoch.is_none()&&self.legacy_after_key_id.is_none()&&self.classical_after_epoch.is_none()&&self.classical_after_key_id.is_none()&&self.classical_after_device_id.is_none()&&self.classical_after_purpose.is_none()=>Ok(false),
             _=>Err(E2eError::BadRequest("legacy history requires explicit purpose=post-quantum-migration".into())),
         }
     }
@@ -184,6 +186,9 @@ impl PageQuery {
             return Err(E2eError::BadRequest("invalid legacy key cursor".into()));
         }
         if self.classical_after_device_id.as_ref().is_some_and(|value|!lower_hex(value)){return Err(E2eError::BadRequest("invalid retained device cursor".into()));}
+        if self.classical_after_key_id.as_ref().is_some_and(|value|!lower_hex(value))||self.classical_after_purpose.as_deref().is_some_and(|value|!matches!(value,"current"|"legacy")){
+            return Err(E2eError::BadRequest("invalid retained capsule cursor".into()));
+        }
         Ok(limit as i64)
     }
 }
@@ -664,17 +669,22 @@ pub fn get_wraps(
     }
     // The current certified requester can recover only its own retained
     // ciphertext across former device IDs. Old rows never become current.
-    let mut stmt=conn.prepare("SELECT w.epoch,w.key_id,w.recipient_device_id,w.sender_pseudonym_id,w.sender_device_id,w.wrapped_key_b64,w.authorization_sha256,e.authority_namespace,d.x25519_pub_hex,d.device_certificate FROM channel_device_key_wraps w JOIN channel_key_epochs e ON e.server_id=w.server_id AND e.channel_id=w.channel_id AND e.epoch=w.epoch LEFT JOIN member_device_keys d ON d.server_id=w.server_id AND d.pseudonym_id=w.recipient_pseudonym_id AND d.device_id=w.recipient_device_id WHERE w.server_id=?1 AND w.channel_id=?2 AND w.recipient_pseudonym_id=?3 AND w.crypto_version=2 AND (w.epoch>?4 OR(w.epoch=?4 AND w.recipient_device_id>?5)) ORDER BY w.epoch,w.recipient_device_id LIMIT ?6")?;
+    let mut stmt=conn.prepare("SELECT w.epoch,w.key_id,w.recipient_device_id,w.sender_pseudonym_id,w.sender_device_id,w.wrapped_key_b64,w.authorization_sha256,w.authority_namespace,d.x25519_pub_hex,d.device_certificate,w.purpose FROM (
+        SELECT w.epoch,w.key_id,w.recipient_device_id,w.recipient_pseudonym_id,w.sender_pseudonym_id,w.sender_device_id,w.wrapped_key_b64,w.authorization_sha256,e.authority_namespace,'current' AS purpose FROM channel_device_key_wraps w JOIN channel_key_epochs e ON e.server_id=w.server_id AND e.channel_id=w.channel_id AND e.epoch=w.epoch WHERE w.server_id=?1 AND w.channel_id=?2 AND w.recipient_pseudonym_id=?3 AND w.crypto_version=2
+        UNION ALL
+        SELECT w.epoch,w.key_id,w.recipient_device_id,w.recipient_pseudonym_id,w.sender_pseudonym_id,w.sender_device_id,w.wrapped_key_b64,w.authorization_sha256,e.authority_namespace,'legacy' AS purpose FROM channel_legacy_device_wraps w JOIN channel_legacy_key_candidates e ON e.server_id=w.server_id AND e.channel_id=w.channel_id AND e.epoch=w.epoch AND e.key_id=w.key_id WHERE w.server_id=?1 AND w.channel_id=?2 AND w.recipient_pseudonym_id=?3 AND w.crypto_version=2
+        ) w LEFT JOIN member_device_keys d ON d.server_id=?1 AND d.pseudonym_id=w.recipient_pseudonym_id AND d.device_id=w.recipient_device_id
+        WHERE (w.epoch,w.key_id,w.recipient_device_id,w.purpose)>(?4,?5,?6,?7) ORDER BY w.epoch,w.key_id,w.recipient_device_id,w.purpose LIMIT ?8")?;
     let mut classical=stmt.query_map(params![state.server_id,channel,pid,q.classical_after_epoch.unwrap_or(0),
-        q.classical_after_device_id.as_deref().unwrap_or(""),limit+1],|r|Ok(json!({
+        q.classical_after_key_id.as_deref().unwrap_or(""),q.classical_after_device_id.as_deref().unwrap_or(""),q.classical_after_purpose.as_deref().unwrap_or(""),limit+1],|r|Ok(json!({
             "epoch":r.get::<_,i64>(0)?,"key_id":r.get::<_,String>(1)?,"recipient_device_id":r.get::<_,String>(2)?,
             "sender_pseudonym_id":r.get::<_,String>(3)?,"sender_device_id":r.get::<_,String>(4)?,
             "wrapped_key_b64":r.get::<_,String>(5)?,"authorization_sha256":r.get::<_,Option<String>>(6)?,
             "authority_namespace":r.get::<_,String>(7)?,"x25519_pub_hex":r.get::<_,Option<String>>(8)?,
-            "device_certificate":r.get::<_,Option<String>>(9)?
+            "device_certificate":r.get::<_,Option<String>>(9)?,"purpose":r.get::<_,String>(10)?
         })))?.collect::<Result<Vec<_>,_>>()?;
     let next_classical=if classical.len()>limit as usize{classical.pop();let last=classical.last().unwrap();
-        json!({"epoch":last["epoch"],"device_id":last["recipient_device_id"]})}else{Value::Null};
+        json!({"epoch":last["epoch"],"key_id":last["key_id"],"device_id":last["recipient_device_id"],"purpose":last["purpose"]})}else{Value::Null};
     Ok(json!({"state":current,"wraps":wraps,"next_after_epoch":next,"legacy_device_wraps":legacy_devices,
         "next_legacy_cursor":next_legacy,"legacy_wraps":legacy,"next_legacy_wrap_after_epoch":next_legacy_wrap,
         "classical_device_wraps":classical,"next_classical_cursor":next_classical}))
@@ -803,7 +813,7 @@ pub fn validate_message_body(
             ));
         }
     }
-    if body.starts_with("e2e1:")||body.starts_with("e2e2:")||body.starts_with("annex.message.v1:"){
+    if body.starts_with("e2e1:")||body.starts_with("e2e2:")||body.starts_with("annex.message.v1:")||body.starts_with("annex.message.v2:"){
         return Err(E2eError::BadRequest("retained classical content requires explicit post-quantum migration".into()));
     }
     if !current.e2e_enabled {

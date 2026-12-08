@@ -126,6 +126,16 @@ pub fn prepared_reference(proof: &PreparedAssertion) -> &str { &proof.reference 
 pub fn check_reference(state: &AppState, headers: &axum::http::HeaderMap, expected_commitment: &str)
     -> Result<(), MembershipProofError>
 {
+    let conn = state.pool.get().map_err(|_|MembershipProofError::Internal)?;
+    check_reference_with_connection(&conn, state, headers, expected_commitment)
+}
+/// Reuse the caller's retained short database reservation. Mathematical proof
+/// receipts, their MAC, session epoch, root and expiry checks are identical.
+pub fn check_reference_with_connection(
+    conn: &Connection, state: &AppState, headers: &axum::http::HeaderMap,
+    expected_commitment: &str,
+) -> Result<(), MembershipProofError>
+{
     let refused = MembershipProofError::Rejected;
     let reference = headers.get("x-annex-zk-proof").and_then(|v| v.to_str().ok()).ok_or(refused)?;
     let hash = reference.strip_prefix("pq3:").ok_or(refused)?;
@@ -133,7 +143,6 @@ pub fn check_reference(state: &AppState, headers: &axum::http::HeaderMap, expect
     let bearer = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ")).ok_or(refused)?;
     let token = crate::api_ws::verify_ws_token_for_auth(bearer, &state.ws_token_secret).map_err(|_|refused)?;
-    let conn = state.pool.get().map_err(|_|MembershipProofError::Internal)?;
     let row: Option<(Vec<u8>,Vec<u8>)> = conn.query_row(
         "SELECT receipt_json,receipt_mac FROM pq_membership_assertions WHERE server_id=?1 AND reference=?2
          AND length(receipt_json)<=4096 AND length(receipt_mac)=32",
@@ -144,7 +153,7 @@ pub fn check_reference(state: &AppState, headers: &axum::http::HeaderMap, expect
     mac.update(b"annex-current-proof-receipt-v3\0");mac.update(&bytes);
     mac.verify_slice(&tag).map_err(|_|refused)?;
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|_|refused)?;
-    let identity = annex_identity::get_platform_identity(&conn,state.server_id,&token.pseudonym).map_err(|_|refused)?;
+    let identity = annex_identity::get_platform_identity(conn,state.server_id,&token.pseudonym).map_err(|_|refused)?;
     if receipt.version!=3 || receipt.server!=state.server_id || receipt.reference!=reference
         || receipt.pseudonym!=token.pseudonym || receipt.commitment!=expected_commitment
         || !identity.active || token.epoch!=identity.token_epoch || receipt.epoch!=token.epoch
@@ -152,7 +161,7 @@ pub fn check_reference(state: &AppState, headers: &axum::http::HeaderMap, expect
         || receipt.program!=zk::proof_descriptor(Circuit::MembershipV2).map_err(|_|refused)?.program_sha256 {
         return Err(refused);
     }
-    let acceptable = annex_identity::merkle::is_root_acceptable(&conn,&receipt.root)
+    let acceptable = annex_identity::merkle::is_root_acceptable(conn,&receipt.root)
         .map_err(|_|MembershipProofError::Internal)?;
     if acceptable { return Ok(()); }
     let retired: bool = conn.query_row(

@@ -1,7 +1,8 @@
 //! User-initiated, signed desktop updates. The webview never supplies URLs,
 //! signatures, public keys, installer arguments, or executable bytes.
 
-use std::sync::Mutex;
+use std::{path::PathBuf, sync::{Arc, Mutex}};
+use annex_pq::release::{AdmittedRelease, ReleaseAuthority, ReleaseEnvelope};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -10,6 +11,42 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::array_updates::{self, UpdateOwner};
 
+const RELEASE_ROOT_SHA256: &str = match option_env!("ANNEX_RELEASE_ROOT_SHA256") { Some(value) => value, None => "" };
+fn release_error() -> tauri_plugin_updater::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Current release provenance is required").into()
+}
+struct AuthorityNetwork(Arc<ReleaseAuthority>);
+impl reqwest::TransportEffectGuard for AuthorityNetwork {
+    fn with_current(&self, effect: &mut dyn FnMut()) -> std::io::Result<()> {
+        self.0.with_current(|| { effect(); Ok(()) }).map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Release authority changed"))
+    }
+}
+struct ReleaseNetwork(AdmittedRelease);
+impl reqwest::TransportEffectGuard for ReleaseNetwork {
+    fn with_current(&self, effect: &mut dyn FnMut()) -> std::io::Result<()> {
+        self.0.with_current(|| { effect(); Ok(()) }).map_err(|_| std::io::Error::new(std::io::ErrorKind::PermissionDenied,"Release authority changed"))
+    }
+}
+struct ReleaseInstaller(AdmittedRelease);
+impl tauri_plugin_updater::InstallAdmission for ReleaseInstaller {
+    fn verify_artifact(&self, bytes: &[u8]) -> tauri_plugin_updater::Result<()> {
+        self.0.verify_bytes(bytes).map_err(|_| release_error())
+    }
+    fn with_current(&self, effect: &mut dyn FnMut() -> tauri_plugin_updater::Result<()>) -> tauri_plugin_updater::Result<()> {
+        let mut result = None;
+        self.0.with_current(|| { result = Some(effect()); Ok(()) }).map_err(|_| release_error())?;
+        result.ok_or_else(release_error)?
+    }
+}
+fn release_platform() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows","x86_64") => Ok("windows-x86_64"),
+        ("linux","x86_64") => Ok("linux-x86_64"),
+        ("macos","aarch64") => Ok("darwin-aarch64"),
+        ("macos","x86_64") => Ok("darwin-x86_64"),
+        _ => Err("No release is configured for this platform.".into()),
+    }
+}
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_STALLED: &str =
     "The update download stopped receiving data. Nothing was installed. Try Download update again.";
@@ -61,11 +98,13 @@ struct UpdateState {
     status: UpdateStatus,
     update: Option<Update>,
     verified_bytes: Option<Vec<u8>>,
+    admitted: Option<AdmittedRelease>,
 }
 
 pub(crate) struct DesktopUpdates {
     inner: Mutex<UpdateState>,
     owner: UpdateOwner,
+    authority_configuration: Option<PathBuf>,
 }
 
 impl DesktopUpdates {
@@ -76,6 +115,9 @@ impl DesktopUpdates {
         endpoints: Vec<String>,
         owner: UpdateOwner,
     ) -> Self {
+        let authority_configuration = std::env::var_os("ANNEX_RELEASE_AUTHORITY_CONFIG").map(PathBuf::from).filter(|p|p.is_absolute());
+        let enabled = enabled && authority_configuration.is_some() && RELEASE_ROOT_SHA256.len() == 64
+            && RELEASE_ROOT_SHA256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         Self {
             inner: Mutex::new(UpdateState {
                 status: UpdateStatus {
@@ -118,8 +160,10 @@ impl DesktopUpdates {
                 },
                 update: None,
                 verified_bytes: None,
+                admitted: None,
             }),
             owner,
+            authority_configuration,
         }
     }
 }
@@ -224,6 +268,7 @@ pub(crate) async fn check_for_updates(
         available(&guard)?;
         guard.update = None;
         guard.verified_bytes = None;
+        guard.admitted = None;
         guard.status.phase = "checking".into();
         guard.status.message = None;
         guard.status.available_version = None;
@@ -232,8 +277,15 @@ pub(crate) async fn check_for_updates(
         guard.status.total_bytes = None;
     }
     publish(&app, &state)?;
+    let authority = match state.authority_configuration.as_ref()
+        .and_then(|path| ReleaseAuthority::open(path, RELEASE_ROOT_SHA256).ok()) {
+        Some(authority) => authority,
+        None => return fail(&app, &state, "The installed release authority is unavailable or no longer current.".into()),
+    };
+    let network = authority.clone();
     let updater = match app
         .updater_builder()
+        .configure_client(move |builder| builder.transport_effect_guard(Arc::new(AuthorityNetwork(network.clone()))))
         .timeout(Duration::from_secs(30))
         .build()
     {
@@ -242,6 +294,25 @@ pub(crate) async fn check_for_updates(
     };
     match updater.check().await {
         Ok(update) => {
+            let (update, admitted) = if let Some(update) = update {
+                let envelope: ReleaseEnvelope = match update.raw_json.get("annex_release").cloned().and_then(|v| serde_json::from_value(v).ok()) {
+                    Some(envelope) => envelope,
+                    None => return fail(&app, &state, "The update has no valid native release provenance.".into()),
+                };
+                let name = match update.download_url.path_segments().and_then(|mut p|p.next_back()) {
+                    Some(name) => name.to_owned(),
+                    None => return fail(&app, &state, "The update artifact is unavailable.".into()),
+                };
+                let admitted = match authority.admit(envelope, release_platform()?, &name, &update.version,
+                    Some(update.download_url.as_str()), &update.signature) {
+                    Ok(value) => value,
+                    Err(_) => return fail(&app, &state, "The update release authority or artifact binding was refused.".into()),
+                };
+                let network = admitted.clone();
+                let update = update.with_install_admission(Arc::new(ReleaseInstaller(admitted.clone())))
+                    .configure_client(move |builder| builder.transport_effect_guard(Arc::new(ReleaseNetwork(network.clone()))));
+                (Some(update), Some(admitted))
+            } else { (None, None) };
             let mut guard = state
                 .inner
                 .lock()
@@ -255,6 +326,7 @@ pub(crate) async fn check_for_updates(
             guard.status.available_version = update.as_ref().map(|item| item.version.clone());
             guard.status.notes = update.as_ref().and_then(|item| item.body.clone());
             guard.update = update;
+            guard.admitted = admitted;
         }
         Err(error) => return fail(&app, &state, update_error(&error, "check for")),
     }
@@ -344,7 +416,7 @@ pub(crate) async fn install_update(
             .unwrap_or("Open Array to update Annex.")
             .into());
     }
-    let (update, bytes) = {
+    let (update, bytes, admitted) = {
         let mut guard = state
             .inner
             .lock()
@@ -358,9 +430,11 @@ pub(crate) async fn install_update(
             .verified_bytes
             .take()
             .ok_or("Download and verify the update before installing.")?;
+        let admitted = guard.admitted.clone().ok_or("Current release provenance is unavailable.")?;
+        admitted.verify_bytes(&bytes).map_err(|_|"Release authority changed before installation.")?;
         guard.status.phase = "installing".into();
         guard.status.message = None;
-        (update, bytes)
+        (update, bytes, admitted)
     };
     publish(&app, &state)?;
     if let Err(message) = crate::embedded_server::stop_for_update(&app).await {
@@ -376,10 +450,11 @@ pub(crate) async fn install_update(
     let result = tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         {
-            crate::macos_installer::install(&update, &bytes)
+            crate::macos_installer::install(&update, &bytes, &admitted)
         }
         #[cfg(not(target_os = "macos"))]
         {
+            admitted.verify_bytes(&bytes).map_err(|_| release_error())?;
             update.install(bytes)
         }
     })

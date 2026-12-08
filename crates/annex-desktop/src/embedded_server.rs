@@ -103,6 +103,7 @@ pub(crate) async fn start_embedded_server(
     // Prepare the server (DB, state, listener).
     let PreparedServer {
         listener,
+        native_https,
         router,
         shutdown,
         workers,
@@ -136,6 +137,7 @@ pub(crate) async fn start_embedded_server(
     // there and this task does the waiting. Bounded, because an exiting app
     // must not hang on a worker that will not stop.
     tauri::async_runtime::spawn(async move {
+        let mut native_task = native_https.map(|native| native.spawn(router.clone()));
         let serve = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -145,9 +147,17 @@ pub(crate) async fn start_embedded_server(
             async move { shutdown.cancelled().await }
         });
         let served = serve.await;
+        shutdown.cancel();
         if let Err(e) = &served {
             tracing::error!("server error: {e}");
         }
+        let native_clean = if let Some(task) = native_task.as_mut() {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut *task).await {
+                Ok(Ok(Ok(()))) => true,
+                Ok(_) => false,
+                Err(_) => { task.abort(); let _ = task.await; false },
+            }
+        } else { true };
         let drained = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             futures_util::future::join_all(workers),
@@ -157,7 +167,7 @@ pub(crate) async fn start_embedded_server(
             tracing::warn!("embedded server background workers did not stop in time");
         }
         let clean =
-            served.is_ok() && drained.is_ok_and(|workers| workers.iter().all(Result::is_ok));
+            served.is_ok() && native_clean && drained.is_ok_and(|workers| workers.iter().all(Result::is_ok));
         let _ = shutdown_result.send(Some(clean));
     });
 

@@ -3,6 +3,7 @@ pub mod custody;
 pub mod custody_path;
 pub mod signatures;
 pub mod transport;
+pub mod release;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error { pub code: &'static str }
