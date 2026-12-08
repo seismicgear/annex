@@ -1,0 +1,197 @@
+{
+  "schema": "ki.unrealclaude.sdk-source.v1",
+  "repository": "seismicgear/constellation-sdk",
+  "commit": "3201539023e5976c462941af2086b2da8e8604a0",
+  "tree": "3a5bbd33d1278976133da43b3e8bdde97aa3acc5",
+  "files": [
+    {
+      "path": "packages/protocol/CHANGELOG.md",
+      "mode": "100644",
+      "gitBlob": "ff2aea125dc825bd83028d606793940dc53b3827",
+      "bytes": 195,
+      "sha256": "154108e0baf4583fc202991aa0cb6b3692b2e93a65b18a7f9348934a65907945"
+    },
+    {
+      "path": "packages/protocol/README.md",
+      "mode": "100644",
+      "gitBlob": "7544c84df1fc13a22b670cd94658c026fa1fb17d",
+      "bytes": 1067,
+      "sha256": "75b006c7ed9c0eba56ae616b703dd1baaa52b07ba81dbb83e28d5531bf92ac8f"
+    },
+    {
+      "path": "packages/protocol/package.json",
+      "mode": "100644",
+      "gitBlob": "9ef0205f2f8d7cebd3debbb99a3245cd09d64ad8",
+      "bytes": 1626,
+      "sha256": "f273f320575560fcb58b3c4f918313c1f51e86c9dab138e521de5d5ed39e90ac"
+    },
+    {
+      "path": "packages/protocol/runtime/node-runtime.d.mts",
+      "mode": "100644",
+      "gitBlob": "3caeb6d02cf102623bf8a1f558fe61463a802824",
+      "bytes": 2355,
+      "sha256": "30e17d66b655d555a8791128b67542136c0d05fd1e123935078e2260cb963311"
+    },
+    {
+      "path": "packages/protocol/runtime/node-runtime.mjs",
+      "mode": "100644",
+      "gitBlob": "c294faf8e28f329290b3baaa9501c614ccb446c2",
+      "bytes": 21535,
+      "sha256": "b5fa905b0a908940e0956dfa2491a93deaf3f0e0785a7efa1061c091417de7bf"
+    },
+    {
+      "path": "packages/protocol/src/authority-node.ts",
+      "mode": "100644",
+      "gitBlob": "b1c77b2ff0cb804b9a1b0522c862731dd59e00b7",
+      "bytes": 45904,
+      "sha256": "aaeff4e6bc4f10ac598086f65008b147416bd8297dedbaa4011707661b750c5c"
+    },
+    {
+      "path": "packages/protocol/src/authority-types.ts",
+      "mode": "100644",
+      "gitBlob": "749746691314c86b14e668fd189ba659a904834c",
+      "bytes": 5419,
+      "sha256": "164eeb730284ed2db88d9d0c5b2caebfcf97a11dba9f927e282330540105e0f1"
+    },
+    {
+      "path": "packages/protocol/src/authority-worker-entry.ts",
+      "mode": "100644",
+      "gitBlob": "c2f2690623a2f2982424f030fd6283bd83653656",
+      "bytes": 1496,
+      "sha256": "9dec8f7fe8c75baabd71d56ad9332db7c6416a5a9d533c28a0be5c6603ab223e"
+    },
+    {
+      "path": "packages/protocol/src/authority-worker.ts",
+      "mode": "100644",
+      "gitBlob": "c8f1ea82a8c4881ad0353730f17b47ba8a8334dd",
+      "bytes": 22525,
+      "sha256": "a56a8f31661c2f198cd663d6e495a46386327af9d140c78ac0ac3843d50906ee"
+    },
+    {
+      "path": "packages/protocol/src/authority.ts",
+      "mode": "100644",
+      "gitBlob": "0844fb480d834f81907788c1aa83bd63fb623cc4",
+      "bytes": 39062,
+      "sha256": "b0eb1780a58ac1748084b3f3ce207ec395f18c09edb420a3bc8ba2c4f845d1be"
+    },
+    {
+      "path": "packages/protocol/src/canonical.ts",
+      "mode": "100644",
+      "gitBlob": "c1baffe9accde87ac7c78d3eb2f2dac11e6499f0",
+      "bytes": 1110,
+      "sha256": "5ffaf31538bde387a31b2ddfac615cbdcd6fefe636a0aaf2f6a4f684a8e2ceef"
+    },
+    {
+      "path": "packages/protocol/src/errors.ts",
+      "mode": "100644",
+      "gitBlob": "d23ab34482d0715197c0efcffe76099e765e8390",
+      "bytes": 2086,
+      "sha256": "69bda44838bb7ce4aa6c8db331287210d02f675f97936b8b42e60d9ca1989685"
+    },
+    {
+      "path": "packages/protocol/src/identity.ts",
+      "mode": "100644",
+      "gitBlob": "152ac2ee760b38294f379af1c44562663dd539a9",
+      "bytes": 3033,
+      "sha256": "370ca8558b5735a541d51d5d3ff6658a85682dd6a8170643e741cb82a3d76eaf"
+    },
+    {
+      "path": "packages/protocol/src/index.ts",
+      "mode": "100644",
+      "gitBlob": "a10177e7cf29a399b01d85ca5d85314497c817d7",
+      "bytes": 819,
+      "sha256": "42c8b43bc0212948318f12cdb94b035554bfee17263745f4ac145f85d4caa0d5"
+    },
+    {
+      "path": "packages/protocol/src/node-runtime.ts",
+      "mode": "100644",
+      "gitBlob": "a58f2c692eea62d0f4cd96cabc223d5a8c03cc6f",
+      "bytes": 124,
+      "sha256": "17770533d71ac5046c97077489e1eef22267d5c5176ef2f143fd7015bd396f10"
+    },
+    {
+      "path": "packages/protocol/src/node-tls.ts",
+      "mode": "100644",
+      "gitBlob": "cb44eaf65e7f9f435269ddbc62af88fc2798ee91",
+      "bytes": 8521,
+      "sha256": "252237c84571d63fc494d69c17ad8b8d2d02d73a883967d0b3d018b44ce12c32"
+    },
+    {
+      "path": "packages/protocol/src/schema/kpp-v1.schema.json",
+      "mode": "100644",
+      "gitBlob": "56826bdc6d1ac8cd570491ff5f3b7de0948b9bdb",
+      "bytes": 46115,
+      "sha256": "6d2643b240003c0fc69a7fad961df05b99e115500b19fab91dc227d34746e532"
+    },
+    {
+      "path": "packages/protocol/src/validate.ts",
+      "mode": "100644",
+      "gitBlob": "b0237a0235a7c1b2067b32d3f35a58a37035e1a1",
+      "bytes": 11289,
+      "sha256": "c05d56b28b49f604161f4224d5743d23ad430d0752e6a510290cc4609af1a9d7"
+    },
+    {
+      "path": "packages/protocol/src/versions.ts",
+      "mode": "100644",
+      "gitBlob": "56c4ba002dc8c8f862ad525ede96f4678550400e",
+      "bytes": 854,
+      "sha256": "b94beae3dc211868ba86a6bc3a5687848eb9cdc4fd1a6315695d72db40898a56"
+    },
+    {
+      "path": "packages/protocol/src/wire.ts",
+      "mode": "100644",
+      "gitBlob": "37a04f450df7fe3596e81407da793b00966bd50e",
+      "bytes": 8075,
+      "sha256": "7fb5d672b5e6ed9ae7de2dddfcd4283d3672f3d6d638ff836c4b200f85e2f155"
+    },
+    {
+      "path": "packages/protocol/tsconfig.json",
+      "mode": "100644",
+      "gitBlob": "2fae345f1d8e439e5f4dd5752af4a2926ca56ac7",
+      "bytes": 162,
+      "sha256": "98ef70475e1bfe092b0d219ac631dc1aaf827a556ea1456c1f55136bbe6aa388"
+    },
+    {
+      "path": "scripts/clean-dist.mjs",
+      "mode": "100644",
+      "gitBlob": "4ad4f207043ad398f36c8bd1a0404ef9a689340d",
+      "bytes": 230,
+      "sha256": "9bd56d964b4e8aee1ba341632591f33c8b8a4a449d5beab60d02e809d9c5c31a"
+    },
+    {
+      "path": "scripts/copy-assets.mjs",
+      "mode": "100644",
+      "gitBlob": "1450e5831af85e63984007be29b6cc15d1c49ca1",
+      "bytes": 766,
+      "sha256": "38d875754fdcb95bb715146be34ef91fe09bd8acf329bc576aa4c85c1572d2ac"
+    },
+    {
+      "path": "scripts/prepare-sdk-runtime.mjs",
+      "mode": "100644",
+      "gitBlob": "afb74ba4f03fa68434ff9bf917b13cc0f14ae871",
+      "bytes": 14486,
+      "sha256": "38f4f9fd1a27b197b98a98d880fe6f699d854bed6f673932b41e0f70b2e95fc3"
+    },
+    {
+      "path": "scripts/vendor/forge-prepare-runtime-crypto.mjs",
+      "mode": "100644",
+      "gitBlob": "1784344996105977fc6f7f5c6dd952c7bc163668",
+      "bytes": 17261,
+      "sha256": "0e2f7cb163b7268d58f58b2c8a74d7694b2cc0b8bdef526acc73ef9df5db43de"
+    },
+    {
+      "path": "scripts/vendor/forge-runtime-source.json",
+      "mode": "100644",
+      "gitBlob": "ea49352322f51b958a0dfc25908f527ad2ccd42e",
+      "bytes": 394,
+      "sha256": "d81c246300657c332b6bc6a2e391282035f945aa1e6637ebc38963229617b9fc"
+    },
+    {
+      "path": "tsconfig.base.json",
+      "mode": "100644",
+      "gitBlob": "a3b96857305994b2fead13f7a01d204f0f47734b",
+      "bytes": 495,
+      "sha256": "6a779126c6cd92fd85b5950a6549d0540e208c7d75fdcbd88c5211ce5f84715c"
+    }
+  ]
+}

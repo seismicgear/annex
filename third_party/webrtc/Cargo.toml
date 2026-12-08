@@ -1,0 +1,216 @@
+[package]
+name = "webrtc"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+rust-version = "1.89"
+license = "MIT/Apache-2.0"
+homepage = "https://webrtc.rs"
+documentation = "https://docs.rs/webrtc"
+repository = "https://github.com/webrtc-rs/webrtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+description = "WebRTC API with hybrid native DTLS and authenticated media protection"
+
+[features]
+default = ["runtime-tokio"]
+runtime-tokio = ["dep:tokio"]
+runtime-smol = ["dep:smol", "dep:async-broadcast", "dep:futures-lite"]
+
+[dependencies]
+rtc = { version = "=0.20.0-beta.2", path = "../rtc/rtc" }
+
+bytes = "1.11.1"
+async-trait = "0.1.89"
+log = "0.4.29"
+futures = "0.3.31"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
+futures-rustls = { version = "=0.26.0", default-features = false, features = ["aws-lc-rs"] }
+rustls-platform-verifier = { version = "=0.7.1", default-features = false }
+sframe = { version = "=2.1.0", default-features = false, features = ["rust-crypto"] }
+openssl = "=0.10.81"
+openssl-sys = "=0.9.118"
+foreign-types = "=0.3.2"
+zeroize = "=1.8.2"
+
+# Async runtimes (all optional)
+tokio = { version = "1.49.0", features = ["net", "io-util", "time", "sync", "rt", "rt-multi-thread"], optional = true }
+smol = { version = "2.0.2", optional = true }
+async-broadcast = { version = "0.7", optional = true }
+futures-lite = { version = "2.6.1", optional = true }
+base64 = "0.22"
+
+[build-dependencies]
+sha2 = "=0.10.9"
+serde_json = "=1.0.150"
+
+[target.'cfg(unix)'.build-dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[dev-dependencies]
+signal = { version = "=0.20.0-beta.2", path = "../rtc/examples/examples/signal", package = "rtc-signal" }
+
+env_logger = "0.11.8"
+chrono = "0.4.43"
+clap = { version = "4.5.59", features = ["derive"] }
+anyhow = "1.0.102"
+ctrlc = "3.5.2"
+serde_json = "1.0.149"
+hyper = { version = "0.14.32", features = ["full"] }
+rand = "0.10.0"
+tokio-tungstenite = "0.28.0"
+
+[[example]]
+name = "broadcast"
+path = "examples/broadcast/broadcast.rs"
+bench = false
+
+[[example]]
+name = "data-channels"
+path = "examples/data-channels/data-channels.rs"
+bench = false
+
+[[example]]
+name = "data-channels-close"
+path = "examples/data-channels-close/data-channels-close.rs"
+bench = false
+
+[[example]]
+name = "data-channels-create"
+path = "examples/data-channels-create/data-channels-create.rs"
+bench = false
+
+[[example]]
+name = "data-channels-flow-control"
+path = "examples/data-channels-flow-control/data-channels-flow-control.rs"
+bench = false
+
+[[example]]
+name = "data-channels-offer"
+path = "examples/data-channels-offer-answer/data-channels-offer.rs"
+bench = false
+
+[[example]]
+name = "data-channels-answer"
+path = "examples/data-channels-offer-answer/data-channels-answer.rs"
+bench = false
+
+[[example]]
+name = "data-channels-simple"
+path = "examples/data-channels-simple/data-channels-simple.rs"
+bench = false
+
+[[example]]
+name = "ice-restart"
+path = "examples/ice-restart/ice-restart.rs"
+bench = false
+
+[[example]]
+name = "insertable-streams"
+path = "examples/insertable-streams/insertable-streams.rs"
+bench = false
+
+[[example]]
+name = "mdns-query-and-gather"
+path = "examples/mdns-query-and-gather/mdns-query-and-gather.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-vpx"
+path = "examples/play-from-disk-vpx/play-from-disk-vpx.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-h26x"
+path = "examples/play-from-disk-h26x/play-from-disk-h26x.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-renegotiation"
+path = "examples/play-from-disk-renegotiation/play-from-disk-renegotiation.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-playlist-control"
+path = "examples/play-from-disk-playlist-control/play-from-disk-playlist-control.rs"
+bench = false
+
+[[example]]
+name = "reflect"
+path = "examples/reflect/reflect.rs"
+bench = false
+
+[[example]]
+name = "rtcp-processing"
+path = "examples/rtcp-processing/rtcp-processing.rs"
+bench = false
+
+[[example]]
+name = "rtp-forwarder"
+path = "examples/rtp-forwarder/rtp-forwarder.rs"
+bench = false
+
+[[example]]
+name = "rtp-to-webrtc"
+path = "examples/rtp-to-webrtc/rtp-to-webrtc.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-vpx"
+path = "examples/save-to-disk-vpx/save-to-disk-vpx.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-h26x"
+path = "examples/save-to-disk-h26x/save-to-disk-h26x.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-av1"
+path = "examples/save-to-disk-av1/save-to-disk-av1.rs"
+bench = false
+
+[[example]]
+name = "simulcast"
+path = "examples/simulcast/simulcast.rs"
+bench = false
+
+[[example]]
+name = "simulcast_add_transceiver_from_kind"
+path = "examples/simulcast_add_transceiver_from_kind/simulcast_add_transceiver_from_kind.rs"
+bench = false
+
+[[example]]
+name = "swap-tracks"
+path = "examples/swap-tracks/swap-tracks.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice"
+path = "examples/trickle-ice/trickle-ice.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-host"
+path = "examples/trickle-ice-host/trickle-ice-host.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-srflx"
+path = "examples/trickle-ice-srflx/trickle-ice-srflx.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-relay"
+path = "examples/trickle-ice-relay/trickle-ice-relay.rs"
+bench = false
+

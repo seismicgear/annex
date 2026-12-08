@@ -1,0 +1,207 @@
+[package]
+name = "rtc-examples"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+description = "Examples of WebRTC.rs stack with SansIO RTC API"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/rtc-examples"
+homepage = "https://webrtc.rs"
+repository = "https://github.com/webrtc-rs/rtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[dependencies]
+
+[dev-dependencies]
+sansio = "1"
+rtc = { version = "0.20.0-beta.2", path = "../rtc" }
+signal = { version = "0.20.0-beta.2", path = "examples/signal", package = "rtc-signal" }
+shared = { version = "0.20.0-beta.2", path = "../rtc-shared", package = "rtc-shared", default-features = false }
+ice = { version = "0.20.0-beta.2", path = "../rtc-ice", package = "rtc-ice" }
+
+tokio = { version = "1.49.0", features = ["full"] }
+env_logger = "0.11.8"
+clap = { version = "4.5.54", features = ["derive"] }
+hyper = { version = "0.14.32", features = ["full"] }
+tokio-util = { version = "0.7.17", features = ["codec"] }
+anyhow = "1.0.100"
+chrono = "0.4.43"
+log = "0.4.29"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+bytes = "1.11.0"
+rand = "0.9.2"
+ctrlc = "3.5.1"
+tokio-tungstenite = "0.28.0"
+futures-util = "0.3"
+
+[[example]]
+name = "broadcast"
+path = "examples/broadcast/broadcast.rs"
+bench = false
+
+[[example]]
+name = "data-channels"
+path = "examples/data-channels/data-channels.rs"
+bench = false
+
+[[example]]
+name = "data-channels-create"
+path = "examples/data-channels-create/data-channels-create.rs"
+bench = false
+
+[[example]]
+name = "data-channels-close"
+path = "examples/data-channels-close/data-channels-close.rs"
+bench = false
+
+[[example]]
+name = "data-channels-flow-control"
+path = "examples/data-channels-flow-control/data-channels-flow-control.rs"
+bench = false
+
+[[example]]
+name = "data-channels-offer"
+path = "examples/data-channels-offer-answer/data-channels-offer.rs"
+bench = false
+
+[[example]]
+name = "data-channels-answer"
+path = "examples/data-channels-offer-answer/data-channels-answer.rs"
+bench = false
+
+[[example]]
+name = "insertable-streams"
+path = "examples/insertable-streams/insertable-streams.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-vpx"
+path = "examples/play-from-disk-vpx/play-from-disk-vpx.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-h26x"
+path = "examples/play-from-disk-h26x/play-from-disk-h26x.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-vpx"
+path = "examples/save-to-disk-vpx/save-to-disk-vpx.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-h26x"
+path = "examples/save-to-disk-h26x/save-to-disk-h26x.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-renegotiation"
+path = "examples/play-from-disk-renegotiation/play-from-disk-renegotiation.rs"
+bench = false
+
+[[example]]
+name = "reflect"
+path = "examples/reflect/reflect.rs"
+bench = false
+
+[[example]]
+name = "rtp-forwarder"
+path = "examples/rtp-forwarder/rtp-forwarder.rs"
+bench = false
+
+[[example]]
+name = "rtp-to-webrtc"
+path = "examples/rtp-to-webrtc/rtp-to-webrtc.rs"
+bench = false
+
+[[example]]
+name = "simulcast"
+path = "examples/simulcast/simulcast.rs"
+bench = false
+
+[[example]]
+name = "simulcast_bidirection"
+path = "examples/simulcast_bidirection/simulcast_bidirection.rs"
+bench = false
+
+[[example]]
+name = "stats"
+path = "examples/stats/stats.rs"
+bench = false
+
+[[example]]
+name = "mdns-query-and-gather"
+path = "examples/mdns-query-and-gather/mdns-query-and-gather.rs"
+bench = false
+
+[[example]]
+name = "swap-tracks"
+path = "examples/swap-tracks/swap-tracks.rs"
+bench = false
+
+[[example]]
+name = "ice-restart"
+path = "examples/ice-restart/ice-restart.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-host"
+path = "examples/trickle-ice-host/trickle-ice-host.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-srflx"
+path = "examples/trickle-ice-srflx/trickle-ice-srflx.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice-relay"
+path = "examples/trickle-ice-relay/trickle-ice-relay.rs"
+bench = false
+
+[[example]]
+name = "trickle-ice"
+path = "examples/trickle-ice/trickle-ice.rs"
+bench = false
+
+[[example]]
+name = "ice-tcp"
+path = "examples/ice-tcp/ice-tcp.rs"
+bench = false
+
+[[example]]
+name = "ice-tcp-active-offer"
+path = "examples/ice-tcp-active-passive/ice-tcp-active-offer.rs"
+bench = false
+
+[[example]]
+name = "ice-tcp-passive-answer"
+path = "examples/ice-tcp-active-passive/ice-tcp-passive-answer.rs"
+bench = false
+
+[[example]]
+name = "rtcp-processing"
+path = "examples/rtcp-processing/rtcp-processing.rs"
+bench = false
+
+[[example]]
+name = "data-channels-simple"
+path = "examples/data-channels-simple/data-channels-simple.rs"
+bench = false
+
+[[example]]
+name = "save-to-disk-av1"
+path = "examples/save-to-disk-av1/save-to-disk-av1.rs"
+bench = false
+
+[[example]]
+name = "play-from-disk-playlist-control"
+path = "examples/play-from-disk-playlist-control/play-from-disk-playlist-control.rs"
+bench = false
+
+[[example]]
+name = "perfect-negotiation"
+path = "examples/perfect-negotiation/perfect-negotiation.rs"
+bench = false

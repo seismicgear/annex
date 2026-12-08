@@ -1,0 +1,19 @@
+[package]
+name = "rtc-signal"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+description = "Examples of WebRTC.rs stack's signaling"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/rtc-signal"
+homepage = "https://webrtc.rs"
+repository = "https://github.com/webrtc-rs/rtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[dependencies]
+tokio = { version = "1.49.0", features = ["full"] }
+anyhow = "1.0.102"
+base64 = "0.22.1"
+lazy_static = "1.5.0"
+hyper = { version = "0.14.32", features = ["full"] }

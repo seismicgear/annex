@@ -1,0 +1,20 @@
+[package]
+name = "rtc-interceptor-derive"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+description = "Derive macros for RTC Interceptor trait"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/rtc-interceptor-derive"
+homepage = "https://webrtc.rs"
+repository = "https://github.com/webrtc-rs/rtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing", "extra-traits"] }

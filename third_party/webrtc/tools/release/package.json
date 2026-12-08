@@ -1,0 +1,12 @@
+{
+  "name": "@seismicgear/webrtc-source-release-custody",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "release": "node cli.mjs"
+  },
+  "engines": {
+    "node": ">=24.23.0 <25 || >=26.14.0 <27"
+  }
+}

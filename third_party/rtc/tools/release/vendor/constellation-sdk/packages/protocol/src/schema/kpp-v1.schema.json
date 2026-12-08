@@ -1,0 +1,2049 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/seismicgear/kuykendall-industries-docs/kpp/1.0/schema",
+  "title": "Proposed Knowledge Publication Protocol v1",
+  "description": "Planning contract, not a deployed schema service. Semantic, authorization, consistency and byte-integrity constraints also apply.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Discovery"
+    },
+    {
+      "$ref": "#/$defs/Manifest"
+    },
+    {
+      "$ref": "#/$defs/NodeAssertion"
+    },
+    {
+      "$ref": "#/$defs/EdgeAssertion"
+    },
+    {
+      "$ref": "#/$defs/ContentRecord"
+    },
+    {
+      "$ref": "#/$defs/ChangePage"
+    },
+    {
+      "$ref": "#/$defs/Publication"
+    },
+    {
+      "$ref": "#/$defs/SourceHealth"
+    },
+    {
+      "$ref": "#/$defs/Error"
+    },
+    {
+      "$ref": "#/$defs/Notification"
+    }
+  ],
+  "$defs": {
+    "SourceIdentity": {
+      "type": "object",
+      "properties": {
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "publisherId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "restricted"
+          ]
+        },
+        "policyRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "sourceId",
+        "scopeId",
+        "partition",
+        "publisherId",
+        "visibility",
+        "policyRevision"
+      ],
+      "additionalProperties": false
+    },
+    "Artifact": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "enum": [
+            "nodes",
+            "edges",
+            "content_index",
+            "context",
+            "source_metadata"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "recordCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mediaType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "role",
+        "url",
+        "sha256",
+        "byteLength",
+        "recordCount",
+        "mediaType"
+      ],
+      "additionalProperties": false
+    },
+    "Boundary": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "cursor": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "kind",
+            "cursor"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "committed_changes"
+            },
+            "cursor": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "kind",
+            "cursor"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Locator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "whole_resource"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "html_anchor"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "block"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "json_pointer"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^(|/.*)$",
+              "maxLength": 4096
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "utf8_byte_range"
+            },
+            "start": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "end": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "kind",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "pdf_page"
+            },
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "anchor": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "page",
+            "anchor"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "EvidenceRef": {
+      "type": "object",
+      "properties": {
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "resourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "resourceRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator"
+        }
+      },
+      "required": [
+        "sourceId",
+        "scopeId",
+        "partition",
+        "resourceId",
+        "resourceRevision",
+        "sha256",
+        "locator"
+      ],
+      "additionalProperties": false
+    },
+    "Lineage": {
+      "type": "object",
+      "properties": {
+        "originSourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "originResourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "originResourceRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "originAssertionId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "derivationKind": {
+          "enum": [
+            "original",
+            "compiled",
+            "extracted",
+            "summarized",
+            "republished",
+            "mapped"
+          ]
+        }
+      },
+      "required": [
+        "originSourceId",
+        "originResourceId",
+        "originResourceRevision",
+        "originAssertionId",
+        "derivationKind"
+      ],
+      "additionalProperties": false
+    },
+    "NodeAssertion": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "node"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "assertionId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "recordRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "minItems": 0
+        },
+        "lineage": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Lineage"
+          },
+          "minItems": 0
+        },
+        "effectiveFrom": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effectiveUntil": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "entityId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "entityType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "assertionId",
+        "recordRevision",
+        "entityId",
+        "entityType",
+        "attributes",
+        "evidence",
+        "lineage"
+      ],
+      "additionalProperties": false
+    },
+    "EdgeAssertion": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "edge"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "assertionId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "recordRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "localId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "minItems": 0
+        },
+        "lineage": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Lineage"
+          },
+          "minItems": 0
+        },
+        "effectiveFrom": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effectiveUntil": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "subjectId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "predicate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "objectId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "externalObject": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "assertionId",
+        "recordRevision",
+        "subjectId",
+        "predicate",
+        "objectId",
+        "evidence",
+        "lineage"
+      ],
+      "additionalProperties": false
+    },
+    "ContentRecord": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "content"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "resourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "resourceRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "byteLength": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "mediaType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "canonicalUrl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "restricted"
+          ]
+        },
+        "policyRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "representation": {
+          "enum": [
+            "full_public_source",
+            "structured_public_record",
+            "authorized_private_source",
+            "derived_projection"
+          ]
+        },
+        "extractorVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "anchorTypes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "minItems": 0
+        },
+        "lineage": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Lineage"
+          },
+          "minItems": 0
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "resourceId",
+        "resourceRevision",
+        "sha256",
+        "byteLength",
+        "mediaType",
+        "url",
+        "visibility",
+        "policyRevision",
+        "representation",
+        "extractorVersion",
+        "anchorTypes",
+        "lineage"
+      ],
+      "additionalProperties": false
+    },
+    "Discovery": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.discovery"
+        },
+        "protocolVersion": {
+          "const": "1.0"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "publisherId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "restricted"
+          ]
+        },
+        "policyRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "profile": {
+          "enum": [
+            "static_snapshot",
+            "dynamic_changes"
+          ]
+        },
+        "canonicalOrigin": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "manifestUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "snapshots",
+              "content",
+              "conditional_reads",
+              "changes",
+              "health",
+              "query_helpers"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "changesUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "healthUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "homeUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "publisherId",
+        "visibility",
+        "policyRevision",
+        "profile",
+        "canonicalOrigin",
+        "manifestUrl",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "Manifest": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.manifest"
+        },
+        "protocolVersion": {
+          "const": "1.0"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "publisherId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "visibility": {
+          "enum": [
+            "public",
+            "restricted"
+          ]
+        },
+        "policyRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "profile": {
+          "enum": [
+            "static_snapshot",
+            "dynamic_changes"
+          ]
+        },
+        "contentRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "createdAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "complete": {
+          "const": true
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "nodes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "edges": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "contentRecords": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "nodes",
+            "edges",
+            "contentRecords"
+          ],
+          "additionalProperties": false
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 3
+        },
+        "boundary": {
+          "$ref": "#/$defs/Boundary"
+        },
+        "basis": {
+          "enum": [
+            "authored_publication",
+            "database_publication",
+            "seed_publication",
+            "observed_page"
+          ]
+        },
+        "extractorVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "mappingVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sourceRepository": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048,
+              "pattern": "^https://"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceCommit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deploymentId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceEffectiveAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "emptyReason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "publisherId",
+        "visibility",
+        "policyRevision",
+        "profile",
+        "contentRevision",
+        "createdAt",
+        "complete",
+        "counts",
+        "artifacts",
+        "boundary",
+        "basis",
+        "extractorVersion",
+        "mappingVersion"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "dynamic_changes"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "boundary": {
+                "properties": {
+                  "kind": {
+                    "const": "committed_changes"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "profile": {
+                "const": "static_snapshot"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "boundary": {
+                "properties": {
+                  "kind": {
+                    "const": "snapshot"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChangeEvent": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "operation": {
+          "enum": [
+            "upsert",
+            "withdraw",
+            "correct",
+            "retract",
+            "policy_changed"
+          ]
+        },
+        "assertionId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "previousRecordRevision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resultingRecordRevision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "record": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/NodeAssertion"
+            },
+            {
+              "$ref": "#/$defs/EdgeAssertion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recordArtifactUrl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048,
+              "pattern": "^https://"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relatedCorrectionId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effectiveAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "eventId",
+        "cursor",
+        "operation",
+        "assertionId",
+        "effectiveAt",
+        "recordedAt"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "enum": [
+                  "upsert",
+                  "correct"
+                ]
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "record"
+                ],
+                "properties": {
+                  "record": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/$defs/NodeAssertion"
+                      },
+                      {
+                        "$ref": "#/$defs/EdgeAssertion"
+                      }
+                    ]
+                  }
+                }
+              },
+              {
+                "required": [
+                  "recordArtifactUrl"
+                ],
+                "properties": {
+                  "recordArtifactUrl": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 2048,
+                    "pattern": "^https://"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "enum": [
+                  "upsert",
+                  "withdraw",
+                  "correct",
+                  "retract"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "assertionId": {
+                "type": "string",
+                "format": "uri",
+                "maxLength": 2048
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChangePage": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.changes"
+        },
+        "protocolVersion": {
+          "const": "1.0"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "publicationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "contentRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "targetManifestUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "targetManifestSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "fromCursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "throughCursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "fragmentIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "fragmentCount": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "totalEvents": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "completePublication": {
+          "type": "boolean"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangeEvent"
+          },
+          "minItems": 0
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "publicationId",
+        "contentRevision",
+        "targetManifestUrl",
+        "targetManifestSha256",
+        "fromCursor",
+        "throughCursor",
+        "fragmentIndex",
+        "fragmentCount",
+        "totalEvents",
+        "completePublication",
+        "hasMore",
+        "nextCursor",
+        "events"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "completePublication": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "hasMore": {
+                "const": false
+              },
+              "nextCursor": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "completePublication": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "hasMore": {
+                "const": true
+              },
+              "nextCursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Publication": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.publication"
+        },
+        "protocolVersion": {
+          "const": "1.0"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "journalEntryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "publicationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "previousJournalEntryId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourcePredecessorPublicationId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supersedesJournalEntryId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "contentRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "manifestSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "state": {
+          "enum": [
+            "requested",
+            "observed",
+            "confirmed",
+            "superseded",
+            "uncertain"
+          ]
+        },
+        "routingState": {
+          "enum": [
+            "stable",
+            "canary",
+            "mixed",
+            "unknown",
+            "not_applicable"
+          ]
+        },
+        "confirmationBasis": {
+          "enum": [
+            "provider_and_origin",
+            "producer_commit",
+            "observed_origin",
+            "unconfirmed"
+          ]
+        },
+        "deploymentId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "providerEventId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effectiveAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "historyCoverage": {
+          "enum": [
+            "complete",
+            "observed_only",
+            "gap"
+          ]
+        },
+        "evidenceRefs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "minItems": 0
+        },
+        "extensions": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "journalEntryId",
+        "publicationId",
+        "generation",
+        "previousJournalEntryId",
+        "sourcePredecessorPublicationId",
+        "supersedesJournalEntryId",
+        "contentRevision",
+        "manifestSha256",
+        "channel",
+        "state",
+        "routingState",
+        "confirmationBasis",
+        "effectiveAt",
+        "observedAt",
+        "recordedAt",
+        "historyCoverage",
+        "evidenceRefs"
+      ],
+      "additionalProperties": false
+    },
+    "SourceHealth": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.health"
+        },
+        "protocolVersion": {
+          "const": "1.0"
+        },
+        "sourceId": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "scopeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "partition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "state": {
+          "enum": [
+            "current",
+            "unchanged",
+            "lagging",
+            "partial",
+            "unavailable",
+            "revoked",
+            "paused",
+            "unknown"
+          ]
+        },
+        "currentContentRevision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastSuccessfulObservation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policyRevision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "historyCoverage": {
+          "enum": [
+            "complete",
+            "observed_only",
+            "gap"
+          ]
+        },
+        "detailCode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "sourceId",
+        "scopeId",
+        "partition",
+        "state",
+        "currentContentRevision",
+        "lastSuccessfulObservation",
+        "policyRevision",
+        "historyCoverage",
+        "detailCode"
+      ],
+      "additionalProperties": false
+    },
+    "Error": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "kpp.error"
+        },
+        "code": {
+          "enum": [
+            "SOURCE_UNAVAILABLE",
+            "READ_REVOKED",
+            "REVISION_CONFLICT",
+            "INCOMPLETE_SNAPSHOT",
+            "HASH_MISMATCH",
+            "SCOPE_MISMATCH",
+            "UNSUPPORTED_VERSION",
+            "CURSOR_EXPIRED",
+            "POLICY_CHANGED",
+            "LEASE_LOST",
+            "PUBLICATION_UNCONFIRMED",
+            "HISTORY_GAP"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "recoveryManifestUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://"
+        },
+        "correlationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "historyCoverage": {
+          "enum": [
+            "complete",
+            "observed_only",
+            "gap"
+          ]
+        },
+        "retainedFromCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "enum": [
+                    "cursor_expired",
+                    "provider_history_unavailable",
+                    "retention",
+                    "unobserved_activation"
+                  ]
+                },
+                "missingFromCursor": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "missingThroughCursor": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "observedFrom": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "observedUntil": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "reason",
+                "missingFromCursor",
+                "missingThroughCursor",
+                "observedFrom",
+                "observedUntil"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "CURSOR_EXPIRED"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "recoveryManifestUrl",
+              "historyCoverage",
+              "retainedFromCursor",
+              "gap"
+            ]
+          }
+        }
+      ]
+    },
+    "Notification": {
+      "type": "object",
+      "properties": {
+        "specversion": {
+          "const": "1.0"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "source": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "type": {
+          "const": "industries.kuykendall.knowledge.changed.v1"
+        },
+        "time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "datacontenttype": {
+          "const": "application/json"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "data": {
+          "type": "object",
+          "properties": {
+            "sourceId": {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            "scopeId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "partition": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "contentRevision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "hint": {
+              "enum": [
+                "publication",
+                "policy",
+                "reconcile"
+              ]
+            }
+          },
+          "required": [
+            "sourceId",
+            "scopeId",
+            "partition",
+            "hint"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "specversion",
+        "id",
+        "source",
+        "type",
+        "time",
+        "datacontenttype",
+        "data"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

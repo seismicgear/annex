@@ -1,0 +1,47 @@
+{
+  "name": "@kuykendall/constellation-protocol",
+  "version": "0.2.0",
+  "description": "Knowledge Publication Protocol (KPP) 1.0 types, pinned schema, canonical hashing and complete-publication validation for Constellation.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./authority": { "types": "./dist/authority.d.ts", "import": "./dist/authority.js" },
+    "./authority-node": { "types": "./dist/authority-node.d.ts", "import": "./dist/authority-node.js" },
+    "./authority-worker": { "types": "./dist/authority-worker.d.ts", "import": "./dist/authority-worker.js" },
+    "./node-tls": { "types": "./dist/node-tls.d.ts", "import": "./dist/node-tls.js" },
+    "./node-runtime": { "types": "./dist/node-runtime.d.ts", "import": "./dist/node-runtime.js" },
+    "./schema/kpp-v1.schema.json": "./dist/schema/kpp-v1.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "runtime",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node ../../scripts/clean-dist.mjs && tsc -p tsconfig.json && node ../../scripts/copy-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1"
+  },
+  "publishConfig": {
+    "access": "restricted"
+  }
+}

@@ -1,0 +1,915 @@
+//! Async peer connection wrapper
+
+pub(crate) mod driver;
+pub(crate) mod transports;
+
+use log::error;
+use std::collections::{HashMap, HashSet};
+use std::net::ToSocketAddrs;
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use crate::data_channel::{DataChannel, DataChannelEvent, DataChannelImpl};
+use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
+use crate::rtp_transceiver::{RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverImpl};
+use crate::runtime::{JoinHandle, Runtime, default_runtime};
+use crate::runtime::{Mutex, Sender, channel};
+use crate::security::authority::{PeerAuthenticator, PeerRole};
+use crate::security::engine::EngineAuthenticator;
+use crate::security::payload::{MediaProtectionPlan, PayloadSession};
+
+use driver::{
+    DATA_CHANNEL_EVENT_CHANNEL_CAPACITY, PEER_CONNECTION_DRIVER_EVENT_CHANNEL_CAPACITY,
+    PeerConnectionDriver,
+};
+use transports::stun_gatherer::RTCStunGatherer;
+use transports::turn_relayer::RTCTurnRelayer;
+
+use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
+use rtc::ice::mdns::MulticastDnsMode;
+use rtc::mdns::MulticastSocket;
+use rtc::peer_connection::RTCPeerConnectionBuilder;
+use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
+use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
+use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
+use rtc::sansio::Protocol;
+use rtc::shared::error::{Error, Result};
+use rtc::statistics::StatsSelector;
+use rtc::statistics::report::RTCStatsReport;
+
+use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+use crate::media_stream::track_remote::QueuedTrackRemoteEvent;
+use crate::peer_connection::driver::PeerConnectionDriverEvent;
+use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
+pub use rtc::interceptor::{Interceptor, NoopInterceptor, Registry};
+use rtc::media_stream::MediaStreamTrackId;
+pub use rtc::peer_connection::{
+    RTCPeerConnection,
+    certificate::RTCCertificate,
+    configuration::{
+        RTCBundlePolicy, RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
+        RTCIceTransportPolicy, RTCRtcpMuxPolicy, interceptor_registry::*,
+        media_engine::MediaEngine, setting_engine::SettingEngine,
+    },
+    event::{
+        RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
+        RTCPeerConnectionIceEvent, RTCTrackEvent,
+    },
+    sdp::{RTCSdpType, RTCSessionDescription},
+    state::{
+        RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
+    },
+    transport::{RTCDtlsRole, RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceProtocol},
+};
+
+/// Trait for handling peer connection events asynchronously
+///
+/// This trait defines callbacks that are invoked when various WebRTC events occur.
+/// All methods are async and have default no-op implementations.
+///
+/// # Example
+///
+/// ```no_run
+/// use webrtc::peer_connection::{PeerConnectionEventHandler, RTCPeerConnectionIceEvent};
+///
+/// #[derive(Clone)]
+/// struct MyHandler;
+///
+/// #[async_trait::async_trait]
+/// impl PeerConnectionEventHandler for MyHandler {
+///     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+///         println!("New ICE candidate: {:?}", event.candidate);
+///         // Send to remote peer via signaling
+///     }
+/// }
+/// ```
+#[async_trait::async_trait]
+pub trait PeerConnectionEventHandler: Send + Sync + 'static {
+    /// Called when negotiation is needed
+    async fn on_negotiation_needed(&self) {}
+
+    /// Called when a new ICE candidate is available
+    async fn on_ice_candidate(&self, _event: RTCPeerConnectionIceEvent) {}
+
+    /// Called when an ICE candidate error occurs
+    async fn on_ice_candidate_error(&self, _event: RTCPeerConnectionIceErrorEvent) {}
+
+    /// Called when the signaling state changes
+    async fn on_signaling_state_change(&self, _state: RTCSignalingState) {}
+
+    /// Called when the ICE connection state changes
+    async fn on_ice_connection_state_change(&self, _state: RTCIceConnectionState) {}
+
+    /// Called when the ICE gathering state changes
+    async fn on_ice_gathering_state_change(&self, _state: RTCIceGatheringState) {}
+
+    /// Called when the peer connection state changes
+    async fn on_connection_state_change(&self, _state: RTCPeerConnectionState) {}
+
+    /// Called when a remote peer creates a data channel
+    async fn on_data_channel(&self, _data_channel: Arc<dyn DataChannel>) {}
+
+    /// Called when a remote track is received
+    async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
+}
+
+pub struct PeerConnectionBuilder<A: ToSocketAddrs, I = NoopInterceptor>
+where
+    I: Interceptor,
+{
+    builder: RTCPeerConnectionBuilder<I>,
+    runtime: Option<Arc<dyn Runtime>>,
+    handler: Option<Arc<dyn PeerConnectionEventHandler>>,
+    mdns_mode: MulticastDnsMode,
+    udp_addrs: Vec<A>,
+    tcp_addrs: Vec<A>,
+    peer_authenticator: Option<Arc<PeerAuthenticator>>,
+    media_protection_plan: MediaProtectionPlan,
+}
+
+impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A, NoopInterceptor> {
+    fn default() -> Self {
+        Self {
+            builder: RTCPeerConnectionBuilder::new(),
+            runtime: None,
+            handler: None,
+            mdns_mode: MulticastDnsMode::Disabled,
+            udp_addrs: vec![],
+            tcp_addrs: vec![],
+            peer_authenticator: None,
+            media_protection_plan: MediaProtectionPlan::default(),
+        }
+    }
+}
+
+impl<A: ToSocketAddrs> PeerConnectionBuilder<A, NoopInterceptor> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<A: ToSocketAddrs, I> PeerConnectionBuilder<A, I>
+where
+    I: Interceptor,
+{
+    pub fn with_configuration(mut self, configuration: RTCConfiguration) -> Self {
+        self.builder = self.builder.with_configuration(configuration);
+        self
+    }
+
+    pub fn with_media_engine(mut self, media_engine: MediaEngine) -> Self {
+        self.builder = self.builder.with_media_engine(media_engine);
+        self
+    }
+
+    pub fn with_setting_engine(mut self, setting_engine: SettingEngine) -> Self {
+        self.mdns_mode = setting_engine.multicast_dns().mode;
+        self.builder = self.builder.with_setting_engine(setting_engine);
+        self
+    }
+
+    pub fn with_interceptor_registry<P>(
+        self,
+        interceptor_registry: Registry<P>,
+    ) -> PeerConnectionBuilder<A, P>
+    where
+        P: Interceptor,
+    {
+        PeerConnectionBuilder {
+            builder: self.builder.with_interceptor_registry(interceptor_registry),
+            runtime: self.runtime,
+            handler: self.handler,
+            mdns_mode: self.mdns_mode,
+            udp_addrs: self.udp_addrs,
+            tcp_addrs: self.tcp_addrs,
+            peer_authenticator: self.peer_authenticator,
+            media_protection_plan: self.media_protection_plan,
+        }
+    }
+
+    pub fn with_runtime(mut self, runtime: Arc<dyn Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Bind the connection to independently enrolled peer authority before
+    /// gathering or sending credentials. The native engine verifies both
+    /// signature contributions over its actual hybrid DTLS channel binding.
+    pub fn with_peer_authenticator(mut self, authenticator: Arc<PeerAuthenticator>) -> Self {
+        self.peer_authenticator = Some(authenticator);
+        self
+    }
+
+    /// Supply the complete media map whose digest is bound by peer authority.
+    pub fn with_media_protection_plan(mut self, plan: MediaProtectionPlan) -> Self {
+        self.media_protection_plan = plan;
+        self
+    }
+
+    pub fn with_handler(mut self, handler: Arc<dyn PeerConnectionEventHandler>) -> Self {
+        self.handler = Some(handler);
+        self
+    }
+
+    pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
+        self.udp_addrs = udp_addrs;
+        self
+    }
+
+    pub fn with_tcp_addrs(mut self, tcp_addrs: Vec<A>) -> Self {
+        self.tcp_addrs = tcp_addrs;
+        self
+    }
+
+    pub async fn build(self) -> Result<impl PeerConnection> {
+        let authenticator = self.peer_authenticator.ok_or_else(|| {
+            Error::Other("independently enrolled post-quantum peer authority is required".to_owned())
+        })?;
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        if self.media_protection_plan.digest() != authenticator.expected().media_manifest_sha512 {
+            return Err(Error::Other("media protection plan does not match peer authority".to_owned()));
+        }
+        let security = PayloadSession::pending_with_plan(
+            self.media_protection_plan,
+            authenticator.local_role() == PeerRole::Client,
+        );
+        let runtime = if let Some(runtime) = self.runtime {
+            runtime
+        } else {
+            default_runtime().ok_or_else(|| std::io::Error::other("no async runtime found"))?
+        };
+
+        let core = self.builder.with_dtls_peer_authenticator(Arc::new(
+            EngineAuthenticator::new(authenticator.clone(), security.clone())?,
+        )).build()?;
+
+        PeerConnectionImpl::new(
+            core,
+            runtime,
+            self.handler
+                .ok_or_else(|| std::io::Error::other("no event handler found"))?,
+            self.mdns_mode,
+            self.udp_addrs,
+            self.tcp_addrs,
+            security,
+            authenticator,
+        )
+        .await
+    }
+}
+
+/// Object-safe trait exposing all public PeerConnection operations.
+///
+/// `PeerConnectionBuilder::build()` returns `Arc<dyn PeerConnection>`, hiding the
+/// generic interceptor type so callers can store and share connections easily.
+///
+/// # Example
+///
+/// ```no_run
+/// use webrtc::peer_connection::{RTCConfigurationBuilder, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+/// use std::sync::Arc;
+///
+/// #[derive(Clone)]
+/// struct MyHandler;
+/// #[async_trait::async_trait]
+/// impl PeerConnectionEventHandler for MyHandler {}
+///
+/// # async fn example() -> webrtc::error::Result<()> {
+/// let pc = PeerConnectionBuilder::new()
+///     .with_handler(Arc::new(MyHandler))
+///     .with_udp_addrs(vec!["127.0.0.1:0"])
+///     .build()
+///     .await?;
+///
+/// let offer = pc.create_offer(None).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[async_trait::async_trait]
+pub trait PeerConnection: Send + Sync + 'static {
+    /// Close the peer connection
+    async fn close(&self) -> Result<()>;
+    /// Apply one synchronous plaintext effect under the current, mutually
+    /// authenticated payload epoch. The callback must not call this peer,
+    /// payload methods, or authority mutation, and must not return deferred
+    /// work. Each asynchronous caller reacquires this lease for every poll.
+    /// Implementations without native payload custody reject the operation.
+    fn with_authorized_payload(&self, _effect: &mut dyn FnMut()) -> Result<()> {
+        Err(Error::Other("peer has no authenticated payload effect lease".to_owned()))
+    }
+    /// Retire the current authenticated epoch and start a fresh native DTLS
+    /// exchange on this connection with independently enrolled replacement
+    /// authority. Existing data channels close; media track objects remain.
+    async fn rekey(
+        &self,
+        authenticator: Arc<PeerAuthenticator>,
+        plan: MediaProtectionPlan,
+    ) -> Result<()>;
+    /// Create an SDP offer
+    async fn create_offer(&self, options: Option<RTCOfferOptions>)
+    -> Result<RTCSessionDescription>;
+    /// Create an SDP answer
+    async fn create_answer(
+        &self,
+        options: Option<RTCAnswerOptions>,
+    ) -> Result<RTCSessionDescription>;
+    /// Set the local description
+    async fn set_local_description(&self, desc: RTCSessionDescription) -> Result<()>;
+    /// Get the local description
+    async fn local_description(&self) -> Option<RTCSessionDescription>;
+    /// Get current local description
+    async fn current_local_description(&self) -> Option<RTCSessionDescription>;
+    /// Get pending local description
+    async fn pending_local_description(&self) -> Option<RTCSessionDescription>;
+    /// Returns whether the remote peer supports trickle ICE.
+    async fn can_trickle_ice_candidates(&self) -> Option<bool>;
+    /// Set the remote description
+    async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()>;
+    /// Get the remote description
+    async fn remote_description(&self) -> Option<RTCSessionDescription>;
+    /// Get current remote description
+    async fn current_remote_description(&self) -> Option<RTCSessionDescription>;
+    /// Get pending remote description
+    async fn pending_remote_description(&self) -> Option<RTCSessionDescription>;
+    /// Add a remote ICE candidate
+    async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()>;
+    /// Trigger an ICE restart
+    async fn restart_ice(&self) -> Result<()>;
+    /// Get the current configuration
+    async fn get_configuration(&self) -> RTCConfiguration;
+    /// Update the configuration
+    async fn set_configuration(&self, configuration: RTCConfiguration) -> Result<()>;
+    /// Create a data channel
+    async fn create_data_channel(
+        &self,
+        label: &str,
+        options: Option<RTCDataChannelInit>,
+    ) -> Result<Arc<dyn DataChannel>>;
+    /// Get the list of rtp sender
+    async fn get_senders(&self) -> Vec<Arc<dyn RtpSender>>;
+    /// Get the list of rtp receiver
+    async fn get_receivers(&self) -> Vec<Arc<dyn RtpReceiver>>;
+    /// Get the list of rtp transceiver
+    async fn get_transceivers(&self) -> Vec<Arc<dyn RtpTransceiver>>;
+    /// Add a Track to the PeerConnection
+    async fn add_track(&self, track: Arc<dyn TrackLocal>) -> Result<Arc<dyn RtpSender>>;
+    /// Remove a Track from the PeerConnection
+    async fn remove_track(&self, sender: &Arc<dyn RtpSender>) -> Result<()>;
+    /// Create a new RtpTransceiver(SendRecv or SendOnly) and add it to the set of transceivers
+    async fn add_transceiver_from_track(
+        &self,
+        track: Arc<dyn TrackLocal>,
+        init: Option<RTCRtpTransceiverInit>,
+    ) -> Result<Arc<dyn RtpTransceiver>>;
+    /// Create a new RtpTransceiver and adds it to the set of transceivers
+    async fn add_transceiver_from_kind(
+        &self,
+        kind: RtpCodecKind,
+        init: Option<RTCRtpTransceiverInit>,
+    ) -> Result<Arc<dyn RtpTransceiver>>;
+    /// Get a snapshot of accumulated statistics.
+    async fn get_stats(&self, now: Instant, selector: StatsSelector) -> RTCStatsReport;
+}
+
+/// Concrete async peer connection implementation (generic over interceptor type).
+///
+/// Not exposed directly — obtained as `Arc<dyn PeerConnection>` from `PeerConnectionBuilder::build()`.
+pub(crate) struct PeerConnectionImpl<I = NoopInterceptor>
+where
+    I: Interceptor,
+{
+    inner: Arc<PeerConnectionRef<I>>,
+    driver_handle: Mutex<Option<JoinHandle>>,
+}
+
+pub(crate) struct PeerConnectionRef<I = NoopInterceptor>
+where
+    I: Interceptor,
+{
+    /// The sans-I/O peer connection core (uses default NoopInterceptor)
+    pub(crate) core: Mutex<RTCPeerConnection<I>>,
+    /// Runtime for async operations
+    pub(crate) runtime: Arc<dyn Runtime>,
+    /// Shared nonce, replay, epoch and revocation state for all payload paths.
+    pub(crate) security: PayloadSession,
+    /// Serializes authority replacement with network effects. Lock this before
+    /// the core whenever both locks are required.
+    pub(crate) peer_authenticator: Mutex<Arc<PeerAuthenticator>>,
+    /// Owner Stop is final and cannot be undone by an in-flight rekey.
+    pub(crate) stopped: AtomicBool,
+    /// Only an explicit admitted rekey resumes a suspended authority epoch.
+    pub(crate) authority_paused: AtomicBool,
+    pub(crate) pending_rekey: AtomicBool,
+    /// Event handler
+    pub(crate) handler: Arc<dyn PeerConnectionEventHandler>,
+    /// RTP Transceivers
+    pub(crate) rtp_transceivers: Mutex<HashMap<RTCRtpTransceiverId, Arc<RtpTransceiverImpl<I>>>>,
+    /// Unified channel for all outgoing driver events
+    pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
+    /// Channels for incoming data channel events
+    pub(crate) data_channel_events_tx: Mutex<HashMap<RTCDataChannelId, Sender<DataChannelEvent>>>,
+    pub(crate) data_channels: Mutex<HashMap<RTCDataChannelId, Weak<dyn DataChannel>>>,
+    /// Channels for incoming track remote events
+    #[allow(clippy::type_complexity)]
+    pub(crate) track_remote_events_tx:
+        Mutex<HashMap<MediaStreamTrackId, (Sender<QueuedTrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
+}
+
+impl<I: Interceptor> PeerConnectionRef<I> {
+    pub(crate) async fn retire_data_channels(&self) {
+        let mut events = self.data_channel_events_tx.lock().await;
+        let mut channels = self.data_channels.lock().await;
+        for (_, channel) in channels.drain() {
+            if let Some(channel) = channel.upgrade() { channel.retire(); }
+        }
+        for (_, sender) in events.drain() {
+            let _ = sender.try_send(DataChannelEvent::OnClosing);
+            let _ = sender.try_send(DataChannelEvent::OnClose);
+        }
+    }
+}
+
+impl<I> PeerConnectionImpl<I>
+where
+    I: Interceptor,
+{
+    /// Create a new peer connection with a custom runtime
+    async fn new<A: ToSocketAddrs>(
+        core: RTCPeerConnection<I>,
+        runtime: Arc<dyn Runtime>,
+        handler: Arc<dyn PeerConnectionEventHandler>,
+        mdns_mode: MulticastDnsMode,
+        udp_addrs: Vec<A>,
+        _tcp_addrs: Vec<A>,
+        security: PayloadSession,
+        peer_authenticator: Arc<PeerAuthenticator>,
+    ) -> Result<Self> {
+        let mut local_addrs = vec![];
+        let mut async_udp_sockets = HashMap::new();
+        for addr in udp_addrs {
+            let socket = std::net::UdpSocket::bind(addr)?;
+            socket.set_nonblocking(true)?;
+            let local_addr = socket.local_addr()?;
+            let async_udp_socket = runtime.wrap_udp_socket(socket)?;
+            if async_udp_sockets
+                .insert(local_addr, async_udp_socket)
+                .is_none()
+            {
+                local_addrs.push(local_addr);
+            }
+        }
+
+        let async_mdns_socket = if mdns_mode != MulticastDnsMode::Disabled {
+            let socket = MulticastSocket::new().into_std()?;
+            Some(runtime.wrap_udp_socket(socket)?)
+        } else {
+            None
+        };
+
+        let configuration = core.get_configuration();
+        let ice_servers = configuration.ice_servers().to_vec();
+        let ice_gather_policy = configuration.ice_transport_policy();
+
+        let (driver_event_tx, driver_event_rx) =
+            channel(PEER_CONNECTION_DRIVER_EVENT_CHANNEL_CAPACITY);
+        let peer_connection = Self {
+            inner: Arc::new(PeerConnectionRef {
+                core: Mutex::new(core),
+                runtime: runtime.clone(),
+                security,
+                peer_authenticator: Mutex::new(peer_authenticator),
+                stopped: AtomicBool::new(false),
+                authority_paused: AtomicBool::new(false),
+                pending_rekey: AtomicBool::new(false),
+                data_channel_events_tx: Mutex::new(HashMap::new()),
+                data_channels: Mutex::new(HashMap::new()),
+                track_remote_events_tx: Mutex::new(HashMap::new()),
+                rtp_transceivers: Mutex::new(HashMap::new()),
+                handler,
+                driver_event_tx,
+            }),
+            driver_handle: Mutex::new(None),
+        };
+
+        let stun_gatherer =
+            RTCStunGatherer::new(local_addrs.clone(), ice_servers.clone(), ice_gather_policy);
+        let turn_relayer = RTCTurnRelayer::new(local_addrs, ice_servers, ice_gather_policy);
+        let mut driver = PeerConnectionDriver::new(
+            peer_connection.inner.clone(),
+            stun_gatherer,
+            turn_relayer,
+            async_udp_sockets,
+            async_mdns_socket,
+        )
+        .await?;
+        let driver_handle = runtime.spawn(Box::pin(async move {
+            if let Err(e) = driver.event_loop(driver_event_rx).await {
+                error!("I/O error: {}", e);
+            }
+        }));
+        *peer_connection.driver_handle.lock().await = Some(driver_handle);
+
+        Ok(peer_connection)
+    }
+}
+
+#[async_trait::async_trait]
+impl<I> PeerConnection for PeerConnectionImpl<I>
+where
+    I: Interceptor + 'static,
+{
+    fn with_authorized_payload(&self, effect: &mut dyn FnMut()) -> Result<()> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        let generation = self.inner.security.generation()?;
+        self.inner.security.with_authorized_generation(generation, effect)
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.authority_paused.store(true, Ordering::Release);
+        self.inner.pending_rekey.store(false, Ordering::Release);
+        self.inner.security.shutdown();
+        let _ = self.inner.driver_event_tx.try_send(PeerConnectionDriverEvent::Close);
+        {
+            let mut driver_handle = self.driver_handle.lock().await;
+            if let Some(driver_handle) = driver_handle.take() { driver_handle.abort(); }
+        }
+        {
+            let mut core = self.inner.core.lock().await;
+            let result = core.close();
+            self.inner.retire_data_channels().await;
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn rekey(&self, authenticator: Arc<PeerAuthenticator>, plan: MediaProtectionPlan) -> Result<()> {
+        let mut authority = self.inner.peer_authenticator.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        let previous = authority.expected();
+        let next = authenticator.expected();
+        let same_local_identity = match authenticator.local_role() {
+            PeerRole::Client => next.client == previous.client,
+            PeerRole::Server => next.server == previous.server,
+        };
+        if authenticator.local_role() != authority.local_role() || !same_local_identity
+            || next.tenant != previous.tenant || next.audience != previous.audience
+            || next.payload_epoch <= previous.payload_epoch || next.trust_epoch < previous.trust_epoch
+            || plan.digest() != next.media_manifest_sha512
+        {
+            return Err(Error::Other("replacement peer authority does not advance this connection's context".to_owned()));
+        }
+        let mut core = self.inner.core.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        // The same gate is held across each actual network write. Advancing
+        // this epoch cannot race a writer carrying the previous authority.
+        self.inner.security.prepare_rekey(plan, authenticator.local_role() == PeerRole::Client,
+            next.payload_epoch, next.trust_epoch)?;
+        self.inner.authority_paused.store(true, Ordering::Release);
+        self.inner.pending_rekey.store(false, Ordering::Release);
+        self.inner.retire_data_channels().await;
+        core.suspend_dtls_for_rekey()?;
+        *authority = authenticator.clone();
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        core.restart_dtls_with_peer_authenticator(Arc::new(EngineAuthenticator::new(
+            authenticator, self.inner.security.clone(),
+        )?))?;
+        // The driver delivers native old-channel close events before allowing
+        // any ID to be reused or writing the new handshake's first datagram.
+        self.inner.pending_rekey.store(true, Ordering::Release);
+        drop(core);
+        drop(authority);
+        // A full queue already wakes the driver; no owner Stop waits behind
+        // application messages to deliver this notification.
+        let _ = self.inner.driver_event_tx.try_send(PeerConnectionDriverEvent::WriteNotify);
+        Ok(())
+    }
+
+    async fn create_offer(
+        &self,
+        options: Option<RTCOfferOptions>,
+    ) -> Result<RTCSessionDescription> {
+        let mut core = self.inner.core.lock().await;
+        core.create_offer(options)
+    }
+
+    async fn create_answer(
+        &self,
+        options: Option<RTCAnswerOptions>,
+    ) -> Result<RTCSessionDescription> {
+        let mut core = self.inner.core.lock().await;
+        core.create_answer(options)
+    }
+
+    async fn set_local_description(&self, desc: RTCSessionDescription) -> Result<()> {
+        {
+            let mut core = self.inner.core.lock().await;
+            core.set_local_description(desc)?;
+        }
+
+        // Wake the driver with MessageInner::IceGathering. Without this
+        // notify the driver would sleep until its previous (possibly 1-day default)
+        // timer expired and never send STUN binding requests.
+        self.inner
+            .driver_event_tx
+            .send(PeerConnectionDriverEvent::IceGathering)
+            .await
+            .map_err(|e| Error::Other(format!("{:?}", e)))
+    }
+
+    async fn local_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.local_description()
+    }
+
+    async fn current_local_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.current_local_description()
+    }
+
+    async fn pending_local_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.pending_local_description()
+    }
+
+    async fn can_trickle_ice_candidates(&self) -> Option<bool> {
+        let core = self.inner.core.lock().await;
+        core.can_trickle_ice_candidates()
+    }
+
+    async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()> {
+        {
+            let mut core = self.inner.core.lock().await;
+            core.set_remote_description(desc)?;
+        }
+        // Wake the driver so it re-polls its timeout. When both local and remote
+        // descriptions are set, set_remote_description triggers start_transports
+        // internally, which arms the ICE connectivity-check timer. Without this
+        // notify the driver would sleep until its previous (possibly 1-day default)
+        // timer expired and never send the initial STUN binding requests.
+        self.inner
+            .driver_event_tx
+            .send(PeerConnectionDriverEvent::WriteNotify)
+            .await
+            .map_err(|e| Error::Other(format!("{:?}", e)))
+    }
+
+    async fn remote_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.remote_description().cloned()
+    }
+
+    async fn current_remote_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.current_remote_description().cloned()
+    }
+
+    async fn pending_remote_description(&self) -> Option<RTCSessionDescription> {
+        let core = self.inner.core.lock().await;
+        core.pending_remote_description().cloned()
+    }
+
+    async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
+        let mut core = self.inner.core.lock().await;
+        core.add_remote_candidate(candidate)?;
+        Ok(())
+    }
+
+    async fn restart_ice(&self) -> Result<()> {
+        {
+            let mut core = self.inner.core.lock().await;
+            core.restart_ice();
+        }
+
+        self.inner
+            .driver_event_tx
+            .send(PeerConnectionDriverEvent::IceGathering)
+            .await
+            .map_err(|e| Error::Other(format!("{:?}", e)))
+    }
+
+    async fn get_configuration(&self) -> RTCConfiguration {
+        let core = self.inner.core.lock().await;
+        core.get_configuration().clone()
+    }
+
+    async fn set_configuration(&self, configuration: RTCConfiguration) -> Result<()> {
+        let authority = self.inner.peer_authenticator.lock().await;
+        authority.check().map_err(crate::security::engine::authority_error)?;
+        if self.inner.stopped.load(Ordering::Acquire) { return Err(Error::Other("peer connection is stopped".to_owned())); }
+        let mut core = self.inner.core.lock().await;
+        core.set_configuration(configuration)
+    }
+
+    async fn create_data_channel(
+        &self,
+        label: &str,
+        options: Option<RTCDataChannelInit>,
+    ) -> Result<Arc<dyn DataChannel>> {
+        let authority = self.inner.peer_authenticator.lock().await;
+        authority.check().map_err(crate::security::engine::authority_error)?;
+        if self.inner.stopped.load(Ordering::Acquire) || self.inner.authority_paused.load(Ordering::Acquire) {
+            return Err(Error::Other("peer authority is suspended".to_owned()));
+        }
+        // Create the data channel via the core
+        let channel_id = {
+            let mut core = self.inner.core.lock().await;
+            let rtc_dc = core.create_data_channel(label, options)?;
+            rtc_dc.id()
+        };
+
+        let (evt_tx, evt_rx) = channel(DATA_CHANNEL_EVENT_CHANNEL_CAPACITY);
+        {
+            let mut data_channels = self.inner.data_channel_events_tx.lock().await;
+            data_channels.insert(channel_id, evt_tx);
+        }
+
+        let channel: Arc<dyn DataChannel> = Arc::new(DataChannelImpl::new(
+            channel_id,
+            self.inner.clone(),
+            evt_rx,
+        ));
+        self.inner.data_channels.lock().await.insert(channel_id, Arc::downgrade(&channel));
+        Ok(channel)
+    }
+
+    /// Get the list of rtp sender
+    async fn get_senders(&self) -> Vec<Arc<dyn RtpSender>> {
+        let mut rtp_senders = vec![];
+        for rtp_transceiver in self.get_transceivers().await {
+            if let Ok(sender) = rtp_transceiver.sender().await
+                && let Some(rtp_sender) = sender
+            {
+                rtp_senders.push(rtp_sender);
+            }
+        }
+        rtp_senders
+    }
+
+    /// Get the list of rtp receiver
+    async fn get_receivers(&self) -> Vec<Arc<dyn RtpReceiver>> {
+        let mut rtp_receivers = vec![];
+        for rtp_transceiver in self.get_transceivers().await {
+            if let Ok(receiver) = rtp_transceiver.receiver().await
+                && let Some(rtp_receiver) = receiver
+            {
+                rtp_receivers.push(rtp_receiver);
+            }
+        }
+        rtp_receivers
+    }
+
+    /// Get the list of rtp transceiver
+    async fn get_transceivers(&self) -> Vec<Arc<dyn RtpTransceiver>> {
+        let current_transceiver_ids: HashSet<RTCRtpTransceiverId> = {
+            let core = self.inner.core.lock().await;
+            core.get_transceivers().collect::<HashSet<_>>()
+        };
+
+        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        // only keep rtp_transceiver in current_transceiver_ids
+        rtp_transceivers.retain(|id, _| current_transceiver_ids.contains(id));
+        for id in current_transceiver_ids {
+            rtp_transceivers
+                .entry(id)
+                .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
+        }
+
+        rtp_transceivers
+            .values()
+            .cloned()
+            .map(|t| t as Arc<dyn RtpTransceiver>)
+            .collect()
+    }
+
+    /// Add a Track to the PeerConnection
+    async fn add_track(&self, track: Arc<dyn TrackLocal>) -> Result<Arc<dyn RtpSender>> {
+        let metadata = track.track().await;
+        self.inner.security.validate_local_track(&metadata)?;
+        let id: RTCRtpTransceiverId = {
+            let mut core = self.inner.core.lock().await;
+            core.add_track(metadata)?.into()
+        };
+
+        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        rtp_transceivers
+            .entry(id)
+            .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
+
+        let rtp_transceiver = rtp_transceivers
+            .get(&id)
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+
+        let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+            id.into(),
+            Arc::clone(&self.inner),
+            track,
+        ));
+        rtp_transceiver.set_sender(Some(Arc::clone(&sender))).await;
+
+        Ok(sender)
+    }
+
+    /// Remove a Track from the PeerConnection
+    async fn remove_track(&self, sender: &Arc<dyn RtpSender>) -> Result<()> {
+        {
+            let mut core = self.inner.core.lock().await;
+            core.remove_track(sender.id())?;
+        }
+
+        let rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let rtp_transceiver = rtp_transceivers
+            .get(&sender.id().into())
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+        rtp_transceiver.set_sender(None).await;
+
+        Ok(())
+    }
+
+    /// Create a new RtpTransceiver(SendRecv or SendOnly) and add it to the set of transceivers
+    async fn add_transceiver_from_track(
+        &self,
+        track: Arc<dyn TrackLocal>,
+        init: Option<RTCRtpTransceiverInit>,
+    ) -> Result<Arc<dyn RtpTransceiver>> {
+        let metadata = track.track().await;
+        self.inner.security.validate_local_track(&metadata)?;
+        let id: RTCRtpTransceiverId = {
+            let mut core = self.inner.core.lock().await;
+            core.add_transceiver_from_track(metadata, init)?
+        };
+
+        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        rtp_transceivers
+            .entry(id)
+            .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
+
+        let rtp_transceiver = rtp_transceivers
+            .get(&id)
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+
+        let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+            id.into(),
+            Arc::clone(&self.inner),
+            track,
+        ));
+        rtp_transceiver.set_sender(Some(sender)).await;
+
+        Ok(rtp_transceiver.clone() as Arc<dyn RtpTransceiver>)
+    }
+
+    /// Create a new RtpTransceiver and adds it to the set of transceivers
+    async fn add_transceiver_from_kind(
+        &self,
+        kind: RtpCodecKind,
+        init: Option<RTCRtpTransceiverInit>,
+    ) -> Result<Arc<dyn RtpTransceiver>> {
+        let (id, track) = {
+            let mut core = self.inner.core.lock().await;
+            let id = core.add_transceiver_from_kind(kind, init)?;
+            (
+                id,
+                core.rtp_sender(id.into())
+                    .map(|sender| sender.track().clone()),
+            )
+        };
+
+        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        rtp_transceivers
+            .entry(id)
+            .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
+
+        let rtp_transceiver = rtp_transceivers
+            .get(&id)
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+
+        if let Some(track) = track {
+            let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+                id.into(),
+                Arc::clone(&self.inner),
+                Arc::new(TrackLocalStaticRTP::new(track)),
+            ));
+            rtp_transceiver.set_sender(Some(sender)).await;
+        }
+
+        Ok(rtp_transceiver.clone() as Arc<dyn RtpTransceiver>)
+    }
+
+    /// Get a snapshot of accumulated statistics.
+    async fn get_stats(&self, now: Instant, selector: StatsSelector) -> RTCStatsReport {
+        let mut core = self.inner.core.lock().await;
+        core.get_stats(now, selector)
+    }
+}
+

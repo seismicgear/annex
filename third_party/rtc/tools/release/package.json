@@ -1,0 +1,24 @@
+{
+  "name": "@seismicgear/rtc-source-release-custody",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Source release custody for the existing webrtc-rs/rtc and webrtc-rs/webrtc dependency forks.",
+  "engines": {
+    "node": ">=24.23.0 <25 || >=26.14.0 <27"
+  },
+  "scripts": {
+    "build": "node build-verifier.mjs",
+    "release": "node cli.mjs",
+    "prepare:runtime": "node vendor/constellation-sdk/scripts/prepare-sdk-runtime.mjs"
+  },
+  "dependencies": {
+    "@kuykendall/constellation-protocol": "file:vendor/constellation-sdk/packages/protocol",
+    "@noble/curves": "2.4.0",
+    "@noble/post-quantum": "0.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "typescript": "5.7.3"
+  }
+}

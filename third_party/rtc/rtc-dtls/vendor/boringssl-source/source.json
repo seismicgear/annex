@@ -1,0 +1,71 @@
+{
+  "repository": "google/boringssl",
+  "revision": "9c0e2c3d9b4a4ba34906f49a611514e32a2a422b",
+  "archiveSha256": "57951d43dec3d3bf77ebb6bffbc32e911c0bb6b044f7394a6c6749dd61920ef1",
+  "archiveBytes": 75433454,
+  "archiveRoot": "boringssl-9c0e2c3d9b4a4ba34906f49a611514e32a2a422b",
+  "expandedBytes": 247251314,
+  "schema": "ki.rtc.native-source-archive.v1",
+  "parts": [
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-0",
+      "bytes": 8000001,
+      "sha256": "a862874d8054c984cb38ff2f79435d770d85fea17d2cead8f178d06008fcb2b7",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-1",
+      "bytes": 8000001,
+      "sha256": "c66a3db052382e22dc39e94ba9e5791009d7b2838e66124a8a778650698a1179",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-2",
+      "bytes": 8000001,
+      "sha256": "42c1711156f778424098bec94a08e9fee5cd20822ee989aaaa5fedbac2cc788e",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-3",
+      "bytes": 8000001,
+      "sha256": "93100563cffb90b2df033c134928144589d6bff729872b3196d93d567211b3f3",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-4",
+      "bytes": 8000001,
+      "sha256": "1a84f0d2d9f6079cedafa9f93e4bb02a31ccda65fe7b0adb7b6e3be538572b48",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-5",
+      "bytes": 8000001,
+      "sha256": "db92b0ddbac11869f8c159cb6c80f32ab748132dfcf9987d0fa4cabd85301989",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-6",
+      "bytes": 8000001,
+      "sha256": "43b83744e3401d1f2c55e168c207980ec6500a347202247f7bd231f485ae1521",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-7",
+      "bytes": 8000001,
+      "sha256": "e1b9fa7bd9b79fc544fc9184d6a5d4971a8eb7b9726cf8abee542006b650302a",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-8",
+      "bytes": 8000001,
+      "sha256": "a8a31866cd4d79b9160365948cc88b8a31ce0a659cd46c0a9c5e562c536beea1",
+      "mode": "100644"
+    },
+    {
+      "path": "third_party/rtc/rtc-dtls/vendor/boringssl-source/source.tar.gz.part-9",
+      "bytes": 3433445,
+      "sha256": "c7e79da3a9a29ff4fab883d5550ead52318f3d324eec8d55471085b6719fa647",
+      "mode": "100644"
+    }
+  ]
+}

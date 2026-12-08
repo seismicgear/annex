@@ -1,0 +1,10 @@
+{
+  "schema": "ki.sdk.provider-source.v1",
+  "repository": "seismicgear/forge",
+  "commit": "eb6d6c8dde31749461ee7bf29b4f1348fec73752",
+  "tree": "852de0837b5a13711a8ac34a68498de0ccbaeb97",
+  "path": "scripts/prepare-runtime-crypto.mjs",
+  "gitBlob": "1784344996105977fc6f7f5c6dd952c7bc163668",
+  "sha256": "0e2f7cb163b7268d58f58b2c8a74d7694b2cc0b8bdef526acc73ef9df5db43de",
+  "bytes": 17261
+}

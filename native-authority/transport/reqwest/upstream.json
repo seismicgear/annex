@@ -1,0 +1,8 @@
+{
+  "schema": "ki.native-source-overlay.v1",
+  "package": "reqwest",
+  "version": "0.12.28",
+  "repository": "https://github.com/seanmonstar/reqwest",
+  "registryArchiveSha256": "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147",
+  "originalVendorTree": "4b9f9fec5dfce227a7c3c18dfa439760eaec1cd6"
+}

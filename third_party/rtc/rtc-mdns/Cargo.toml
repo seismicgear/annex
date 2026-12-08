@@ -1,0 +1,38 @@
+[package]
+name = "rtc-mdns"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+description = "RTC mDNS in Rust (sans-I/O)"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/rtc-mdns"
+homepage = "https://webrtc.rs"
+repository = "https://github.com/webrtc-rs/rtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[dependencies]
+shared = { version = "0.20.0-beta.2", path = "../rtc-shared", package = "rtc-shared", default-features = false, features = ["ifaces"] }
+sansio = "1"
+
+bytes = "1.11.0"
+log = "0.4.29"
+socket2 = { version = "0.5", features = ["all"] }
+
+[dev-dependencies]
+env_logger = "0.11.8"
+tokio = { version = "1.49.0", features = ["full"] }
+clap = { version = "4.5.54", features = ["derive"] }
+chrono = "0.4.43"
+
+[[example]]
+name = "mdns_query"
+path = "examples/mdns_query.rs"
+
+[[example]]
+name = "mdns_server"
+path = "examples/mdns_server.rs"
+
+[[example]]
+name = "mdns_server_query"
+path = "examples/mdns_server_query.rs"

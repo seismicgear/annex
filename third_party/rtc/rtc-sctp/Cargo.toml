@@ -1,0 +1,31 @@
+[package]
+name = "rtc-sctp"
+version = "0.20.0-beta.2"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+edition = "2024"
+description = "RTC SCTP in Rust"
+license = "MIT/Apache-2.0"
+documentation = "https://docs.rs/rtc-sctp"
+homepage = "https://webrtc.rs"
+repository = "https://github.com/webrtc-rs/rtc"
+keywords = ["sansio", "networking", "protocols"]
+categories = ["network-programming"]
+
+[dependencies]
+shared = { version = "0.20.0-beta.2", path = "../rtc-shared", package = "rtc-shared", default-features = false, features = [] }
+
+bytes = "1.11.0"
+rand = "0.9.2"
+thiserror = "2.0.17"
+slab = "0.4.9"
+log = "0.4.29"
+crc = "3.2.1"
+
+[dev-dependencies]
+assert_matches = "1.5.0"
+lazy_static = "1.4.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(fuzzing)'
+] }

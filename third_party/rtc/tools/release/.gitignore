@@ -1,0 +1,4 @@
+node_modules/
+vendor/constellation-sdk/packages/protocol/dist/
+vendor/constellation-sdk-build.json
+*.sqlite*
