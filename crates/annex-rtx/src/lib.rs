@@ -29,6 +29,7 @@
 //! Agents may have redacted topics in their capability contracts. Bundles
 //! whose `domain_tags` overlap with redacted topics are blocked from transfer.
 
+pub mod author;
 pub mod contract;
 pub mod error;
 pub mod types;
