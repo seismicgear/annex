@@ -10,16 +10,24 @@ import subprocess
 import zipfile
 from verified_release_build import verify_build_scope
 
+_script_directory = Path(__file__).resolve().parent
+_node = os.environ["ANNEX_ADMITTED_NODE"]
+assert Path(_node).is_absolute()
+_work = Path(os.environ["ANNEX_RELEASE_WORK_ROOT"])
+assert _work.is_absolute() and _work.resolve(strict=True) == _work
+assert _script_directory.parent not in (_work, *_work.parents)
+os.chdir(_work)
+
 repo = os.environ['GITHUB_REPOSITORY']
 source = os.environ['SUBJECT_COMMIT']
 run_id = os.environ['BUILD_RUN']
 assert repo == 'seismicgear/annex'
 assert re.fullmatch(r'[a-f0-9]{40}', source)
 assert re.fullmatch(r'[1-9][0-9]*', run_id)
-assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd='subject', text=True).strip() == source
+assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=os.environ['ANNEX_RELEASE_SUBJECT_CHECKOUT'], text=True).strip() == source
 
 def api(endpoint):
-    return json.loads(subprocess.check_output(['gh', 'api', endpoint]))
+    return json.loads(subprocess.check_output([_node, str(_script_directory / 'github-release-api.mjs'), 'json', endpoint], timeout=180))
 
 
 base = f'repos/{repo}'
@@ -34,8 +42,8 @@ artifacts = [row for row in inventory['artifacts']
              if not row['name'].endswith('.dockerbuild')
              and row['name'] not in ('verified-release-assembly', 'release-draft-upload')]
 assert len({row['name'] for row in artifacts}) == len(artifacts)
-root = Path('subject/artifacts')
-root.mkdir(exist_ok=False)
+root = _work / 'artifacts'
+root.mkdir(mode=0o700, exist_ok=False)
 recorded = []
 for artifact in artifacts:
     assert re.fullmatch(r'[A-Za-z0-9_.-]+', artifact['name']) and artifact['name'] not in ('.', '..')
@@ -43,8 +51,8 @@ for artifact in artifacts:
     assert artifact['workflow_run']['head_sha'] == source and str(artifact['workflow_run']['id']) == run_id
     assert re.fullmatch(r'sha256:[a-f0-9]{64}', artifact['digest'])
     archive = root / f"{artifact['id']}.zip"
-    with archive.open('xb') as output:
-        subprocess.run(['gh', 'api', f"{base}/actions/artifacts/{artifact['id']}/zip"], stdout=output, check=True)
+    subprocess.run([_node, str(_script_directory / 'github-release-api.mjs'), 'artifact', str(artifact['id']),
+        str(archive), artifact['digest'], str(artifact['size_in_bytes'])], check=True, timeout=1320)
     with archive.open('rb') as stream:
         assert 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest() == artifact['digest']
     assert archive.stat().st_size == artifact['size_in_bytes']

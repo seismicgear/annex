@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { NodeAuthorityCustody, approveNodeAuthorityIssuerComponent, createNodeAuthorityUnlock, importNodeAuthorityRootKey } from '@kuykendall/constellation-protocol/authority-node';
+import { NodeAuthorityCustody, approveNodeAuthorityIssuerComponent, createNodeAuthorityUnlock, importNodeAuthorityRootKey } from './authority-sdk.mjs';
 import { MAX_MANIFEST_BYTES, readCanonical, refuse } from './files.mjs';
 import { sourceScope } from './source.mjs';
 

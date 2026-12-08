@@ -197,10 +197,15 @@ fi
 # A gate nothing invokes is decoration. The old script proved the script
 # refuses and never checked that a release runs it.
 if [ -f "${WORKFLOW}" ]; then
-  if grep -q 'verify-artifacts.js --all' "${WORKFLOW}"; then
-    ok "release-desktop.yml runs verify-artifacts.js --all"
+  calls=$(grep -c 'node scripts/verify-client-verifier.mjs' "${WORKFLOW}" || true)
+  if [ "${calls}" -eq 3 ] &&
+     grep -q 'buildMembershipProof' "${ROOT_DIR}/scripts/verify-client-verifier.mjs" &&
+     grep -q 'buildBrowserDtls' "${ROOT_DIR}/scripts/verify-client-verifier.mjs" &&
+     grep -q 'buildBrowserMedia' "${ROOT_DIR}/scripts/verify-client-verifier.mjs" &&
+     grep -q 'prepare-release-inputs.py' "${WORKFLOW}"; then
+    ok "all three desktop jobs build the admitted membership, native DTLS and media providers"
   else
-    bad "release-desktop.yml does not run 'verify-artifacts.js --all' — a release would gate one circuit, not all of them"
+    bad "release desktop jobs are missing an admitted current provider producer"
   fi
   # Comments are stripped first. A line WARNING against the bypass is the
   # opposite of a line setting it, and a guard that cannot tell them apart

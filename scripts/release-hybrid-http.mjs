@@ -13,7 +13,9 @@ import {
   protectCreatedSdkRuntimePath,
 } from '../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
-const MAX_DOWNLOAD = 2 * 1024 * 1024 * 1024;
+// Combined authenticated Actions assemblies retain their original 6 GiB bound.
+// Individual callers still select their smaller artifact/provider limits.
+const MAX_DOWNLOAD = 8 * 1024 * 1024 * 1024;
 const MAX_BODY = 52 * 1024 * 1024;
 const HASH = /^[0-9a-f]{64}$/;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -327,5 +329,89 @@ export async function downloadHybrid(value,{destination,expectedSha256,maximumBy
     if(fd!==undefined)fs.closeSync(fd);
     fs.rmSync(temporary,{force:true});
     if(accepted)syncDirectory(path.dirname(destination));
+  }
+}
+
+/** Stream one already measured release file. The descriptor and admitted
+ * socket remain current through every actual read/write and final reply. */
+export async function uploadHybrid(value,{file,expectedSha256,expectedBytes,...options}) {
+  const url=endpoint(value);
+  if(url.protocol!=='https:'||!HASH.test(expectedSha256)||!Number.isSafeInteger(expectedBytes)
+    ||expectedBytes<1||expectedBytes>2*1024**3||options.body!==undefined)fail('ANNEX_HYBRID_UPLOAD_INPUT');
+  const input=held(file,2*1024**3,expectedSha256);
+  let socket,agent,request,timer,aborted;
+  try{
+    if(Number(input.stat.size)!==expectedBytes)fail('ANNEX_HYBRID_UPLOAD_SIZE');
+    const headers=new Headers(options.headers);
+    for(const name of ['host','connection','proxy-authorization','transfer-encoding','upgrade','expect'])
+      if(headers.has(name))fail('ANNEX_HYBRID_HEADER');
+    if(headers.has('content-length')&&headers.get('content-length')!==String(expectedBytes))fail('ANNEX_HYBRID_UPLOAD_SIZE');
+    headers.set('content-length',String(expectedBytes));headers.set('accept-encoding','identity');headers.set('connection','close');
+    socket=await connectHybridTls(url,options);input.check();
+    agent=new http.Agent({keepAlive:false,maxSockets:1});let assigned=false;
+    agent.createConnection=(_selection,done)=>{
+      if(assigned){done(new Error('ANNEX_HYBRID_CONNECTION_REUSE'));return;}
+      assigned=true;try{input.check();socket.assertCurrent();done(null,socket);}catch(error){done(error);}
+    };
+    return await new Promise((resolve,reject)=>{
+      let completed=false,bodyComplete=false,reply;
+      const finish=error=>{
+        if(completed)return;
+        if(!error&&(!bodyComplete||!reply))return;
+        completed=true;
+        if(error){request?.destroy(error);reject(error);}else resolve(reply);
+      };
+      request=http.request({protocol:'http:',hostname:url.hostname,port:Number(url.port||443),
+        method:options.method??'POST',path:url.pathname+url.search,
+        headers:{...Object.fromEntries(headers),host:url.host},agent,maxHeaderSize:32768},response=>{
+        const chunks=[];let count=0;
+        try{
+          input.check();socket.assertCurrent();
+          if(response.statusCode>=300&&response.statusCode<400)fail('ANNEX_HYBRID_REDIRECT');
+          if(response.headers['content-encoding']&&response.headers['content-encoding']!=='identity')fail('ANNEX_HYBRID_CONTENT_ENCODING');
+          const length=response.headers['content-length'];
+          if(length!==undefined&&(!/^(0|[1-9][0-9]*)$/.test(length)||Number(length)>8*1024*1024))fail('ANNEX_HYBRID_RESPONSE_SIZE');
+          response.on('data',bytes=>{try{
+            input.check();socket.assertCurrent();count+=bytes.length;
+            if(count>8*1024*1024)fail('ANNEX_HYBRID_RESPONSE_SIZE');chunks.push(Buffer.from(bytes));
+          }catch(error){finish(error);}});
+          response.once('error',finish);
+          response.once('end',()=>{try{
+            input.check();socket.assertCurrent();
+            if(length!==undefined&&count!==Number(length))fail('ANNEX_HYBRID_RESPONSE_TRUNCATED');
+            const resultHeaders=new Headers();
+            for(let at=0;at<response.rawHeaders.length;at+=2)resultHeaders.append(response.rawHeaders[at],response.rawHeaders[at+1]);
+            reply=new Response([204,205,304].includes(response.statusCode)?null:Buffer.concat(chunks,count),
+              {status:response.statusCode,headers:resultHeaders});finish();
+          }catch(error){finish(error);}});
+        }catch(error){finish(error);}
+      });
+      request.once('error',finish);
+      timer=setTimeout(()=>finish(new Error('ANNEX_HYBRID_TIMEOUT')),options.timeoutMs??900000);
+      aborted=()=>finish(new Error('ANNEX_HYBRID_CANCELLED'));
+      options.signal?.addEventListener('abort',aborted,{once:true});
+      if(options.signal?.aborted){aborted();return;}
+      void(async()=>{
+        const buffer=Buffer.alloc(65536);let offset=0;const digest=createHash('sha256');
+        try{
+          while(offset<expectedBytes){
+            if(completed)throw new Error('ANNEX_HYBRID_CANCELLED');
+            input.check();socket.assertCurrent();
+            const count=fs.readSync(input.fd,buffer,0,Math.min(buffer.length,expectedBytes-offset),offset);
+            if(!count)fail('ANNEX_HYBRID_UPLOAD_CHANGED');
+            const chunk=Buffer.from(buffer.subarray(0,count));digest.update(chunk);offset+=count;
+            input.check();socket.assertCurrent();
+            await new Promise((done,failed)=>request.write(chunk,error=>{chunk.fill(0);error?failed(error):done();}));
+          }
+          input.check();socket.assertCurrent();
+          if(digest.digest('hex')!==expectedSha256)fail('ANNEX_HYBRID_UPLOAD_CHANGED');
+          request.end();bodyComplete=true;finish();
+        }catch(error){finish(error);}
+        finally{buffer.fill(0);}
+      })();
+    });
+  }finally{
+    clearTimeout(timer);if(aborted)options.signal?.removeEventListener('abort',aborted);
+    request?.destroy();agent?.destroy();socket?.destroy();fs.closeSync(input.fd);
   }
 }

@@ -3,15 +3,17 @@ use annex_federation::{
     direct_peer::{self, ChannelHandler, Peer},
     host_tunnel_crypto::{Cipher, Packet},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use annex_federation::host_custody::HostIdentity;
+use crate::host_bridge::HostBridge;
+use annex_pq::transport::connect_wss_guarded;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex, Semaphore};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-type IntroductionAnswer = (String, Result<(Arc<Peer>, Packet), String>);
+type IntroductionAnswer = (String, Result<(Arc<Peer>, Vec<Packet>), String>);
 
 async fn introduction_json<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
@@ -51,9 +53,9 @@ where
 
 pub(crate) async fn run(
     socket_url: String,
-    local: String,
+    bridge: HostBridge,
     expected: String,
-    key: SigningKey,
+    key: Arc<HostIdentity>,
     status: watch::Sender<bool>,
     stop: CancellationToken,
     renew_after: Duration,
@@ -62,9 +64,10 @@ pub(crate) async fn run(
     let channels = Arc::new(Semaphore::new(128));
     let mut backoff = 1;
     while !stop.is_cancelled() {
+        if key.with_current(||Ok(())).is_err(){stop.cancel();break;}
         peers.lock().await.retain(|peer| peer.alive());
         let host = Registration {
-            local: &local,
+            bridge: &bridge,
             expected: &expected,
             key: &key,
             status: &status,
@@ -83,6 +86,7 @@ pub(crate) async fn run(
         tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(backoff)) => {} }
         backoff = (backoff * 2).min(30);
     }
+    key.stop();
     let _ = status.send(false);
     for peer in peers.lock().await.drain(..) {
         peer.close().await;
@@ -90,9 +94,9 @@ pub(crate) async fn run(
 }
 
 struct Registration<'a> {
-    local: &'a str,
+    bridge: &'a HostBridge,
     expected: &'a str,
-    key: &'a SigningKey,
+    key: &'a Arc<HostIdentity>,
     status: &'a watch::Sender<bool>,
     stop: &'a CancellationToken,
     peers: Arc<Mutex<Vec<Arc<Peer>>>>,
@@ -100,7 +104,7 @@ struct Registration<'a> {
 }
 impl Registration<'_> {
     async fn listen(&self, url: &str) -> Result<(), String> {
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(url))
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), connect_wss_guarded(url,Arc::new(self.key.gate())))
             .await
             .map_err(|_| "Introduction connection timed out")?
             .map_err(|e| e.to_string())?;
@@ -112,33 +116,35 @@ impl Registration<'_> {
             .as_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
             .ok_or("Invalid challenge")?;
-        let signature = self
-            .key
-            .sign(format!("annex-public-host-v1:{challenge}").as_bytes());
-        socket.send(Message::Text(json!({"type":"authenticate", "publicKey":hex::encode(self.key.verifying_key().as_bytes()),
-            "signature":hex::encode(signature.to_bytes())}).to_string().into())).await.map_err(|e| e.to_string())?;
+        let registration=self.key.registration(challenge)?;
+        socket.send(Message::Text(registration.to_string().into())).await.map_err(|_|"Host registration transport ended")?;
         let ready = tokio::time::timeout(Duration::from_secs(10), introduction_json(&mut socket))
             .await
             .map_err(|_| "Introduction registration timed out")??;
-        if ready["type"] != "ready"
+        if ready["version"] != 3 || ready["type"] != "ready"
             || ready["protocol"] != direct_peer::PROTOCOL
             || ready["publicUrl"] != self.expected
         {
             return Err("The gateway does not support direct peer introduction".into());
         }
         let _ = self.status.send(true);
-        let mut pending: HashMap<String, (Cipher, tokio::time::Instant)> = HashMap::new();
+        let mut pending: HashMap<String, (Cipher, tokio::time::Instant,usize)> = HashMap::new();
         let mut answers: tokio::task::JoinSet<IntroductionAnswer> = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => break,
                 answer = answers.join_next(), if !answers.is_empty() => {
                     if let Some(Ok((id, result))) = answer {
-                        let frame = match result {
-                            Ok((peer, packet)) => { self.peers.lock().await.push(peer); json!({"type":"peer_answer", "id":id, "sequence":packet.sequence, "data":packet.data}) },
-                            Err(_) => json!({"type":"peer_error", "id":id}),
-                        };
-                        socket.send(Message::Text(frame.to_string().into())).await.map_err(|e| e.to_string())?;
+                        match result{
+                            Ok((peer,packets))=>{
+                                self.peers.lock().await.push(peer);
+                                for packet in packets{
+                                    socket.send(Message::Text(json!({"type":"peer_answer","id":id,"sequence":packet.sequence,"data":packet.data}).to_string().into()))
+                                        .await.map_err(|_|"Host introduction ended")?;
+                                }
+                            }
+                            Err(_)=>socket.send(Message::Text(json!({"type":"peer_error","id":id}).to_string().into())).await.map_err(|_|"Host introduction ended")?,
+                        }
                     }
                 },
                 incoming = socket.next() => {
@@ -149,7 +155,7 @@ impl Registration<'_> {
                     if !message.is_text() || message.len() > 64 * 1024 { return Err("Invalid introduction packet".into()); }
                     let frame: Value = serde_json::from_slice(&message.into_data()).map_err(|_| "Invalid introduction packet")?;
                     let id = frame["id"].as_str().filter(|s| s.len() == 36 && uuid::Uuid::parse_str(s).is_ok()).ok_or("Invalid introduction address")?.to_string();
-                    pending.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(25));
+                    pending.retain(|_, (_, since,_)| since.elapsed() < Duration::from_secs(25));
                     self.peers.lock().await.retain(|peer| peer.alive());
                     match frame["type"].as_str() {
                         Some("tunnel_open") => {
@@ -160,31 +166,38 @@ impl Registration<'_> {
                             let Ok((cipher, hello)) = accepted else {
                                 socket.send(Message::Text(json!({"type":"peer_error", "id":id}).to_string().into())).await.map_err(|e| e.to_string())?; continue;
                             };
-                            pending.insert(id.clone(), (cipher, tokio::time::Instant::now()));
+                            pending.insert(id.clone(), (cipher, tokio::time::Instant::now(),0));
                             socket.send(Message::Text(json!({"type":"tunnel_hello", "id":id, "hello":hello}).to_string().into())).await.map_err(|e| e.to_string())?;
                         },
                         Some("peer_offer") => {
-                            let Some((mut cipher, _)) = pending.remove(&id) else { continue; };
-                            let offer = serde_json::from_value::<Packet>(frame).map_err(|_| "Invalid direct offer".to_string())
-                                .and_then(|packet| cipher.open(&packet)).and_then(|value| value.ok_or("Incomplete direct offer".into()));
-                            let Ok(offer) = offer else {
-                                socket.send(Message::Text(json!({"type":"peer_error", "id":id}).to_string().into())).await.map_err(|e| e.to_string())?; continue;
+                            let Some((cipher,_,count))=pending.get_mut(&id)else{continue;};
+                            *count+=1;
+                            let offer=if *count>2{Err("Direct offer exceeds its bound".into())}else{
+                                serde_json::from_value::<Packet>(frame).map_err(|_|"Invalid direct offer".to_string()).and_then(|packet|cipher.open(&packet))
                             };
-                            let local = self.local.to_owned(); let key = self.key.clone(); let stop = self.stop.clone();
+                            let offer=match offer{
+                                Ok(None)=>continue,
+                                Ok(Some(offer))=>offer,
+                                Err(_)=>{pending.remove(&id);socket.send(Message::Text(json!({"type":"peer_error","id":id}).to_string().into())).await.map_err(|_|"Host introduction ended")?;continue;}
+                            };
+                            if serde_json::to_vec(&offer).map_err(|_|"Invalid direct offer")?.len()>64*1024{return Err("Direct offer exceeds its bound".into());}
+                            let(mut cipher,_,_)=pending.remove(&id).ok_or("Host introduction retired")?;
+                            cipher.host_checkpoint().require_direct(annex_federation::host_custody::now()?)?;
+                            let bridge=self.bridge.clone();let key=self.key.clone();let stop=self.stop.clone();let gate=key.gate();
                             let channels = self.channels.clone();
                             let handler: ChannelHandler = Arc::new(move |channel| {
-                                let local = local.clone(); let key = key.clone(); let stop = stop.clone(); let channels = channels.clone();
+                                let bridge = bridge.clone(); let key = key.clone(); let stop = stop.clone(); let channels = channels.clone();
                                 Box::pin(async move {
                                     let Ok(_permit) = channels.try_acquire_owned() else { channel.close(); return; };
-                                    let _ = crate::public_transport::serve_direct_channel(channel, &local, &key, &stop).await;
+                                    let _ = crate::public_transport::serve_direct_channel(channel, &bridge, &key, &stop).await;
                                 })
                             });
                             answers.spawn(async move {
                                 let result = async {
-                                    let (peer, answer) = direct_peer::answer(offer, handler).await?;
+                                    let (peer, answer) = direct_peer::answer(offer, handler,gate).await?;
                                     let mut packets = cipher.seal(&answer)?;
-                                    if packets.len() != 1 { return Err("Direct answer exceeds its limit".to_string()); }
-                                    Ok((peer, packets.remove(0)))
+                                    if packets.is_empty()||packets.len()>2 { return Err("Direct answer exceeds its limit".to_string()); }
+                                    Ok((peer, packets))
                                 }.await;
                                 (id, result)
                             });

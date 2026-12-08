@@ -1,8 +1,8 @@
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { canonicalRecord } from '@kuykendall/constellation-protocol/authority';
-import { assertNodeProtectedPath } from '@kuykendall/constellation-protocol/authority-node';
+import { canonicalRecord } from './authority-sdk.mjs';
+import { assertNodeProtectedPath } from './authority-sdk.mjs';
 import { protectCreatedSdkRuntimePath } from './vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 export const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;

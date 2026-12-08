@@ -1,4 +1,4 @@
-import { requireNodeAuthorityProvider } from '@kuykendall/constellation-protocol/authority-node';
+import { requireNodeAuthorityProvider } from './authority-sdk.mjs';
 import { admitSourceRelease, recheckSourceFiles } from './source.mjs';
 import { refuse } from './files.mjs';
 

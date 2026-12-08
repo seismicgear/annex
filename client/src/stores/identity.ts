@@ -114,7 +114,7 @@ interface IdentityState {
   /** Register existing local keys with a server (requires network). */
   registerWithServer: (serverSlug: string, inviteCode?: string, serverPassword?: string) => Promise<void>;
   /** Select an existing identity by ID. */
-  selectIdentity: (id: string) => Promise<void>;
+  selectIdentity: (id: string, assertCurrent?: () => void) => Promise<void>;
   /**
    * Re-establish the API client's credentials for the identity already
    * selected, after the server target has changed.
@@ -141,6 +141,7 @@ interface IdentityState {
 let permissionsRequestGeneration = 0;
 let localKeyGeneration: Promise<void> | null = null;
 let registrationGeneration = 0;
+let identitySelectionGeneration = 0;
 
 export const useIdentityStore = create<IdentityState>((set, get) => ({
   phase: 'uninitialized',
@@ -447,26 +448,55 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
     }
   },
 
-  selectIdentity: async (id: string) => {
+  selectIdentity: async (id: string, assertCurrent?: () => void) => {
+    assertCurrent?.();
+    const generation = ++identitySelectionGeneration;
+    ++registrationGeneration;
+    ++permissionsRequestGeneration;
+    let context = getCredentialContext();
+    const check = () => {
+      assertCurrent?.();
+      if (generation !== identitySelectionGeneration || !isCredentialContextCurrent(context)) {
+        throw new StaleCredentialContextError('Identity selection');
+      }
+    };
+    check();
     const identity = await db.getIdentity(id);
-    if (!identity) return;
-    set({ storedIdentities: await db.listIdentities() });
-    // Clear permissions from the previous identity/server so stale
-    // capability flags are never reused across contexts.
-    if (identity.pseudonymId && (await cachedProofIsUsable(identity))) {
-      api.setSessionToken(identity.sessionToken ?? null, identity.pseudonymId ?? null);
-      api.setZkProofPayload(identity.zkProofPayload ?? null);
-      set({ identity, phase: 'ready', error: null, errorDetails: null, proofInFlight: false, provingStatus: 'idle', permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
-    } else if (identity.sk) {
-      // Either keys-only, or registered but with a missing/stale-root proof —
-      // re-prove via the normal register flow.
+    check();
+    if (!identity) throw new Error('The selected identity is no longer stored on this device');
+    const identities = await db.listIdentities();
+    check();
+    const usable = identity.pseudonymId ? await cachedProofIsUsable(identity) : false;
+    check();
+    if (!usable && !identity.sk) throw new Error('The selected identity has no usable local keys');
+
+    // Patch only the timestamp in the live record. A full stale identity
+    // snapshot must not replace a newer refresh, proof, or recovery write.
+    const lastUsedAt = new Date().toISOString();
+    await db.recordIdentityUse(id, lastUsedAt, check);
+    check();
+    const selected = { ...identity, lastUsedAt };
+    const storedIdentities = identities.map(value => value.id === id ? { ...value, lastUsedAt } : value);
+
+    if (usable) {
+      check();
+      api.setSessionToken(selected.sessionToken ?? null, selected.pseudonymId ?? null);
+      context = getCredentialContext();
+      check();
+      api.setZkProofPayload(selected.zkProofPayload ?? null);
+      check();
+      set({ storedIdentities, identity: selected, phase: 'ready', error: null, errorDetails: null,
+        proofInFlight: false, provingStatus: 'idle', permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
+    } else {
+      check();
       api.setSessionToken(null, null);
+      context = getCredentialContext();
+      check();
       api.setZkProofPayload(null);
-      set({ identity, phase: 'keys_ready', error: null, errorDetails: null, proofInFlight: false, provingStatus: 'idle', permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
+      check();
+      set({ storedIdentities, identity: selected, phase: 'keys_ready', error: null, errorDetails: null,
+        proofInFlight: false, provingStatus: 'idle', permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
     }
-    // Update lastUsedAt
-    identity.lastUsedAt = new Date().toISOString();
-    await db.saveIdentity(identity);
   },
 
   reassertCredentials: async () => {
@@ -587,6 +617,9 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
   },
 
   logout: () => {
+    ++identitySelectionGeneration;
+    ++registrationGeneration;
+    ++permissionsRequestGeneration;
     void zk.cancelMembershipProofGeneration();
 
     // Tear down voice state BEFORE clearing identity / session token.

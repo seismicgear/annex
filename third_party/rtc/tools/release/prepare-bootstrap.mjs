@@ -2,14 +2,14 @@ import { closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readd
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalRecord } from '@kuykendall/constellation-protocol/authority';
-import { assertNodeProtectedPath } from '@kuykendall/constellation-protocol/authority-node';
+import { canonicalRecord } from './authority-sdk.mjs';
+import { assertNodeProtectedPath } from './authority-sdk.mjs';
 import { protectCreatedSdkRuntimePath } from './vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 import { admitSourceRelease, sourceScope } from './source.mjs';
 import { contained, createPrivateDirectory, createPrivateFile, digestFile, hashPattern, readCanonical, refuse, relativePath, syncDirectory, walkFiles } from './files.mjs';
 
 const source=path.dirname(fileURLToPath(import.meta.url));
-const files=['bootstrap.cjs','bootstrap-main.mjs','build-inputs.mjs','build-verifier.mjs','cli.mjs','annex-source.mjs','custody.mjs','files.mjs','prepare-bootstrap.mjs','prepare.mjs','source.mjs','root-transition.mjs','package.json','package-lock.json'];
+const files=['authority-sdk.mjs','authority-sdk-provider.mjs','bootstrap.cjs','bootstrap-main.mjs','build-inputs.mjs','build-verifier.mjs','cli.mjs','annex-source.mjs','mabos-source.mjs','custody.mjs','files.mjs','prepare-bootstrap.mjs','prepare.mjs','source.mjs','root-transition.mjs','package.json','package-lock.json'];
 /** Produces a separately installed verifier closure. Its returned lock pin must be provisioned through owner custody. */
 export function prepareIndependentBootstrap({directory}) {
   directory=path.resolve(directory);

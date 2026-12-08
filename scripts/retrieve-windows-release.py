@@ -8,6 +8,14 @@ import subprocess
 import zipfile
 from verified_release_build import verify_build_scope
 
+_script_directory = Path(__file__).resolve().parent
+_node = os.environ["ANNEX_ADMITTED_NODE"]
+assert Path(_node).is_absolute()
+_work = Path(os.environ["ANNEX_RELEASE_WORK_ROOT"])
+assert _work.is_absolute() and _work.resolve(strict=True) == _work
+assert _script_directory.parent not in (_work, *_work.parents)
+os.chdir(_work)
+
 source = os.environ["SUBJECT_COMMIT"]
 run_id = os.environ["CANDIDATE_RUN"]
 draft_id = os.environ["SOURCE_DRAFT_ID"]
@@ -19,7 +27,7 @@ base = "repos/seismicgear/annex"
 
 
 def api(route):
-    return json.loads(subprocess.check_output(["gh", "api", route]))
+    return json.loads(subprocess.check_output([_node, str(_script_directory / "github-release-api.mjs"), "json", route], timeout=180))
 
 
 def digest(file):
@@ -49,14 +57,13 @@ assert not artifact["expired"] and str(artifact["workflow_run"]["id"]) == run_id
 assert artifact["workflow_run"]["head_sha"] == source
 assert re.fullmatch(r"sha256:[a-f0-9]{64}", artifact["digest"])
 assert 0 < artifact["size_in_bytes"] < 6 * 1024**3
-archive = Path(os.environ["RUNNER_TEMP"]) / "annex-windows-candidate-assembly.zip"
-with archive.open("xb") as output:
-    subprocess.run(["gh", "api", f"{base}/actions/artifacts/{artifact['id']}/zip"],
-                   stdout=output, check=True)
+archive = _work / "annex-windows-candidate-assembly.zip"
+subprocess.run([_node, str(_script_directory / "github-release-api.mjs"), "artifact", str(artifact["id"]),
+    str(archive), artifact["digest"], str(artifact["size_in_bytes"])], check=True, timeout=1320)
 assert archive.stat().st_size == artifact["size_in_bytes"]
 assert "sha256:" + digest(archive) == artifact["digest"]
 output = Path("release-assets")
-output.mkdir(exist_ok=False)
+output.mkdir(mode=0o700, exist_ok=False)
 with zipfile.ZipFile(archive) as package:
     rows = [row for row in package.infolist() if not row.is_dir()]
     assert len(rows) < 300 and sum(row.file_size for row in rows) < 6 * 1024**3

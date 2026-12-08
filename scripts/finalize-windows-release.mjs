@@ -2,6 +2,7 @@
 // Publish only previously installed, source-bound Windows bytes. No native build
 // or signing authority exists here; GITHUB_TOKEN avoids recursive tag builds.
 import assert from 'node:assert/strict';
+import { hybridFetch, downloadHybrid } from './release-hybrid-http.mjs';
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -94,7 +95,7 @@ export async function prepareWindowsRelease({directory, output, source, publicKe
 }
 
 export async function finalizeWindowsRelease({directory, output, source, publicKey, acquisition,
-  notes, finalNotes, token, harnessCommit, publish = false, fetchImpl = fetch,
+  notes, finalNotes, token, harnessCommit, publish = false, fetchImpl = hybridFetch,
   uploadImpl = uploadReleaseDraft}) {
   assert.equal(typeof publish, 'boolean');
   assert.match(harnessCommit, /^[a-f0-9]{40}$/);
@@ -195,11 +196,22 @@ export async function finalizeWindowsRelease({directory, output, source, publicK
   const downloads = [];
   for (const installer of prepared.installers) {
     const url = 'https://github.com/' + repository + '/releases/download/' + prepared.tag + '/' + installer.name;
-    const response = await fetchImpl(url, {redirect: 'follow', signal: AbortSignal.timeout(900_000)});
-    assert(response.ok && response.body, 'Anonymous installer download failed');
-    const sha = createHash('sha256'); let size = 0;
-    for await (const bytes of response.body) { sha.update(bytes); size += bytes.length; }
-    assert.equal(size, installer.size); assert.equal(sha.digest('hex'), installer.sha256);
+    let size;
+    if(fetchImpl===hybridFetch){
+      const directory=await fs.mkdtemp(path.join(path.dirname(path.resolve(output)),'.annex-download-'));
+      try{
+        const result=await downloadHybrid(url,{destination:path.join(directory,installer.name),
+          expectedSha256:installer.sha256,maximumBytes:installer.size,timeoutMs:900_000,maximumRedirects:3});
+        size=result.bytes;assert.equal(result.sha256,installer.sha256);
+      }finally{await fs.rm(directory,{recursive:true,force:true});}
+    }else{
+      const response=await fetchImpl(url,{redirect:'follow',signal:AbortSignal.timeout(900_000)});
+      assert(response.ok&&response.body,'Anonymous installer download failed');
+      const sha=createHash('sha256');size=0;
+      for await(const bytes of response.body){size+=bytes.length;assert(size<=installer.size);sha.update(bytes);}
+      assert.equal(sha.digest('hex'),installer.sha256);
+    }
+    assert.equal(size,installer.size);
     downloads.push({url, sha256: installer.sha256, bytes: size, authenticated: false});
   }
   return {...receipt, releaseId: released.id, published: true, publishedAt: released.published_at,

@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { admitBuildSource, buildPaths } from './native-build-environment.mjs';
+import { releaseSourceContext } from './release-source-context.mjs';
 
 const SOURCE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_ARTIFACT = 2 * 1024 ** 3;
@@ -165,6 +166,8 @@ async function publisher() {
   } catch (error) { await binary.close(); await config.close(); throw error; }
 }
 export async function publishRelease({ artifactsRoot, output, sourceCommit, version, baseUrl, stagedNames, updates, groups }) {
+  const subject = await releaseSourceContext();
+  requireValue(subject.admission.sourceCommit === sourceCommit, 'Native release subject differs from admitted original source');
   const selected = await publisher();
   try {
     const context = await selected.call({ operation: 'context' });
@@ -172,12 +175,13 @@ export async function publishRelease({ artifactsRoot, output, sourceCommit, vers
       context.source_commit === sourceCommit && context.release_version === version &&
       path.resolve(context.artifact_directory) === path.resolve(output) && path.isAbsolute(context.native_directory),
       'Native publisher scope differs from the staged release');
-    const admitted = await admitBuildSource(SOURCE);
+    const admitted = await subject.check();
     requireValue(admitted.manifestSha256 === context.source_admission_sha256, 'Native publisher source approval differs');
     await fs.mkdir(context.native_directory, { mode: 0o700 });
     const artifacts = [], native = [], found = new Set();
     for (const group of groups) {
-      const evidenceRoot = path.join(path.resolve(artifactsRoot), group.group, 'native-release');
+      const evidenceRoot = path.join(path.resolve(artifactsRoot), group.group,
+        ...(group.key === 'windows-x86_64' ? ['bundle'] : []), 'native-release');
       const record = await document(path.join(evidenceRoot, 'receipt.json'));
       requireValue(record.schema === 'annex-native-package-evidence-v1' && record.repository === context.repository &&
         record.package_id === context.package_id && record.source_commit === sourceCommit &&
@@ -221,7 +225,7 @@ export async function publishRelease({ artifactsRoot, output, sourceCommit, vers
     const envelope = await selected.call({ operation: 'sign', body });
     requireValue(JSON.stringify(envelope.body) === JSON.stringify(body) && /^[a-f0-9]{9382}$/.test(envelope.signature_hex || ''),
       'Native publisher response differs from measured release');
-    requireValue((await admitBuildSource(SOURCE)).manifestSha256 === context.source_admission_sha256, 'Release admission changed before publication');
+    requireValue((await subject.check()).manifestSha256 === context.source_admission_sha256, 'Release admission changed before publication');
     return envelope;
   } finally { await selected.close(); }
 }

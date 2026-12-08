@@ -159,7 +159,7 @@ export async function stageRelease({ artifacts, output, version, tag, repository
     const sourcePath = relative(resolve(provenance), file).replaceAll('\\', '/');
     const name = sourcePath.startsWith('dependency-backports/')
       ? sourcePath.replaceAll('/', '-')
-      : `zk-${basename(file)}`;
+      : sourcePath.startsWith('providers/') ? `native-${basename(file)}` : `zk-${basename(file)}`;
     await stage(file, name);
   }
   const annexRelease = unsignedDryRun ? null : await publishRelease({

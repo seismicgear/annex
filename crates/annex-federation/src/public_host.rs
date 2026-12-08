@@ -5,78 +5,48 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
 
+#[derive(Clone,Debug)]
 pub struct HostedRoute {
-    pub socket: String,
-    pub host: String,
-    pub path: String,
+    pub socket:String,pub host:String,pub path:String,pub trust:crate::host_checkpoint::HostTrust,
 }
-impl HostedRoute {
-    pub fn parse(value: &str) -> Option<Self> {
-        let url = url::Url::parse(value).ok()?;
-        if url.scheme() != "https"
-            || url.port().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || !matches!(
-                url.host_str(),
-                Some("monolithannex.com" | "www.monolithannex.com")
-            )
-        {
-            return None;
+impl HostedRoute{
+    pub fn parse_checked(value:&str)->Result<Option<Self>,String>{
+        let url=match url::Url::parse(value){Ok(x)=>x,Err(_)=>return Ok(None)};
+        if !matches!(url.host_str(),Some("monolithannex.com"|"www.monolithannex.com"))||!url.path().starts_with("/host/"){return Ok(None);}
+        if url.scheme()!="https"||url.port().is_some()||!url.username().is_empty()||url.password().is_some()||url.fragment().is_some(){
+            return Err("Invalid current host invitation".into());
         }
-        Self::from_url(url)
-    }
-    fn from_url(mut url: url::Url) -> Option<Self> {
-        let rest = url.path().strip_prefix("/host/")?;
-        let (host, path) = rest.split_once('/')?;
-        if host.len() != 64
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return None;
+        let components=url.path().split('/').collect::<Vec<_>>();
+        if components.len()<10||components[1]!="host"||components[3]!="pq"||components[7]!="authority"{
+            return Err("Import the current owner invitation before sending credentials".into());
         }
-        let host = host.to_owned();
-        let path = format!(
-            "/{path}{}",
-            url.query().map(|q| format!("?{q}")).unwrap_or_default()
-        );
-        url.set_path(&format!("/host/{host}/__tunnel"));
-        url.set_query(None);
-        url.set_fragment(None);
-        url.set_scheme(if url.scheme() == "http" { "ws" } else { "wss" })
-            .ok()?;
-        Some(Self {
-            socket: url.into(),
-            host,
-            path,
-        })
+        let host=components[2].to_owned();crate::host_checkpoint::hex32(&host)?;
+        let root=components[4].to_owned();crate::host_checkpoint::hex32(&root)?;
+        let epoch=Self::epoch(components[5])?;let head=components[6].to_owned();crate::host_checkpoint::hex32(&head)?;
+        crate::host_checkpoint::hex32(components[8])?;Self::epoch(components[9])?;
+        let path=format!("/{}{}",components[10..].join("/"),url.query().map(|x|format!("?{x}")).unwrap_or_default());
+        let socket=format!("wss://{}/host/{host}/__tunnel",url.host_str().ok_or("Missing host gateway")?);
+        Ok(Some(Self{socket,host:host.clone(),path,trust:crate::host_checkpoint::HostTrust{host_id:host,root_sha256:root,epoch,checkpoint_sha256:head}}))
     }
-    /// Explicit loopback-only fixture entry point; never selected by production
-    /// URL recognition or as a fallback after an encrypted connection failure.
-    pub fn loopback_test(value: &str) -> Option<Self> {
-        let url = url::Url::parse(value).ok()?;
-        if url.scheme() != "http"
-            || url.host_str() != Some("127.0.0.1")
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return None;
-        }
-        Self::from_url(url)
+    fn epoch(value:&str)->Result<u64,String>{
+        if value.len()!=16||!value.bytes().all(|x|x.is_ascii_digit()||(b'a'..=b'f').contains(&x)){return Err("Invalid current host epoch".into());}
+        let epoch=u64::from_str_radix(value,16).map_err(|_|"Invalid current host epoch")?;
+        if epoch==0{return Err("Invalid current host epoch".into());}Ok(epoch)
     }
+    pub fn parse(value:&str)->Option<Self>{Self::parse_checked(value).ok().flatten()}
 }
+pub use crate::host_authority::EffectGate;
 
 pub struct Connection {
     channel: crate::direct_peer::DirectChannel,
     cipher: Cipher,
+    effect: Option<EffectGate>,
 }
 impl Connection {
     pub async fn connect(route: &HostedRoute) -> Result<Self, String> {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let mut channel = crate::direct_peer::connect(&route.socket, &route.host).await?;
-            let handshake = ClientHandshake::new();
+            let mut channel = crate::direct_peer::connect(&route.socket, &route.trust).await?;
+            let handshake = ClientHandshake::new(&route.trust)?;
             channel
                 .send(json!({"type":"tunnel_open", "hello":handshake.hello()}))
                 .await?;
@@ -85,18 +55,35 @@ impl Connection {
                 return Err("Host rejected direct connection".into());
             }
             let cipher = handshake.finish(
-                &route.host,
                 welcome["hello"]
                     .as_str()
                     .ok_or("Missing host authentication")?,
             )?;
-            Ok(Self { channel, cipher })
+            Ok(Self { channel, cipher, effect:None })
         })
         .await
         .map_err(|_| "Direct connection timed out".to_string())?
     }
+    pub async fn connect_guarded(route:&HostedRoute,effect:EffectGate)->Result<Self,String>{
+        let mut connection=effect.run(Self::connect(route)).await??;
+        connection.channel.bind_gate(effect.clone())?;connection.effect=Some(effect);Ok(connection)
+    }
+    pub fn bind_gate(&mut self,effect:EffectGate)->Result<(),String>{
+        self.channel.bind_gate(effect.clone())?;
+        self.effect=Some(match self.effect.take(){Some(previous)=>previous.and(effect),None=>effect});Ok(())
+    }
     pub async fn send(&mut self, value: &Value) -> Result<(), String> {
-        for packet in self.cipher.seal(value)? {
+        if self.effect.is_none(){
+            match value.get("type").and_then(Value::as_str){
+                Some("http_open") if value.get("method").and_then(Value::as_str)==Some("GET")
+                    &&value.get("path").and_then(Value::as_str)==Some("/api/public/server/summary")
+                    &&value.get("headers").and_then(Value::as_object).is_some_and(|x|x.is_empty())=>{},
+                Some("http_end"|"response_ack")=>{},
+                _=>return Err("Protected hosted requests require the current caller authority".into()),
+            }
+        }
+        let packets=match self.effect.clone(){Some(gate)=>gate.with_current(||self.cipher.seal(value))?,None=>self.cipher.seal(value)?};
+        for packet in packets {
             self.channel
                 .send(json!({"type":"tunnel_data", "sequence":packet.sequence, "data":packet.data}))
                 .await?;
@@ -111,9 +98,8 @@ impl Connection {
             }
             let packet: Packet =
                 serde_json::from_value(wire).map_err(|_| "Invalid encrypted packet")?;
-            if let Some(value) = self.cipher.open(&packet)? {
-                return Ok(value);
-            }
+            let value=match self.effect.clone(){Some(gate)=>gate.with_current(||self.cipher.open(&packet))?,None=>self.cipher.open(&packet)?};
+            if let Some(value)=value{return Ok(value);}
         }
     }
     pub async fn close(&mut self) {
@@ -127,18 +113,21 @@ pub struct Response {
 }
 /// Streaming requests preserve the existing federation size bounds. An
 /// interrupted mutation is never retried here or downgraded to readable HTTP.
-pub async fn request(
-    route: &HostedRoute,
-    method: &str,
-    headers: HashMap<String, String>,
-    body: &[u8],
-    max_response: usize,
-) -> Result<Response, String> {
+pub async fn request(route:&HostedRoute,method:&str,headers:HashMap<String,String>,body:&[u8],max_response:usize)->Result<Response,String>{
+    if method!="GET"||route.path!="/api/public/server/summary"||!headers.is_empty()||!body.is_empty()||max_response>1024*1024{
+        return Err("Current caller authority is required for protected hosted requests".into());
+    }
+    request_inner(route,method,headers,body,max_response,None).await
+}
+pub async fn request_guarded(route:&HostedRoute,method:&str,headers:HashMap<String,String>,body:&[u8],max_response:usize,gate:EffectGate)->Result<Response,String>{
+    request_inner(route,method,headers,body,max_response,Some(gate)).await
+}
+async fn request_inner(route:&HostedRoute,method:&str,headers:HashMap<String,String>,body:&[u8],max_response:usize,gate:Option<EffectGate>)->Result<Response,String>{
     if body.len() > 50 * 1024 * 1024 {
         return Err("Hosted request exceeds its limit".into());
     }
     tokio::time::timeout(Duration::from_secs(240), async {
-        let mut connection = Connection::connect(route).await?;
+        let mut connection = match gate{Some(gate)=>Connection::connect_guarded(route,gate).await?,None=>Connection::connect(route).await?};
         connection
             .send(
                 &json!({"type":"http_open", "method":method, "path":route.path, "headers":headers}),
@@ -214,29 +203,3 @@ pub async fn request(
     .map_err(|_| "Hosted request timed out; outcome may be unknown".to_string())?
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn routing_hides_application_paths_and_tokens_from_the_outer_socket() {
-        let base = format!("https://www.monolithannex.com/host/{}", "a".repeat(64));
-        let route =
-            HostedRoute::parse(&format!("{base}/api/federation/vrp-root?token=private")).unwrap();
-        assert_eq!(
-            route.socket,
-            format!("{}/__tunnel", base.replace("https:", "wss:"))
-        );
-        assert_eq!(route.path, "/api/federation/vrp-root?token=private");
-        for origin in [
-            "https://other.example",
-            "http://monolithannex.com",
-            "https://monolithannex.com.evil.test",
-            "https://user:password@monolithannex.com",
-            "https://monolithannex.com:444",
-        ] {
-            assert!(
-                HostedRoute::parse(&format!("{origin}/host/{}/api/test", "a".repeat(64))).is_none()
-            );
-        }
-    }
-}

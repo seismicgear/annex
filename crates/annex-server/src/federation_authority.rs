@@ -83,10 +83,14 @@ pub fn verify_current(state:&AppState,identity:&str,purpose:&str,bytes:&[u8],sig
 }
 /// The callback must contain the actual SQLite COMMIT. No guard crosses await.
 pub fn with_transaction<T>(state:&AppState,effect:impl FnOnce()->Result<T>)->Result<T>{
-    device_authority_peer::with_transaction(state,||crate::rtx_authority::with_transaction(state,||{
+    let run=||device_authority_peer::with_transaction(state,||crate::rtx_authority::with_transaction(state,||{
         crate::federation_application::check_active(state)?;
         let result=effect();crate::federation_application::check_active(state)?;result
-    }))
+    }));
+    if let Some(host)=annex_federation::host_custody::current_connection(){
+        return host.gate().with_current(||Ok(run())).map_err(anyhow::Error::msg)?;
+    }
+    run()
 }
 pub fn before_commit(state:&AppState)->Result<()>{
     device_authority_peer::check_transaction()?;

@@ -2,9 +2,10 @@
 // A tag created by draft promotion can trigger another build. That build must
 // never turn the already published release back into a draft or replace it.
 import path from 'node:path';
+import { hybridFetch } from './release-hybrid-http.mjs';
 import { fileURLToPath } from 'node:url';
 
-export async function checkReleaseWriteEligibility({ repository, tag, commit, token, fetchImpl = fetch }) {
+export async function checkReleaseWriteEligibility({ repository, tag, commit, token, fetchImpl = hybridFetch }) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? '') || repository.split('/').some(part => part === '.' || part === '..')) throw new Error('Invalid release repository.');
   if (!/^(?:v[0-9][0-9A-Za-z.+-]*|dry-run-[a-f0-9]{40})$/.test(tag ?? '')) throw new Error('Invalid release tag.');
   if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new Error('An exact release source commit is required.');

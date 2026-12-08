@@ -13,6 +13,8 @@ use crate::deep_links::InviteInbox;
 pub(crate) struct ServerState {
     pub(crate) url: String,
     pub(crate) database_path: PathBuf,
+    /// Private Router clone; host forwarding inserts its opaque connection capability here.
+    pub(crate) host_router: axum::Router,
     /// Cancelled on `RunEvent::Exit` to stop the server's background workers.
     ///
     /// The desktop app used to leave them running until the process image was

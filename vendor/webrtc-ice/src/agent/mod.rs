@@ -123,6 +123,8 @@ pub struct Agent {
 impl Agent {
     /// Creates a new Agent.
     pub async fn new(config: AgentConfig) -> Result<Self> {
+        let relay_authority = crate::relay_authority::capture(&config.local_ufrag)
+            .map_err(|_| Error::Other("native relay authority is missing or retired".to_owned()))?;
         // Validate every configured route before mDNS or any other socket opens.
         // Credentialed relay traffic is admitted only on the actual TURNS/TCP
         // stream, with platform certificate validation and the hybrid TLS floor.
@@ -172,7 +174,7 @@ impl Agent {
                 }
             };
 
-        let (mut ai, chan_receivers) = AgentInternal::new(&config);
+        let (mut ai, chan_receivers) = AgentInternal::new_with_authority(&config, relay_authority);
         let (chan_state_rx, chan_candidate_rx, chan_candidate_pair_rx) = (
             chan_receivers.chan_state_rx,
             chan_receivers.chan_candidate_rx,

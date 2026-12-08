@@ -17,6 +17,7 @@ export class NativeVoiceClient {
   private readonly pending=new Map<number,Pending>();private readonly unsubscribe:()=>void;
   private stopped=false;private nextId=1;private brokerCount=0;private audioInflight=0;private carrier=false;
   private readonly videoInflight=[0,0,0];
+  private nativeCarrier:{setIntent(kind:0|1|2,revision:number,enabled:boolean):void;close():void}|null=null;
   private constructor(readonly certificate:DeviceCertificate,readonly channelId:string,private readonly events:NativeVoiceEvents){
     if(this.context.pseudonymId!==certificate.pseudonym_id)throw new Error('Native voice identity differs');
     if(typeof channelId!=='string'||channelId.length===0||new TextEncoder().encode(channelId).length>256)throw new Error('Native voice channel bound');
@@ -49,7 +50,13 @@ export class NativeVoiceClient {
     try{await this.call('carrier',{channel},30_000,[channel as unknown as Transferable]);}
     catch(error){this.close();throw new Error(error instanceof Error?error.message:'This browser cannot transfer its native voice carrier');}
   }
-  setIntent(kind:0|1|2,revision:number,enabled:boolean):void{this.assertCurrent();this.worker.postMessage({type:'intent',kind,revision,enabled});}
+  async attachNativeCarrier(port:MessagePort,control:{setIntent(kind:0|1|2,revision:number,enabled:boolean):void;close():void}):Promise<void>{
+    if(this.carrier){port.close();throw new Error('Native voice already owns its carrier');}
+    this.carrier=true;this.nativeCarrier=control;
+    try{await this.call('native-carrier',{port},30_000,[port]);}
+    catch(error){this.close();throw error;}
+  }
+  setIntent(kind:0|1|2,revision:number,enabled:boolean):void{this.assertCurrent();this.nativeCarrier?.setIntent(kind,revision,enabled);this.worker.postMessage({type:'intent',kind,revision,enabled});}
   pushAudio(samples:Float32Array,timestampUs:number,revision:number):void{
     this.assertCurrent();if(this.audioInflight>=4){samples.fill(0);return;}this.audioInflight++;
     try{this.worker.postMessage({type:'audio-input',samples,timestampUs,revision},[samples.buffer as ArrayBuffer]);}
@@ -115,7 +122,7 @@ export class NativeVoiceClient {
     finally{this.brokerCount--;}
   }
   close(error?:Error):void{
-    if(this.stopped)return;this.stopped=true;this.unsubscribe();this.abort.abort();
+    if(this.stopped)return;this.stopped=true;this.unsubscribe();this.abort.abort();this.nativeCarrier?.close();this.nativeCarrier=null;
     try{this.worker.postMessage({type:'stop'});}finally{this.worker.terminate();}
     for(const pending of this.pending.values()){clearTimeout(pending.timer);pending.reject(error??new Error('Native voice retired'));}this.pending.clear();
     if(error)this.events.failure(error);

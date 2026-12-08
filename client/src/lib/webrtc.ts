@@ -10,6 +10,8 @@
 
 import type { VoiceMediaState, VoiceMediaStateEvent } from '@/types';
 import { getE2eControls } from './e2e-store';
+import { NativeIceCarrier } from './native-ice-carrier';
+import { NATIVE_VOICE_LABEL } from './native-voice-authority';
 import { NativeVoiceClient } from './native-voice-client';
 import { NativeVoiceMedia, type NativeCaptureSender } from './native-voice-media';
 import type { DeviceCertificate } from './device-certificate';
@@ -128,7 +130,7 @@ export class WebRtcSession {
 
   // ── Private ──
 
-  private pc: RTCPeerConnection | null = null;
+  private pc: RTCPeerConnection | NativeIceCarrier | null = null;
   private native: NativeVoiceClient | null = null;
   private media: NativeVoiceMedia | null = null;
   private nativeSetup: AbortController | null = null;
@@ -137,7 +139,7 @@ export class WebRtcSession {
   private initialMicrophoneEnabled = true;
   private answered = false;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
-  private retiring: { pc: RTCPeerConnection | null; native: NativeVoiceClient | null; media: NativeVoiceMedia | null } | null = null;
+  private retiring: { pc: RTCPeerConnection | NativeIceCarrier | null; native: NativeVoiceClient | null; media: NativeVoiceMedia | null } | null = null;
   private channelId: string;
   private _identity: string;
   private signaling: SignalingCallbacks;
@@ -298,14 +300,9 @@ export class WebRtcSession {
 
   private async beginNative(options?: { microphoneEnabled?: boolean; inputDeviceId?: string | null }): Promise<void> {
     if (!this.signaling.prepareNative || !this.signaling.connect) throw new Error('This voice client requires current native media signaling');
-    // This peer carries only inner authenticated records. It must never send
-    // application credentials to a browser-managed TURN/TLS connection.
-    for (const server of this.iceServers) {
-      const urls = typeof server.urls === 'string' ? [server.urls] : server.urls;
-      if (!Array.isArray(urls) || !urls.length || urls.some(url => typeof url !== 'string' || !/^stuns?:[^@?#\s]+$/i.test(url)) ||
-        server.username !== undefined || server.credential !== undefined)
-        throw new Error('Browser voice requires credential-free STUN or the protected native relay');
-    }
+    // The browser owns credential-free STUN only. Configured relay routes
+    // use the compiled carrier before any RTCPeerConnection is constructed.
+    const nativeCarrier = NativeIceCarrier.required(this.iceServers);
     const request = ++this.connectionRequest, setup = new AbortController(); this.nativeSetup?.abort(); this.nativeSetup = setup;
     const certified = await getE2eControls(this.identity).ensureCertifiedDevice();
     if (request !== this.connectionRequest || setup.signal.aborted) return;
@@ -330,7 +327,8 @@ export class WebRtcSession {
     if (request !== this.connectionRequest || setup.signal.aborted) { client.close(); return; }
     this.retiring = { pc: this.pc, native: this.native, media: this.media };
     this.native = client;
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers, bundlePolicy: 'max-bundle' }); this.pc = pc;
+    const pc = nativeCarrier ? new NativeIceCarrier(this.iceServers, this.channelId)
+      : new RTCPeerConnection({ iceServers: this.iceServers, bundlePolicy: 'max-bundle' }); this.pc = pc;
     this.mediaGeneration = null; this.answered = false; this.remoteDescriptionSet = false; this.pendingCandidates = [];
     this.remoteMediaStates.clear(); this.remoteAudioTracks = []; this.remoteVideoTracks = []; this.onRemoteTracksChanged?.();
     this.signalingUpdates = Promise.resolve();
@@ -364,13 +362,22 @@ export class WebRtcSession {
         if (this.reconnectTimer === null) this.reconnectTimer = setTimeout(() => { if (this.pc === pc) this.failNative(new Error('Native voice reconnection timed out')); }, 30000);
       } else if (pc.connectionState === 'connected' && this.mediaGeneration !== null) this.setConnectionState(ConnectionState.Connected);
     };
-    pc.onicecandidate = event => { if (this.pc === pc && event.candidate) this.signaling.sendIceCandidate(this.channelId,
-      event.candidate.candidate, event.candidate.sdpMid, event.candidate.sdpMLineIndex); };
-    pc.ontrack = event => { event.track.stop(); if (this.pc === pc) this.failNative(new Error('Unprotected RTP tracks are outside the native media session')); };
-    pc.ondatachannel = event => {
-      if (this.pc !== pc || !this.answered || event.channel.label !== 'annex-native-voice-records-v1') { event.channel.close(); return; }
-      void client!.attachCarrier(event.channel).catch(error => { if (this.pc === pc) this.failNative(error); });
-    };
+    if (pc instanceof NativeIceCarrier) {
+      pc.onIceCandidate = candidate => { if (this.pc === pc) this.signaling.sendIceCandidate(this.channelId,
+        candidate.candidate ?? '', candidate.sdpMid ?? null, candidate.sdpMLineIndex ?? null); };
+      pc.onNativeChannel = port => {
+        if (this.pc !== pc || !this.answered) { port.close(); pc.close(); return; }
+        void client!.attachNativeCarrier(port, pc).catch(error => { if (this.pc === pc) this.failNative(error); });
+      };
+    } else {
+      pc.onicecandidate = event => { if (this.pc === pc && event.candidate) this.signaling.sendIceCandidate(this.channelId,
+        event.candidate.candidate, event.candidate.sdpMid, event.candidate.sdpMLineIndex); };
+      pc.ontrack = event => { event.track.stop(); if (this.pc === pc) this.failNative(new Error('Unprotected RTP tracks are outside the native media session')); };
+      pc.ondatachannel = event => {
+        if (this.pc !== pc || !this.answered || event.channel.label !== NATIVE_VOICE_LABEL) { event.channel.close(); return; }
+        void client!.attachCarrier(event.channel).catch(error => { if (this.pc === pc) this.failNative(error); });
+      };
+    }
     for (const [track, sender] of [[this.micTrack, this.micSender], [this.cameraTrack, this.cameraSender], [this.screenTrack, this.screenSender]] as const) {
       if (track?.readyState === 'live' && track.enabled) await sender.replaceTrack(track);
       if (request !== this.connectionRequest || this.pc !== pc) return;
@@ -410,7 +417,7 @@ export class WebRtcSession {
   }
 
   /** Apply WebSocket signaling in wire order, including asynchronous SDP work. */
-  private enqueueSignaling(operation: (pc: RTCPeerConnection) => Promise<void>): Promise<void> {
+  private enqueueSignaling(operation: (pc: RTCPeerConnection | NativeIceCarrier) => Promise<void>): Promise<void> {
     const pc = this.pc;
     if (!pc) return Promise.resolve();
     const update = this.signalingUpdates.then(async () => {
@@ -423,7 +430,7 @@ export class WebRtcSession {
     return update;
   }
 
-  private async applyRemoteDescription(pc: RTCPeerConnection, type: RTCSdpType, sdp: string): Promise<void> {
+  private async applyRemoteDescription(pc: RTCPeerConnection | NativeIceCarrier, type: RTCSdpType, sdp: string): Promise<void> {
     await pc.setRemoteDescription({ type, sdp });
     if (this.pc !== pc) return;
     this.remoteDescriptionSet = true;
@@ -517,9 +524,11 @@ export class WebRtcSession {
 
     if (this.pc) {
       this.pc.onconnectionstatechange = null;
-      this.pc.onicecandidate = null;
-      this.pc.ontrack = null;
-      this.pc.ondatachannel = null;
+      if (this.pc instanceof NativeIceCarrier) {
+        this.pc.onIceCandidate = null; this.pc.onNativeChannel = null;
+      } else {
+        this.pc.onicecandidate = null; this.pc.ontrack = null; this.pc.ondatachannel = null;
+      }
       this.pc.close();
       this.pc = null;
     }

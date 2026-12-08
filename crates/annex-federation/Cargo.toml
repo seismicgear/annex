@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+legacy-host-v2-migration = []
+
 [dependencies]
 annex-types = { workspace = true }
 annex-db = { workspace = true }
@@ -21,6 +24,7 @@ tokio-util = { workspace = true }
 protected-webrtc = { package = "webrtc", version = "=0.20.0-beta.2", path = "../../third_party/webrtc" }
 # ICE/data-channel carrier only. Its DTLS is never application admission.
 untrusted-webrtc-carrier = { package = "webrtc", version = "=0.11.0" }
+native-ice = { package = "webrtc-ice", version = "=0.11.0", path = "../../vendor/webrtc-ice" }
 bytes = "1"
 futures-util = "0.3"
 uuid = { workspace = true }

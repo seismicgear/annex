@@ -3,12 +3,14 @@ import { installDeviceProofSource, type DeviceProofRequest } from './device-cert
 import { NativeEnrollment, PreparedVoiceLeaf, NATIVE_VOICE_LABEL } from './native-voice-authority';
 import { BrowserDtlsProvider } from './browser-dtls-provider';
 import { prepareBrowserMedia } from './browser-media-provider';
+import { NativeRecordPort, type RecordChannel } from './native-record-port';
 import { NativeRecordSession } from './browser-record-transport';
 import { NativeVoiceCodecs } from './native-voice-codecs';
 
 const scope=globalThis as unknown as {postMessage(value:unknown,transfer?:Transferable[]):void;onmessage:((event:MessageEvent)=>void)|null;close():void};
 let stopped=false,started=false,channelId='',subject='';
 let enrollment:NativeEnrollment|null=null,leaf:PreparedVoiceLeaf|null=null,provider:BrowserDtlsProvider|null=null;
+let nativePort:NativeRecordPort|null=null;
 let records:NativeRecordSession|null=null,codecs:NativeVoiceCodecs|null=null,answerFingerprint:Uint8Array|null=null;
 let calls=0;const broker=new Map<number,{resolve:(value:unknown)=>void;reject:(error:Error)=>void;timer:ReturnType<typeof setTimeout>}>();
 let nextBroker=1;
@@ -25,7 +27,7 @@ function request(operation:'authority'|'proof',value:string|DeviceProofRequest):
 }
 function close(error?:unknown):void{
   if(stopped)return;if(error)scope.postMessage({type:'failure',message:error instanceof Error?error.message:'Native voice failed'});
-  stopped=true;codecs?.close();records?.close();leaf?.destroy();provider?.destroy();
+  stopped=true;codecs?.close();records?.close();nativePort?.close();leaf?.destroy();provider?.destroy();
   for(const value of waitingVideo.values())void value.readable.cancel().catch(()=>{});waitingVideo.clear();
   for(const value of broker.values()){clearTimeout(value.timer);value.reject(new Error('Native voice retired'));}broker.clear();scope.close();
 }
@@ -49,8 +51,14 @@ async function call(value:Record<string,unknown>):Promise<unknown>{
       if(!leaf||answerFingerprint)throw new Error('Native voice answer phase');const answer=await leaf.accept(value.answer);
       if(stopped)return;answerFingerprint=strictHex(answer.server_dtls_sha256,32);return {accepted:true};
     }
-    case 'carrier':{
-      const channel=value.channel as RTCDataChannel;
+    case 'carrier':
+    case 'native-carrier':{
+      let channel:RecordChannel;
+      if(value.type==='native-carrier'){
+        if(!(value.port instanceof MessagePort)||nativePort)throw new Error('Native voice port phase');
+        nativePort=new NativeRecordPort(value.port);channel=nativePort;
+        for(let kind=0;kind<3;kind++)nativePort.setIntent(kind as 0|1|2,intents[kind].revision,intents[kind].enabled);
+      }else{channel=value.channel as RTCDataChannel;}
       if(!leaf||!provider||!answerFingerprint||records||!channel||channel.label!==NATIVE_VOICE_LABEL)throw new Error('Native voice carrier phase');
       records=await NativeRecordSession.create(provider,leaf,answerFingerprint,channel,{
         ready:()=>{
@@ -96,7 +104,7 @@ scope.onmessage=event=>{
     if(value.type==='intent'){
       const kind=value.kind as number,revision=value.revision as number;
       if(![0,1,2].includes(kind)||!Number.isSafeInteger(revision)||revision<0||typeof value.enabled!=='boolean')throw new Error('Native voice intent');
-      if(revision<intents[kind].revision)return;intents[kind]={revision,enabled:value.enabled};codecs?.setIntent(kind as 0|1|2,revision,value.enabled);
+      if(revision<intents[kind].revision)return;intents[kind]={revision,enabled:value.enabled};nativePort?.setIntent(kind as 0|1|2,revision,value.enabled);codecs?.setIntent(kind as 0|1|2,revision,value.enabled);
       if(!value.enabled){const queued=waitingVideo.get(kind);if(queued){void queued.readable.cancel().catch(()=>{});waitingVideo.delete(kind);}}return;
     }
     if(value.type==='audio-input'){

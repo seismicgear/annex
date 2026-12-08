@@ -2,6 +2,7 @@
 // Reuse a verified draft by immutable ID. The tag endpoint may omit drafts;
 // publication is a separate operator action and is never performed here.
 import assert from 'node:assert/strict';
+import { hybridFetch, uploadHybrid } from './release-hybrid-http.mjs';
 import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -16,7 +17,7 @@ const hashFile = async filename => {
 };
 
 export async function uploadReleaseDraft({repository, tag, commit, token, directory, notes,
-  fetchImpl = fetch}) {
+  fetchImpl = hybridFetch}) {
   const entries = await fs.readdir(directory);
   assert.ok(entries.includes('SHA256SUMS') && entries.includes('downloads.json'));
   const sums = new Map();
@@ -44,8 +45,11 @@ export async function uploadReleaseDraft({repository, tag, commit, token, direct
   async function request(url, options = {}) {
     let response;
     try {
-      response = await fetchImpl(url, {...options, redirect: 'error',
-        signal: AbortSignal.timeout(options.duplex ? 900_000 : 30_000),
+      const invoke = options.uploadFile && fetchImpl === hybridFetch
+        ? (target, selected) => uploadHybrid(target, {...selected, ...selected.uploadFile, body: undefined}) : fetchImpl;
+      response = await invoke(url, {...options, redirect: 'error',
+        timeoutMs: options.uploadFile ? 900_000 : 30_000,
+        signal: AbortSignal.timeout(options.duplex || options.uploadFile ? 900_000 : 30_000),
         headers: {Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
           'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'annex-release-draft-upload',
           ...options.headers}});
@@ -82,7 +86,8 @@ export async function uploadReleaseDraft({repository, tag, commit, token, direct
     if (release.assets.some(row => row.name === asset.name)) continue;
     const uploaded = await request(`https://uploads.github.com/repos/${repository}/releases/${id}/assets?name=${encodeURIComponent(asset.name)}`,
       {method: 'POST', headers: {'Content-Type': 'application/octet-stream', 'Content-Length': String(asset.size)},
-        body: createReadStream(asset.filename), duplex: 'half'});
+        ...(fetchImpl === hybridFetch ? {uploadFile: {file: asset.filename, expectedSha256: asset.digest.slice(7), expectedBytes: asset.size}}
+          : {body: createReadStream(asset.filename), duplex: 'half'})});
     assert.equal(uploaded.name, asset.name); assert.equal(uploaded.size, asset.size);
     assert.equal(uploaded.digest, asset.digest); assert.equal(uploaded.state, 'uploaded');
   }

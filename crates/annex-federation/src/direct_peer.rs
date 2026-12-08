@@ -3,6 +3,9 @@
 //! carries application frames, and its lifetime does not own established peers.
 
 use crate::host_tunnel_crypto::{ClientHandshake, Packet};
+use crate::{host_checkpoint::HostTrust,host_authority::{EffectGate,checkpoint_gate}};
+use annex_pq::transport::connect_wss;
+use std::sync::Mutex as SyncMutex;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -16,9 +19,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, Mutex, Notify, OnceCell};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
+use untrusted_webrtc_carrier as webrtc;
 use webrtc::{
+    api::setting_engine::SettingEngine,
     api::APIBuilder,
     data_channel::{data_channel_state::RTCDataChannelState, RTCDataChannel},
     ice_transport::ice_server::RTCIceServer,
@@ -43,9 +48,11 @@ pub type ChannelHandler =
 pub struct DirectSender {
     output: mpsc::Sender<Value>,
     stopped: CancellationToken,
+    gate: Arc<SyncMutex<EffectGate>>,
 }
 impl DirectSender {
     pub async fn send(&self, value: Value) -> Result<(), String> {
+        self.gate.lock().map_err(|_|"Direct authority lock failed")?.with_current(||Ok(()))?;
         tokio::select! {
             _ = self.stopped.cancelled() => Err("Direct peer channel closed".into()),
             result = tokio::time::timeout(Duration::from_secs(10), self.output.send(value)) =>
@@ -58,9 +65,11 @@ pub struct DirectChannel {
     sender: DirectSender,
     input: mpsc::Receiver<Value>,
     stopped: CancellationToken,
+    gate: Arc<SyncMutex<EffectGate>>,
 }
 impl DirectChannel {
-    fn attach(dc: Arc<RTCDataChannel>) -> Self {
+    fn attach(dc: Arc<RTCDataChannel>,base:EffectGate) -> Self {
+        let gate=Arc::new(SyncMutex::new(base));
         let (input, receiver) = mpsc::channel(128);
         let (output, mut outgoing) = mpsc::channel::<Value>(128);
         let stopped = CancellationToken::new();
@@ -79,9 +88,11 @@ impl DirectChannel {
             })
         }));
         let failed = stopped.clone();
+        let incoming_gate=gate.clone();
         dc.on_message(Box::new(move |message| {
             let input = input.clone();
             let failed = failed.clone();
+            let gate=incoming_gate.clone();
             Box::pin(async move {
                 if !message.is_string || message.data.len() > MAX_PACKET {
                     failed.cancel();
@@ -89,7 +100,8 @@ impl DirectChannel {
                 }
                 match serde_json::from_slice::<Value>(&message.data) {
                     Ok(value) => {
-                        if input.try_send(value).is_err() {
+                        let admitted=gate.lock().map_err(|_|()).and_then(|g|g.with_current(||input.try_send(value).map_err(|_|"direct receive queue full".into())).map_err(|_|()));
+                        if admitted.is_err() {
                             failed.cancel();
                         }
                     }
@@ -98,6 +110,7 @@ impl DirectChannel {
             })
         }));
         let writer_stop = stopped.clone();
+        let output_gate=gate.clone();
         tokio::spawn(async move {
             let result = async {
                 if dc.ready_state() != RTCDataChannelState::Open {
@@ -114,7 +127,8 @@ impl DirectChannel {
                             tokio::select! { _ = writer_stop.cancelled() => return Err(()),
                                 _ = tokio::time::sleep(Duration::from_millis(5)) => {} }
                         }
-                        dc.send_text(text).await.map_err(|_| ())?;
+                        let gate=output_gate.lock().map_err(|_|())?.clone();
+                        gate.run(dc.send_text(text)).await.map_err(|_|())?.map_err(|_|())?;
                         Ok(())
                     }).await.map_err(|_| ())??;
                 }
@@ -128,11 +142,14 @@ impl DirectChannel {
             sender: DirectSender {
                 output,
                 stopped: stopped.clone(),
+                gate:gate.clone(),
             },
             input: receiver,
             stopped,
+            gate,
         }
     }
+    pub fn bind_gate(&self,extra:EffectGate)->Result<(),String>{let mut gate=self.gate.lock().map_err(|_|"direct authority lock failed")?;*gate=gate.and(extra);Ok(())}
     pub fn sender(&self) -> DirectSender {
         self.sender.clone()
     }
@@ -140,10 +157,11 @@ impl DirectChannel {
         self.sender.send(value).await
     }
     pub async fn receive(&mut self) -> Result<Value, String> {
-        tokio::select! { biased;
-            value = self.input.recv() => value.ok_or_else(|| "Direct peer channel ended".into()),
-            _ = self.stopped.cancelled() => Err("Direct peer channel closed".into()),
-        }
+        let value=tokio::select! { biased;
+            value = self.input.recv() => value.ok_or_else(|| "Direct peer channel ended".to_string()),
+            _ = self.stopped.cancelled() => Err("Direct peer channel closed".to_string()),
+        }?;
+        self.gate.lock().map_err(|_|"Direct authority lock failed")?.with_current(||Ok(value))
     }
     pub fn close(&self) {
         self.stopped.cancel();
@@ -158,9 +176,12 @@ impl Drop for DirectChannel {
 pub struct Peer {
     pc: Arc<RTCPeerConnection>,
     created: tokio::time::Instant,
+    gate:EffectGate,
+    _relay_scope:native_ice::relay_authority::RelayAuthorityScope,
 }
 impl Peer {
     pub fn alive(&self) -> bool {
+        if self.gate.with_current(||Ok(())).is_err(){return false;}
         match self.pc.connection_state() {
             RTCPeerConnectionState::Connected | RTCPeerConnectionState::Disconnected => true,
             RTCPeerConnectionState::New | RTCPeerConnectionState::Connecting => {
@@ -181,7 +202,7 @@ impl Peer {
             .create_data_channel(CHANNEL, None)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(DirectChannel::attach(dc))
+        Ok(DirectChannel::attach(dc,self.gate.clone()))
     }
 }
 impl Drop for Peer {
@@ -195,9 +216,13 @@ impl Drop for Peer {
     }
 }
 
-async fn new_peer() -> Result<Arc<Peer>, String> {
+async fn new_peer(gate:EffectGate) -> Result<Arc<Peer>, String> {
     // STUN discovers addresses; no TURN or other application relay is configured.
+    let relay_scope=native_ice::relay_authority::register(Arc::new(gate.clone())).map_err(|_|"Native host ICE admission refused")?;
+    let mut entropy=[0u8;32];getrandom_04::fill(&mut entropy).map_err(|_|"System entropy unavailable")?;
+    let mut setting=SettingEngine::default();setting.set_ice_credentials(relay_scope.ufrag().to_owned(),hex::encode(entropy));
     let pc = APIBuilder::new()
+        .with_setting_engine(setting)
         .build()
         .new_peer_connection(RTCConfiguration {
             ice_servers: vec![RTCIceServer {
@@ -243,6 +268,8 @@ async fn new_peer() -> Result<Arc<Peer>, String> {
     Ok(Arc::new(Peer {
         pc,
         created: tokio::time::Instant::now(),
+        gate,
+        _relay_scope:relay_scope,
     }))
 }
 
@@ -266,7 +293,7 @@ async fn local_description(peer: &Peer, offer: bool) -> Result<Value, String> {
         .local_description()
         .await
         .ok_or("Missing direct peer description")?;
-    if description.sdp.len() > 24 * 1024 {
+    if description.sdp.len() > 60 * 1024 {
         return Err("Direct peer description exceeds its limit".into());
     }
     Ok(
@@ -284,7 +311,7 @@ fn remote_description(value: Value, offer: bool) -> Result<RTCSessionDescription
     }
     let sdp = value["sdp"]
         .as_str()
-        .filter(|s| s.len() <= 24 * 1024 && s.starts_with("v=0\r\n"))
+        .filter(|s| s.len() <= 60 * 1024 && s.starts_with("v=0\r\n"))
         .ok_or("Invalid direct peer description")?;
     // A malicious introducer cannot silently replace direct service with TURN.
     if sdp.lines().any(|line| {
@@ -307,12 +334,13 @@ fn remote_description(value: Value, offer: bool) -> Result<RTCSessionDescription
 
 /// Answer one authenticated introduction. The returned peer belongs to the
 /// host's peer registry, never to the introducer socket or registration lease.
-pub async fn answer(offer: Value, handler: ChannelHandler) -> Result<(Arc<Peer>, Value), String> {
-    let peer = new_peer().await?;
+pub async fn answer(offer: Value, handler: ChannelHandler, gate:EffectGate) -> Result<(Arc<Peer>, Value), String> {
+    let peer = new_peer(gate.clone()).await?;
     let weak = Arc::downgrade(&peer.pc);
     peer.pc.on_data_channel(Box::new(move |dc| {
         let handler = handler.clone();
         let weak = weak.clone();
+        let gate=gate.clone();
         Box::pin(async move {
             if dc.label() == CONTROL {
                 return;
@@ -325,7 +353,7 @@ pub async fn answer(offer: Value, handler: ChannelHandler) -> Result<(Arc<Peer>,
                 let _ = dc.close().await;
                 return;
             }
-            let channel = DirectChannel::attach(dc);
+            let channel = DirectChannel::attach(dc,gate);
             tokio::spawn(async move {
                 handler(channel).await;
             });
@@ -341,8 +369,8 @@ pub async fn answer(offer: Value, handler: ChannelHandler) -> Result<(Arc<Peer>,
 
 /// Reuse the connection after the introduction; subsequent channels do not
 /// contact Monolith. A new introduction is needed only after peer failure.
-pub async fn connect(socket_url: &str, host: &str) -> Result<DirectChannel, String> {
-    let key = format!("{host}|{socket_url}");
+pub async fn connect(socket_url: &str, trust: &HostTrust) -> Result<DirectChannel, String> {
+    let key = format!("{}|{}|{}|{}|{socket_url}",trust.host_id,trust.root_sha256,trust.epoch,trust.checkpoint_sha256);
     let cell = {
         let mut peers = PEERS.lock().await;
         peers.retain(|_, cell| {
@@ -354,7 +382,7 @@ pub async fn connect(socket_url: &str, host: &str) -> Result<DirectChannel, Stri
         }
         peers.entry(key.clone()).or_default().clone()
     };
-    match cell.get_or_init(|| introduce(socket_url, host)).await {
+    match cell.get_or_init(|| introduce(socket_url, trust)).await {
         Ok(peer) => peer.channel().await,
         Err(error) => {
             let mut peers = PEERS.lock().await;
@@ -369,26 +397,30 @@ pub async fn connect(socket_url: &str, host: &str) -> Result<DirectChannel, Stri
     }
 }
 
-async fn introduce(socket_url: &str, host: &str) -> Result<Arc<Peer>, String> {
+async fn introduce(socket_url: &str, trust: &HostTrust) -> Result<Arc<Peer>, String> {
     tokio::time::timeout(TIMEOUT, async {
-        let (mut socket, _) = connect_async(socket_url).await.map_err(|e| e.to_string())?;
-        let hello = ClientHandshake::new();
+        let (mut socket, _) = connect_wss(socket_url).await.map_err(|e| e.to_string())?;
+        let hello = ClientHandshake::new(trust)?;
         socket.send(Message::Text(json!({ "type": "tunnel_open", "hello": hello.hello() }).to_string().into())).await.map_err(|e| e.to_string())?;
         let welcome = next_signal(&mut socket).await?;
         if welcome["type"] != "tunnel_hello" { return Err("Host rejected introduction".into()); }
-        let mut cipher = hello.finish(host, welcome["hello"].as_str().ok_or("Missing host authentication")?)?;
-        let peer = new_peer().await?;
+        let mut cipher = hello.finish(welcome["hello"].as_str().ok_or("Missing host authentication")?)?;
+        let gate=checkpoint_gate(&cipher.host_checkpoint());
+        let peer = new_peer(gate.clone()).await?;
         let control = peer.pc.create_data_channel(CONTROL, None).await.map_err(|e| e.to_string())?;
         let opened = Arc::new(Notify::new()); let notify = opened.clone();
         control.on_open(Box::new(move || Box::pin(async move { notify.notify_one(); })));
         let offer = local_description(&peer, true).await?;
         let packets = cipher.seal(&offer)?;
-        if packets.len() != 1 { return Err("Direct introduction exceeds its limit".into()); }
-        socket.send(Message::Text(json!({ "type": "peer_offer", "sequence": packets[0].sequence, "data": packets[0].data }).to_string().into())).await.map_err(|e| e.to_string())?;
-        let answer = next_signal(&mut socket).await?;
-        if answer["type"] != "peer_answer" { return Err("Host did not answer introduction".into()); }
-        let packet: Packet = serde_json::from_value(answer).map_err(|_| "Invalid introduction")?;
-        let description = cipher.open(&packet)?.ok_or("Incomplete introduction")?;
+        if packets.is_empty()||packets.len()>2 { return Err("Direct introduction exceeds its limit".into()); }
+        for packet in packets{gate.run(socket.send(Message::Text(json!({"type":"peer_offer","sequence":packet.sequence,"data":packet.data}).to_string().into()))).await?.map_err(|e|e.to_string())?;}
+        let mut description=None;
+        for _ in 0..2{let answer=gate.run(next_signal(&mut socket)).await??;
+            if answer["type"]!="peer_answer"{return Err("Host did not answer introduction".into());}
+            let packet:Packet=serde_json::from_value(answer).map_err(|_|"Invalid introduction")?;
+            description=cipher.open(&packet)?;if description.is_some(){break;}}
+        let description=description.ok_or("Incomplete introduction")?;
+        if serde_json::to_vec(&description).map_err(|_|"Invalid introduction")?.len()>64*1024{return Err("Direct introduction exceeds its limit".into());}
         peer.pc.set_remote_description(remote_description(description, false)?).await.map_err(|e| e.to_string())?;
         // Close the rendezvous before any application operation can begin.
         let _ = socket.close(None).await;

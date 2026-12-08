@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod media_state;
 pub mod native_frame;
+pub mod native_carrier;
 #[path = "native_service.rs"]
 pub mod service;
 mod speech_dsp;

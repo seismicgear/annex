@@ -8,6 +8,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPaths } from './native-build-environment.mjs';
 import { validateInventory } from './array-release.mjs';
 import { verifyUpdaterSignature } from './stage-desktop-release.mjs';
 
@@ -19,7 +20,8 @@ async function sha(file) {
 
 function officialSigner(file) {
   assert.ok(process.env.TAURI_SIGNING_PRIVATE_KEY, 'Approved updater signing authority required');
-  const cli = fileURLToPath(new URL('../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js', import.meta.url));
+  const source = fileURLToPath(new URL('..', import.meta.url));
+  const cli = join(buildPaths(source).tauriTools, 'node_modules/@tauri-apps/cli/tauri.js');
   try {
     // The existing release key/password are read from environment by the
     // official signer, never interpolated into arguments or printed.

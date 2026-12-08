@@ -1,5 +1,6 @@
 import { sha512 } from '@noble/hashes/sha2.js';
 import { concatBytes } from '@noble/hashes/utils.js';
+import type { RecordChannel } from './native-record-port';
 import { BrowserDtlsProvider } from './browser-dtls-provider';
 import { createBrowserMedia, prepareBrowserMedia, type BrowserMedia } from './browser-media-provider';
 import { PreparedVoiceLeaf, VOICE_PLAN, authenticationContext, equal } from './native-voice-authority';
@@ -31,8 +32,8 @@ export class NativeRecordSession {
   private frames=new Map<string,FrameParts>();private frameBytes=0;private sequence=new Map<number,number>();
   private lastLease=performance.now();
   private constructor(private readonly provider:BrowserDtlsProvider,private readonly authority:PreparedVoiceLeaf,
-    private readonly peerFingerprint:Uint8Array,private readonly channel:RTCDataChannel,private readonly callbacks:RecordCallbacks){}
-  static async create(provider:BrowserDtlsProvider,authority:PreparedVoiceLeaf,peerFingerprint:Uint8Array,channel:RTCDataChannel,callbacks:RecordCallbacks):Promise<NativeRecordSession>{
+    private readonly peerFingerprint:Uint8Array,private readonly channel:RecordChannel,private readonly callbacks:RecordCallbacks){}
+  static async create(provider:BrowserDtlsProvider,authority:PreparedVoiceLeaf,peerFingerprint:Uint8Array,channel:RecordChannel,callbacks:RecordCallbacks):Promise<NativeRecordSession>{
     if(!channel.ordered||channel.maxRetransmits!==null||channel.maxPacketLifeTime!==null)fail();
     await prepareBrowserMedia();authority.current();
     const result=new NativeRecordSession(provider,authority,peerFingerprint.slice(),channel,callbacks);channel.binaryType='arraybuffer';

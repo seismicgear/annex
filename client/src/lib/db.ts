@@ -48,6 +48,31 @@ export async function saveIdentity(identity: StoredIdentity): Promise<void> {
   await db.put(IDENTITY_STORE, identity);
 }
 
+/** Record selection without overwriting newer credentials or recreating a deleted identity. */
+export async function recordIdentityUse(id: string, lastUsedAt: string, assertCurrent: () => void): Promise<void> {
+  assertCurrent();
+  const db = await getDb();
+  assertCurrent();
+  const tx = db.transaction(IDENTITY_STORE, 'readwrite');
+  const completed = tx.done;
+  // Keep the rejection observed if a selection is retired while an IDB request
+  // is pending; the original failure is still returned to the caller below.
+  void completed.catch(() => {});
+  try {
+    const current = await tx.store.get(id) as StoredIdentity | undefined;
+    assertCurrent();
+    if (!current) throw new Error('The selected identity is no longer stored on this device');
+    await tx.store.put({ ...current, lastUsedAt });
+    assertCurrent();
+    await completed;
+    assertCurrent();
+  } catch (failure) {
+    try { tx.abort(); } catch { /* A completed timestamp-only write needs no rollback. */ }
+    await completed.catch(() => {});
+    throw failure;
+  }
+}
+
 /** Retrieve an identity by its ID. */
 export async function getIdentity(id: string): Promise<StoredIdentity | undefined> {
   const db = await getDb();

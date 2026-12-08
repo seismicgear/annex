@@ -1,124 +1,87 @@
-//! Endpoint-only authenticated encryption for the content-blind public router.
-//! Wire specification and cross-language vectors: docs/protocol/public-host.md.
-
-use base64::{engine::general_purpose::STANDARD, Engine};
-use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
-    ChaCha20Poly1305, Nonce,
-};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+//! Current fixed-size host introduction and endpoint-only record encryption.
+//! XWing requires ML-KEM-768 and contributory X25519; both host signatures cover
+//! the identical complete introduction. Owner pins are never taken from a reply.
+use base64::{engine::general_purpose::STANDARD,Engine};
+use chacha20poly1305::{aead::{Aead,KeyInit,Payload},ChaCha20Poly1305,Nonce};
 use hkdf::Hkdf;
-use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use sha2_11::{Digest, Sha256};
-use x25519_dalek::{PublicKey, StaticSecret};
+use hpke::{kem::{Kem,XWingRejectNonContrib},Deserializable,Serializable};
+use serde::{Deserialize,Serialize};
+use sha2_11::{Digest,Sha256};
 use zeroize::Zeroize;
-
-const DOMAIN: &[u8] = b"annex-content-blind-v2";
-// Leave room for base64 and envelope bytes within a 64 KiB data-channel message.
-const CHUNK: usize = 32 * 1024;
-const MAX_CHUNK: usize = 48 * 1024;
-const MAX_FRAME: usize = 8 * 1024 * 1024;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Packet {
-    pub sequence: u64,
-    pub data: String,
+use std::sync::Arc;
+use crate::{host_checkpoint::{self as wire,HostCheckpoint,HostTrust},host_custody::{HostIdentity,HostConnectionAuthority,now}};
+const DOMAIN:&[u8]=b"annex-host-introduction-v3";
+const SIGNATURE_START:usize=42128;
+const SIGNATURE_END:usize=46819;
+const CHUNK:usize=32*1024;
+const MAX_CHUNK:usize=48*1024;
+const MAX_FRAME:usize=8*1024*1024;
+type XWing=XWingRejectNonContrib;
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct Packet{pub sequence:u64,pub data:String}
+pub struct Cipher{
+    outbound:[u8;32],inbound:[u8;32],transcript:[u8;32],sent:u64,received:u64,fragments:Vec<u8>,failed:bool,
+    checkpoint:HostCheckpoint,connection:Option<HostConnectionAuthority>,
 }
-
-pub struct Cipher {
-    outbound: [u8; 32],
-    inbound: [u8; 32],
-    transcript: [u8; 32],
-    sent: u64,
-    received: u64,
-    fragments: Vec<u8>,
-    failed: bool,
+impl Drop for Cipher{
+    fn drop(&mut self){self.outbound.zeroize();self.inbound.zeroize();self.fragments.zeroize();
+        if let Some(connection)=&self.connection{connection.close();}}
 }
-
-impl Drop for Cipher {
-    fn drop(&mut self) {
-        self.outbound.zeroize();
-        self.inbound.zeroize();
-        self.fragments.zeroize();
+fn decode(value:&str,length:usize)->Result<Vec<u8>,String>{
+    if value.len()!=length.div_ceil(3)*4{return Err("Invalid fixed host introduction size".into());}
+    let bytes=STANDARD.decode(value).map_err(|_|"Invalid host encoding")?;
+    if bytes.len()!=length||STANDARD.encode(&bytes)!=value{return Err("Invalid host encoding".into());}Ok(bytes)
+}
+fn introduction(hello:&[u8],welcome:&[u8])->Vec<u8>{
+    [DOMAIN,hello,&welcome[..SIGNATURE_START],&welcome[SIGNATURE_END..]].concat()
+}
+fn transcript(hello:&[u8],welcome:&[u8])->[u8;32]{Sha256::digest([DOMAIN,hello,welcome].concat()).into()}
+impl Cipher{
+    fn new(mut shared:[u8;32],transcript:[u8;32],host:bool,checkpoint:HostCheckpoint,connection:Option<HostConnectionAuthority>)->Result<Self,String>{
+        if shared==[0;32]{return Err("Invalid hybrid shared secret".into());}
+        let hk=Hkdf::<Sha256>::new(Some(&transcript),&shared);
+        let mut c2h=[0u8;32];let mut h2c=[0u8;32];
+        let result=(||{
+            hk.expand(&[DOMAIN,b"/client-to-host"].concat(),&mut c2h).map_err(|_|"Invalid host key derivation")?;
+            hk.expand(&[DOMAIN,b"/host-to-client"].concat(),&mut h2c).map_err(|_|"Invalid host key derivation")?;
+            Ok::<(),String>(())
+        })();shared.zeroize();result?;
+        let (outbound,inbound)=if host{(h2c,c2h)}else{(c2h,h2c)};c2h.zeroize();h2c.zeroize();
+        Ok(Self{outbound,inbound,transcript,sent:0,received:0,fragments:Vec::new(),failed:false,checkpoint,connection})
     }
-}
-
-fn decode(value: &str, length: usize) -> Result<Vec<u8>, String> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| "Invalid tunnel encoding")?;
-    if bytes.len() != length || STANDARD.encode(&bytes) != value {
-        return Err("Invalid tunnel handshake".into());
-    }
-    Ok(bytes)
-}
-
-fn transcript(identity: &[u8], hello: &[u8], ephemeral: &[u8]) -> Vec<u8> {
-    [DOMAIN, identity, hello, ephemeral].concat()
-}
-
-impl Cipher {
-    fn new(mut shared: [u8; 32], transcript: [u8; 32], host: bool) -> Result<Self, String> {
-        if shared == [0; 32] {
-            return Err("Invalid tunnel peer key".into());
+    pub fn accept(identity:&Arc<HostIdentity>,hello:&str)->Result<(Self,String),String>{
+        let hello=decode(hello,wire::HELLO_BYTES)?;
+        wire::require_header(&hello,wire::HELLO_BYTES,1,1)?;
+        let trust=identity.trust();
+        if hello[16..48]!=wire::hex32(&trust.host_id)?||hello[48..80]!=wire::hex32(&trust.root_sha256)?
+            ||wire::number(&hello,80)!=trust.epoch||hello[88..120]!=wire::hex32(&trust.checkpoint_sha256)?
+            ||hello[1368..].iter().any(|x|*x!=0)||hello[120..152].iter().all(|x|*x==0){
+            return Err("Host introduction does not match current owner authority".into());
         }
-        let hk = Hkdf::<Sha256>::new(Some(&transcript), &shared);
-        let mut c2h = [0u8; 32];
-        let mut h2c = [0u8; 32];
-        hk.expand(&[DOMAIN, b"/client-to-host"].concat(), &mut c2h)
-            .map_err(|_| "Invalid tunnel key")?;
-        hk.expand(&[DOMAIN, b"/host-to-client"].concat(), &mut h2c)
-            .map_err(|_| "Invalid tunnel key")?;
-        shared.zeroize();
-        let (outbound, inbound) = if host { (h2c, c2h) } else { (c2h, h2c) };
-        c2h.zeroize();
-        h2c.zeroize();
-        Ok(Self {
-            outbound,
-            inbound,
-            transcript,
-            sent: 0,
-            received: 0,
-            fragments: Vec::new(),
-            failed: false,
+        identity.with_current(||{
+            let public=<XWing as Kem>::PublicKey::from_bytes(&hello[152..1368]).map_err(|_|"Invalid XWing public key")?;
+            let (shared,encapsulation)=XWing::encap(&public,None).map_err(|_|"XWing encapsulation failed")?;
+            let mut welcome=vec![0u8;wire::WELCOME_BYTES];welcome[..16].copy_from_slice(&wire::header(2,2));
+            welcome[16..40976].copy_from_slice(identity.checkpoint().bytes());
+            getrandom_04::fill(&mut welcome[40976..41008]).map_err(|_|"System entropy unavailable")?;
+            welcome[41008..SIGNATURE_START].copy_from_slice(encapsulation.to_bytes().as_slice());
+            let signature=identity.sign_introduction(&introduction(&hello,&welcome))?;
+            welcome[SIGNATURE_START..SIGNATURE_END].copy_from_slice(&signature);
+            let mut secret=[0u8;32];secret.copy_from_slice(shared.0.as_slice());
+            let connection=HostConnectionAuthority::admitted(identity.clone());
+            let cipher=Self::new(secret,transcript(&hello,&welcome),true,identity.checkpoint().clone(),Some(connection))?;
+            secret.zeroize();Ok((cipher,STANDARD.encode(&welcome)))
         })
     }
-
-    pub fn accept(key: &SigningKey, hello: &str) -> Result<(Self, String), String> {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let result = Self::accept_with_seed(key, hello, seed);
-        seed.zeroize();
-        result
+    pub fn host_checkpoint(&self)->HostCheckpoint{self.checkpoint.clone()}
+    pub fn connection_authority(&self)->Result<HostConnectionAuthority,String>{
+        self.check_current()?;self.connection.clone().ok_or_else(||"Only the accepting endpoint owns a forwarding capability".into())
     }
-
-    fn accept_with_seed(
-        key: &SigningKey,
-        hello: &str,
-        seed: [u8; 32],
-    ) -> Result<(Self, String), String> {
-        let hello = decode(hello, 64)?;
-        let ephemeral = StaticSecret::from(seed);
-        let public = PublicKey::from(&ephemeral);
-        let client =
-            PublicKey::from(<[u8; 32]>::try_from(&hello[..32]).map_err(|_| "Invalid peer key")?);
-        let text = transcript(key.verifying_key().as_bytes(), &hello, public.as_bytes());
-        let cipher = Self::new(
-            ephemeral.diffie_hellman(&client).to_bytes(),
-            Sha256::digest(&text).into(),
-            true,
-        )?;
-        let signature = key.sign(&text);
-        let welcome = [
-            key.verifying_key().as_bytes().as_slice(),
-            public.as_bytes().as_slice(),
-            signature.to_bytes().as_slice(),
-        ]
-        .concat();
-        Ok((cipher, STANDARD.encode(welcome)))
+    pub fn check_current(&self)->Result<(),String>{
+        if self.failed{return Err("Host connection is closed".into());}
+        self.checkpoint.check_active(now()?)?;
+        if let Some(connection)=&self.connection{connection.check_current()?;}Ok(())
     }
-
     fn nonce(sequence: u64) -> [u8; 12] {
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&sequence.to_be_bytes());
@@ -126,9 +89,7 @@ impl Cipher {
     }
 
     pub fn seal(&mut self, value: &serde_json::Value) -> Result<Vec<Packet>, String> {
-        if self.failed {
-            return Err("Tunnel is closed".into());
-        }
+        self.check_current()?;
         let mut bytes = serde_json::to_vec(value).map_err(|_| "Invalid tunnel JSON")?;
         if bytes.len() > MAX_FRAME {
             return Err("Tunnel frame exceeds its limit".into());
@@ -176,6 +137,7 @@ impl Cipher {
     }
 
     fn open_inner(&mut self, packet: &Packet) -> Result<Option<serde_json::Value>, String> {
+        self.check_current()?;
         if self.failed || packet.sequence != self.received || self.received > u32::MAX as u64 {
             return Err("Tunnel replay or missing packet".into());
         }
@@ -229,135 +191,40 @@ impl Cipher {
     }
 }
 
-pub struct ClientHandshake {
-    secret: StaticSecret,
-    hello: [u8; 64],
+
+pub struct ClientHandshake{
+    secret:<XWing as Kem>::PrivateKey,hello:Vec<u8>,trust:HostTrust,
 }
-impl Default for ClientHandshake {
-    fn default() -> Self {
-        Self::new()
+impl ClientHandshake{
+    pub fn new(trust:&HostTrust)->Result<Self,String>{
+        wire::hex32(&trust.host_id)?;wire::hex32(&trust.root_sha256)?;wire::hex32(&trust.checkpoint_sha256)?;
+        if trust.epoch==0{return Err("Host owner epoch must be positive".into());}
+        let (secret,public)=XWing::gen_keypair();
+        let mut hello=vec![0u8;wire::HELLO_BYTES];hello[..16].copy_from_slice(&wire::header(1,1));
+        hello[16..48].copy_from_slice(&wire::hex32(&trust.host_id)?);hello[48..80].copy_from_slice(&wire::hex32(&trust.root_sha256)?);
+        hello[80..88].copy_from_slice(&trust.epoch.to_be_bytes());hello[88..120].copy_from_slice(&wire::hex32(&trust.checkpoint_sha256)?);
+        getrandom_04::fill(&mut hello[120..152]).map_err(|_|"System entropy unavailable")?;
+        hello[152..1368].copy_from_slice(public.to_bytes().as_slice());Ok(Self{secret,hello,trust:trust.clone()})
     }
-}
-impl ClientHandshake {
-    pub fn new() -> Self {
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let secret = StaticSecret::from(seed);
-        seed.zeroize();
-        let mut hello = [0u8; 64];
-        hello[..32].copy_from_slice(PublicKey::from(&secret).as_bytes());
-        rand::rngs::OsRng.fill_bytes(&mut hello[32..]);
-        Self { secret, hello }
-    }
-    pub fn hello(&self) -> String {
-        STANDARD.encode(self.hello)
-    }
-    pub fn finish(self, host: &str, welcome: &str) -> Result<Cipher, String> {
-        let bytes = decode(welcome, 128)?;
-        if hex::encode(Sha256::digest(&bytes[..32])) != host {
-            return Err("The router returned a different server identity".into());
+    pub fn hello(&self)->String{STANDARD.encode(&self.hello)}
+    pub fn finish(self,welcome:&str)->Result<Cipher,String>{
+        let bytes=decode(welcome,wire::WELCOME_BYTES)?;
+        wire::require_header(&bytes,wire::WELCOME_BYTES,2,2)?;
+        if bytes[SIGNATURE_END..].iter().any(|x|*x!=0)||bytes[40976..41008].iter().all(|x|*x==0){
+            return Err("Invalid current host introduction".into());
         }
-        let key = VerifyingKey::from_bytes(bytes[..32].try_into().map_err(|_| "Invalid host key")?)
-            .map_err(|_| "Invalid host key")?;
-        let public =
-            PublicKey::from(<[u8; 32]>::try_from(&bytes[32..64]).map_err(|_| "Invalid peer key")?);
-        let text = transcript(key.as_bytes(), &self.hello, public.as_bytes());
-        key.verify_strict(
-            &text,
-            &Signature::from_slice(&bytes[64..]).map_err(|_| "Invalid host signature")?,
-        )
-        .map_err(|_| "The server did not authenticate this connection")?;
-        Cipher::new(
-            self.secret.diffie_hellman(&public).to_bytes(),
-            Sha256::digest(&text).into(),
-            false,
-        )
+        let checkpoint=HostCheckpoint::verify(&bytes[16..40976],&self.trust,now()?)?;
+        checkpoint.leaf.verify(&introduction(&self.hello,&bytes),&bytes[SIGNATURE_START..SIGNATURE_END]).map_err(|_|"Both current host signatures are required")?;
+        let encapsulation=<XWing as Kem>::EncappedKey::from_bytes(&bytes[41008..SIGNATURE_START]).map_err(|_|"Invalid XWing encapsulation")?;
+        let shared=XWing::decap(&self.secret,None,&encapsulation).map_err(|_|"Hybrid host key establishment failed")?;
+        let mut secret=[0u8;32];secret.copy_from_slice(shared.0.as_slice());
+        let result=Cipher::new(secret,transcript(&self.hello,&bytes),false,checkpoint,None);
+        secret.zeroize();result
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn vectors() -> serde_json::Value {
-        serde_json::from_str(include_str!(
-            "../../../docs/protocol/fixtures/public-host-v2.json"
-        ))
-        .unwrap()
-    }
-    fn seed(v: &serde_json::Value, name: &str) -> [u8; 32] {
-        hex::decode(v[name].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap()
-    }
-    fn pair() -> (Cipher, Cipher) {
-        let v = vectors();
-        let key = SigningKey::from_bytes(&seed(&v, "identitySeed"));
-        let hello = ClientHandshake {
-            secret: StaticSecret::from(seed(&v, "clientSeed")),
-            hello: STANDARD
-                .decode(v["hello"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap(),
-        };
-        let (host, welcome) =
-            Cipher::accept_with_seed(&key, &hello.hello(), seed(&v, "serverSeed")).unwrap();
-        assert_eq!(welcome, v["welcome"].as_str().unwrap());
-        let client = hello.finish(v["host"].as_str().unwrap(), &welcome).unwrap();
-        (client, host)
-    }
-    #[test]
-    fn matches_independent_openssl_and_typescript_vectors() {
-        let v = vectors();
-        let (mut client, mut host) = pair();
-        let request: Packet = serde_json::from_value(v["requestPacket"].clone()).unwrap();
-        let response: Packet = serde_json::from_value(v["responsePacket"].clone()).unwrap();
-        assert_eq!(client.seal(&v["request"]).unwrap()[0].data, request.data);
-        assert_eq!(host.open(&request).unwrap(), Some(v["request"].clone()));
-        assert_eq!(host.seal(&v["response"]).unwrap()[0].data, response.data);
-        assert_eq!(client.open(&response).unwrap(), Some(v["response"].clone()));
-    }
-    #[test]
-    fn rejects_replay_tampering_reflection_and_missing_packets() {
-        let v = vectors();
-        let packet: Packet = serde_json::from_value(v["requestPacket"].clone()).unwrap();
-        let (_, mut host) = pair();
-        host.open(&packet).unwrap();
-        assert!(host.open(&packet).is_err());
-        assert!(pair().0.open(&packet).is_err());
-        let mut altered = packet.clone();
-        altered.sequence = 1;
-        assert!(pair().1.open(&altered).is_err());
-        let mut bytes = STANDARD.decode(&packet.data).unwrap();
-        bytes[12] ^= 1;
-        altered.sequence = 0;
-        altered.data = STANDARD.encode(bytes);
-        assert!(pair().1.open(&altered).is_err());
-    }
-    #[test]
-    fn large_application_frames_are_reassembled_only_after_authentication() {
-        let (mut client, mut host) = pair();
-        let value = serde_json::json!({"content":"private file bytes ".repeat(60_000)});
-        let packets = client.seal(&value).unwrap();
-        assert!(packets.len() > 10);
-        for packet in &packets[..packets.len() - 1] {
-            assert!(host.open(packet).unwrap().is_none());
-        }
-        assert_eq!(host.open(packets.last().unwrap()).unwrap(), Some(value));
-        assert!(packets.iter().all(|packet| packet.data.len() < 100_000));
-    }
-    #[test]
-    fn rejects_wrong_host_identity_and_noncontributory_client_key() {
-        let v = vectors();
-        let hello = ClientHandshake::new();
-        assert!(hello
-            .finish(&"0".repeat(64), v["welcome"].as_str().unwrap())
-            .is_err());
-        let key = SigningKey::from_bytes(&seed(&v, "identitySeed"));
-        assert!(
-            Cipher::accept_with_seed(&key, &STANDARD.encode([0; 64]), seed(&v, "serverSeed"))
-                .is_err()
-        );
-    }
-}
+// Original v2 fixtures retain their original meaning under the explicit
+// migration-only source feature. They are never a current handshake fallback.
+#[cfg(all(test,feature="legacy-host-v2-migration"))]
+#[path="host_tunnel_legacy.rs"]
+mod legacy;

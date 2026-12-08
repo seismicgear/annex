@@ -24,11 +24,13 @@ mod deep_links;
 mod direct_host;
 mod embedded_server;
 mod host_identity;
+mod host_bridge;
 mod keyring;
 #[cfg(target_os = "macos")]
 mod macos_installer;
 mod media;
 mod native_http;
+mod native_carrier;
 mod profile;
 mod public_endpoint;
 mod public_transport;
@@ -450,6 +452,7 @@ fn main() {
         .manage(restart_environment)
         .manage(updates)
         .manage(native_http::NativeHttpState::default())
+        .manage(native_carrier::NativeCarrierState::default())
         .manage(array_wallet::ArrayWallet::from_environment(&data_dir))
         .manage(AppManagedState {
             data_dir,
@@ -541,8 +544,13 @@ fn main() {
         })
         .on_window_event(|window, event| {
             media::media_keepalive_on_window_event(window, event);
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<native_carrier::NativeCarrierState>().shutdown_window(window.label());
+            }
         })
         .invoke_handler(tauri::generate_handler![
+            native_carrier::native_carrier_open,
+            native_carrier::native_carrier_command,
             native_http::native_http_open,
             native_http::native_http_write,
             native_http::native_http_finish,
@@ -587,6 +595,7 @@ fn main() {
             // about to exit. `RunEvent::Exit` fires on every normal shutdown
             // (last window closed, quit, OS terminate) after the loop stops.
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<native_carrier::NativeCarrierState>().shutdown();
                 app_handle.state::<native_http::NativeHttpState>().shutdown();
                 let state = app_handle.state::<AppManagedState>();
                 // The spawned webrtc-server is a `std::process::Child`, whose

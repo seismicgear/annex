@@ -75,6 +75,19 @@ pub(crate) struct PeerSession {
     pc:Arc<RTCPeerConnection>,native:Arc<NativePeer>,
     pub(crate) generation:u64,pub(crate) media_state:RwLock<PublicationState>,stopped:AtomicBool,
 }
+struct OuterCarrierAuthority { peer:Weak<PeerSession> }
+impl crate::native_carrier::CarrierAuthority for OuterCarrierAuthority {
+    fn with_current(&self,effect:&mut dyn FnMut())->std::io::Result<()> {
+        let peer=self.peer.upgrade().ok_or_else(||std::io::Error::other("voice carrier retired"))?;
+        peer.native.admission.authority.with_enrolled(|| {
+            let _held=peer.media_state.read().map_err(|_|std::io::Error::other("voice publication unavailable"))?;
+            if peer.stopped.load(Ordering::Acquire)||peer.native.stopped.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"voice carrier retired"));
+            }
+            effect();Ok(())
+        }).map_err(|_|std::io::Error::new(std::io::ErrorKind::PermissionDenied,"voice authority retired"))?
+    }
+}
 impl PeerSession {
     fn stop(&self){
         {let mut state=self.media_state.write().unwrap_or_else(|p|p.into_inner());self.stopped.store(true,Ordering::Release);state.revision=state.revision.saturating_add(1);state.state=Some(MediaState{microphone:false,camera:false,screen_share:false});}
@@ -291,6 +304,15 @@ impl VoiceService {
         admission.current()?;
         if let Some(old)=room.peers.insert(pid.into(),peer){old.stop();let _=old.pc.close().await;}
         for event in self.media_states(channel){let _=self.media_state_tx.send(event);}Ok(response)
+    }
+    /// A hosted browser may use this native outer carrier only after the
+    /// independently admitted voice offer installed this exact current peer.
+    pub fn native_carrier_binding(&self,channel:&str,pid:&str)->Result<(Arc<dyn crate::native_carrier::CarrierAuthority>,Vec<IceServer>),VoiceError>{
+        let peer=self.rooms.get(channel).and_then(|room|room.peers.get(pid).map(|value|value.value().clone())).ok_or_else(refused)?;
+        if peer.stopped.load(Ordering::Acquire){return Err(refused());}
+        peer.native.admission.current()?;
+        let authority:Arc<dyn crate::native_carrier::CarrierAuthority>=Arc::new(OuterCarrierAuthority{peer:Arc::downgrade(&peer)});
+        Ok((authority,self.config.ice_servers.clone()))
     }
     fn rtc_config(&self)->RTCConfiguration{let mut ice_servers:Vec<_>=self.config.ice_servers.iter().map(|s|RTCIceServer{urls:s.urls.clone(),username:s.username.clone(),credential:s.credential.clone(),..Default::default()}).collect();if ice_servers.is_empty(){ice_servers.push(RTCIceServer{urls:vec!["stun:stun.l.google.com:19302".into()],..Default::default()});}RTCConfiguration{ice_servers,..Default::default()}}
     pub async fn handle_renegotiation_answer(&self,channel:&str,pid:&str,sdp:&str)->Result<(),VoiceError>{let peer=self.rooms.get(channel).and_then(|room|room.peers.get(pid).map(|p|p.value().clone())).ok_or_else(refused)?;peer.native.admission.current()?;if sdp.len()>65536{return Err(refused());}peer.pc.set_remote_description(RTCSessionDescription::answer(sdp.into()).map_err(crypto_error)?).await.map_err(crypto_error)?;peer.native.admission.current()}

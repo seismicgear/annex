@@ -111,6 +111,10 @@ async fn voice_config_status(Extension(state): Extension<Arc<AppState>>) -> Json
 /// Builds the application router with all routes.
 pub fn app(state: AppState) -> Router {
     let protected_routes = Router::new()
+        .route(
+            "/api/channels/{channelId}/voice/carrier",
+            post(crate::api_native_carrier::issue_handler).layer(DefaultBodyLimit::max(16)),
+        )
         .route("/api/vrp/agent-authority", get(crate::api_vrp::agent_authority_handler))
         .route(
             "/api/federation/authority-peers",
@@ -664,7 +668,11 @@ pub fn app(state: AppState) -> Router {
     // authenticates via a one-shot WS token (issued by
     // `/api/ws/token`), so it does not go through `auth_middleware`.
     // Per-message limits live inside `api_ws`.
-    let ws_routes = Router::new().route("/ws", get(api_ws::ws_handler));
+    let ws_routes = Router::new()
+        .route("/ws", get(api_ws::ws_handler))
+        // The one-use ticket is inside encrypted ws_open headers. The actual
+        // host cipher also supplies the opaque HostConnectionAuthority.
+        .route("/api/channels/{channelId}/voice/carrier", get(crate::api_native_carrier::upgrade_handler));
 
     let router = public_routes
         .merge(protected_routes)

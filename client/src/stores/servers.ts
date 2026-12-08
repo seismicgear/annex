@@ -15,6 +15,10 @@ import { useChannelsStore } from './channels';
 import { useVoiceStore } from './voice';
 import { useUsernameStore } from './usernames';
 import { clearPreviewCache } from '@/lib/link-preview';
+import { validateSavedHostOwnerLink } from '@/lib/saved-host-owner';
+
+const ownerLinkUpdates = new Map<string, AbortController>();
+let ownerLinkRevision = 0;
 
 interface ServersState {
   /** All saved server connections. */
@@ -42,6 +46,8 @@ interface ServersState {
   addRemoteServer: (baseUrl: string) => Promise<SavedServer | null>;
   /** Remove a saved server. */
   removeServer: (serverId: string) => Promise<void>;
+  /** Save an explicitly imported host owner link without replacing the identity. */
+  adoptHostOwnerLink: (serverId: string, previousUrl: string, nextUrl: string) => Promise<void>;
   /** Dismiss the last switch failure. */
   clearSwitchError: () => void;
   /**
@@ -82,7 +88,7 @@ interface ServersState {
   cleanupFailedRegistration: (serverId?: string) => Promise<void>;
 }
 
-export const useServersStore = create<ServersState>((set, get) => ({
+export const useServersStore = create<ServersState>((set, get, store) => ({
   servers: [],
   activeServerId: null,
   switching: false,
@@ -94,8 +100,9 @@ export const useServersStore = create<ServersState>((set, get) => ({
   switchEpoch: 0,
 
   loadServers: async () => {
+    const revision = ownerLinkRevision;
     const servers = await serversDb.listServers();
-    set({ servers });
+    if (revision === ownerLinkRevision) set({ servers });
   },
 
   switchServer: async (serverId: string) => {
@@ -113,56 +120,76 @@ export const useServersStore = create<ServersState>((set, get) => ({
     if (serverId === activeServerId
       && api.getApiBaseUrl().replace(/\/+$/, '') === server.baseUrl.replace(/\/+$/, '')
       && currentIdentity.identity?.id === server.identityId
-      && currentIdentity.phase === 'ready') return;
+      && currentIdentity.phase === 'ready'
+      && api.getSessionToken() !== null
+      && api.getSessionToken() === currentIdentity.identity?.sessionToken) return;
 
     // Capture prior state for rollback on failure
     const prevServerId = activeServerId;
     const prevApiBaseUrl = api.getApiBaseUrl();
     const prevIdentity = useIdentityStore.getState().identity;
-
-    // Leave or forcibly clear any active voice session BEFORE changing
-    // activeServerId. This prevents the old in-call room from being rendered
-    // under the new server's state.
-    const voiceStore = useVoiceStore.getState();
-    if (voiceStore.connectedChannelId || voiceStore.voiceToken) {
-      if (prevIdentity?.pseudonymId) {
-        // Best-effort: try to leave gracefully on the old server
-        await voiceStore.leaveCall(prevIdentity.pseudonymId).catch(() => {});
-      }
-      // Force-reset regardless of leaveCall result
-      voiceStore.forceReset();
-    }
-
-    // Clear all per-server transient state before switching so the UI
-    // never shows stale channels/messages from the previous server.
-    const channelsStore = useChannelsStore.getState();
-    channelsStore.resetServerState();
-
-    // Clear per-server caches so stale data from the previous server
-    // is never displayed under the new server's context.
-    useUsernameStore.getState().clear();
-    clearPreviewCache();
-
-    // Immediate: update active server for instant UI transition.
-    // Clear serverImageUrl so stale imagery from the previous server is never shown.
-    // Clear permissions immediately so the UI does not reuse stale capability flags.
-    useIdentityStore.setState({ permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
     const epoch = get().switchEpoch + 1;
     const targetServerId = serverId;
-    set({ activeServerId: serverId, switching: true, serverImageUrl: null, switchError: null, switchEpoch: epoch });
+    let enteredContext = false;
+    // Reserve the generation before leaveCall's first await. A slower old
+    // switch cannot claim a newer generation after another selection finishes.
+    set({ switchEpoch: epoch });
+    const assertSwitchCurrent = () => {
+      const state = get();
+      const selected = state.servers.find(value => value.id === targetServerId);
+      if (state.switchEpoch !== epoch
+        || state.activeServerId !== (enteredContext ? targetServerId : prevServerId)
+        || !selected || selected.baseUrl !== server.baseUrl || selected.identityId !== server.identityId
+        || ownerLinkUpdates.has(targetServerId)) {
+        throw new Error('A newer server connection replaced this request');
+      }
+    };
 
+    const channelsStore = useChannelsStore.getState();
     try {
+      assertSwitchCurrent();
+      // Leave or forcibly clear any active voice session BEFORE changing
+      // activeServerId. This prevents the old in-call room from being rendered
+      // under the new server's state.
+      const voiceStore = useVoiceStore.getState();
+      if (voiceStore.connectedChannelId || voiceStore.voiceToken) {
+        if (prevIdentity?.pseudonymId) {
+          // Best-effort: try to leave gracefully on the old server
+          await voiceStore.leaveCall(prevIdentity.pseudonymId).catch(() => {});
+          assertSwitchCurrent();
+        }
+        // Force-reset regardless of leaveCall result
+        voiceStore.forceReset();
+      }
 
+      // Clear all per-server transient state before switching so the UI
+      // never shows stale channels/messages from the previous server.
+      channelsStore.resetServerState();
+
+      // Clear per-server caches so stale data from the previous server
+      // is never displayed under the new server's context.
+      useUsernameStore.getState().clear();
+      clearPreviewCache();
+
+      // Immediate: update active server for instant UI transition.
+      // Clear serverImageUrl so stale imagery from the previous server is never shown.
+      // Clear permissions immediately so the UI does not reuse stale capability flags.
+      useIdentityStore.setState({ permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
+      assertSwitchCurrent();
+      enteredContext = true;
+      set({ activeServerId: serverId, switching: true, serverImageUrl: null, switchError: null, switchEpoch: epoch });
+      assertSwitchCurrent();
       // Set API base URL for cross-server requests
       api.setApiBaseUrl(server.baseUrl);
 
       // Switch identity context (also clears permissions in selectIdentity)
       const identityStore = useIdentityStore.getState();
-      await identityStore.selectIdentity(server.identityId);
+      await identityStore.selectIdentity(server.identityId, assertSwitchCurrent);
+      assertSwitchCurrent();
 
       const identity = useIdentityStore.getState().identity;
-      if (!identity?.pseudonymId) {
-        throw new Error('Identity selection failed — no pseudonym available.');
+      if (identity?.id !== server.identityId || !identity.pseudonymId) {
+        throw new Error('Identity selection failed — no matching pseudonym available.');
       }
 
       // Reconnect WebSocket to the target server with the session token
@@ -172,18 +199,23 @@ export const useServersStore = create<ServersState>((set, get) => ({
 
       // Load channels and permissions for the new server
       await channelsStore.loadChannels(identity.pseudonymId);
+      assertSwitchCurrent();
       await identityStore.loadPermissions();
+      assertSwitchCurrent();
 
       // Update last connected timestamp
-      server.lastConnectedAt = new Date().toISOString();
-      await serversDb.saveServer(server);
+      const connectedAt = new Date().toISOString();
+      await serversDb.recordConnection(server.id, server.baseUrl, connectedAt);
+      assertSwitchCurrent();
+      set(state => ({ servers: state.servers.map(value => value.id === server.id
+        ? { ...value, lastConnectedAt: connectedAt } : value) }));
 
       // Refresh cached summary and server image in background
       api.getServerSummary()
         .then((summary) => {
           const state = get();
           if (state.switchEpoch !== epoch || state.activeServerId !== targetServerId) return;
-          return serversDb.updateCachedSummary(targetServerId, summary);
+          return serversDb.updateCachedSummary(targetServerId, summary, server.baseUrl);
         })
         .catch(() => { /* stale summary retained */ });
       await get().fetchServerImage({ epoch, serverId: targetServerId });
@@ -206,23 +238,38 @@ export const useServersStore = create<ServersState>((set, get) => ({
       // A superseded switch has nothing to restore: whatever it would put
       // back has already been replaced by the switch that overtook it. It
       // reports its failure to the caller and touches no shared state.
-      if (get().switchEpoch !== epoch) {
-        throw err;
-      }
-
-      // Rollback: restore previous server context
+      try { assertSwitchCurrent(); } catch { throw err; }
+      const assertPreviousSavedLink = () => {
+        if (prevServerId) {
+          const previous = get().servers.find(value => value.id === prevServerId);
+          if (!previous || previous.baseUrl !== prevApiBaseUrl || ownerLinkUpdates.has(prevServerId)) {
+            throw new Error('The previous saved server connection changed');
+          }
+        }
+      };
+      assertPreviousSavedLink();
+      // Rollback retains the same generation through identity selection.
       api.setApiBaseUrl(prevApiBaseUrl);
+      const assertRollbackCurrent = () => {
+        assertSwitchCurrent();
+        assertPreviousSavedLink();
+        if (api.getApiBaseUrl() !== prevApiBaseUrl) {
+          throw new Error('A newer credential context replaced this rollback');
+        }
+      };
       if (prevIdentity?.id) {
-        await useIdentityStore.getState().selectIdentity(prevIdentity.id).catch(() => {});
+        await useIdentityStore.getState().selectIdentity(prevIdentity.id, assertRollbackCurrent).catch(() => {});
       }
-      // Reconnect WS to previous server and restore permissions
+      assertRollbackCurrent();
+      // Reconnect only the exact previous identity while this rollback still owns the context.
       const restoredIdentity = useIdentityStore.getState().identity;
-      if (restoredIdentity?.pseudonymId) {
+      if (restoredIdentity?.id === prevIdentity?.id && restoredIdentity?.pseudonymId) {
         channelsStore.connectWs(restoredIdentity.pseudonymId, prevApiBaseUrl || undefined, restoredIdentity.sessionToken ?? null);
         channelsStore.loadChannels(restoredIdentity.pseudonymId).catch(() => {});
         useIdentityStore.getState().loadPermissions().catch(() => {});
       }
 
+      assertRollbackCurrent();
       const errorMessage = err instanceof Error ? err.message : 'Server switch failed';
       set((state) => ({
         activeServerId: prevServerId,
@@ -337,6 +384,55 @@ export const useServersStore = create<ServersState>((set, get) => ({
     }
   },
 
+  adoptHostOwnerLink: async (serverId: string, previousUrl: string, nextUrl: string) => {
+    const next = validateSavedHostOwnerLink(previousUrl, nextUrl);
+    const server = get().servers.find(value => value.id === serverId);
+    if (!server || server.baseUrl !== previousUrl && server.baseUrl !== next.url) {
+      throw new Error('This server connection changed before the owner link could be saved');
+    }
+    const operation = new AbortController();
+    ownerLinkUpdates.get(serverId)?.abort();
+    ownerLinkUpdates.set(serverId, operation);
+    ownerLinkRevision++;
+    // Retire current callbacks before persistence. Authority import has already
+    // retired the previous checkpoint; failure must never reinstall that root.
+    if (get().activeServerId === serverId) {
+      useVoiceStore.getState().forceReset();
+      useChannelsStore.getState().resetServerState();
+      useUsernameStore.getState().clear();
+      clearPreviewCache();
+      set(state => ({ switchEpoch: state.switchEpoch + 1, switching: false, serverImageUrl: null, switchError: null }));
+      api.setApiBaseUrl(next.url);
+      useIdentityStore.setState({ permissions: null, permissionsStatus: 'idle', permissionsPseudonymId: null });
+    }
+    const epoch = get().switchEpoch;
+    const activeServerId = get().activeServerId;
+    const owns = (state: ServersState) => {
+      const selected = state.servers.find(value => value.id === serverId);
+      return !operation.signal.aborted && ownerLinkUpdates.get(serverId) === operation
+        && state.switchEpoch === epoch && state.activeServerId === activeServerId
+        && selected !== undefined && selected.identityId === server.identityId
+        && (selected.baseUrl === server.baseUrl || selected.baseUrl === next.url);
+    };
+    const unsubscribe = store.subscribe(state => { if (!owns(state)) operation.abort(); });
+    try {
+      if (!owns(get())) throw new Error('A newer server connection replaced this owner-link import');
+      const saved = await serversDb.replaceOwnerLink(serverId, previousUrl, next.url, operation.signal);
+      if (!owns(get())) throw new Error('A newer server connection replaced this owner-link import');
+      ownerLinkRevision++;
+      // Merge only the adopted address. A pending save must not restore an
+      // older persona, summary, timestamp, identity, or another server's URL.
+      set(state => owns(state) ? {
+        servers: state.servers.map(value => value.id === serverId ? { ...value, baseUrl: saved.baseUrl } : value),
+      } : state);
+    } finally {
+      unsubscribe();
+      ownerLinkRevision++;
+      if (ownerLinkUpdates.get(serverId) === operation) ownerLinkUpdates.delete(serverId);
+    }
+    // Reconnection stays explicit in the existing server switch flow.
+  },
+
   setServerPersona: async (serverId: string, personaId: string | null, accentColor?: string) => {
     const { servers } = get();
     const updatedServers = servers.map((s) =>
@@ -346,7 +442,8 @@ export const useServersStore = create<ServersState>((set, get) => ({
     );
     const updated = updatedServers.find((s) => s.id === serverId);
     if (updated) await serversDb.saveServer(updated);
-    set({ servers: updatedServers });
+    set(state => ({ servers: state.servers.map(value => value.id === serverId
+      ? { ...value, personaId, ...(accentColor ? { accentColor } : {}) } : value) }));
   },
 
   getActiveServer: () => {

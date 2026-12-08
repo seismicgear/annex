@@ -34,7 +34,10 @@ import { useIdentityStore } from '@/stores/identity';
 import { useVoiceStore } from '@/stores/voice';
 import { IdentitySetup } from '@/components/IdentitySetup';
 import { parseInviteLink } from '@/lib/invite';
-import type { InvitePayload } from '@/types';
+import type { InvitePayload, SavedServer } from '@/types';
+import { OwnerLinkDialog, hostedRoute } from '@/components/ServerHub';
+import { parseHostOwnerLink } from '@/lib/host-authority';
+import { listServers } from '@/lib/servers';
 
 
 /** Describes which optional subsystems failed during host startup. */
@@ -67,6 +70,8 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
   const [remoteUrl, setRemoteUrl] = useState('');
   const [error, setError] = useState('');
   const [showIdentityTools, setShowIdentityTools] = useState(false);
+  const [ownerRecovery, setOwnerRecovery] = useState<{ server?: SavedServer; nextUrl: string } | null>(null);
+  const [openingOwner, setOpeningOwner] = useState(false);
   const inTauri = isTauri();
   const readyCallback = useRef(onReady);
   const inviteCallback = useRef(onJoinInvite);
@@ -190,12 +195,23 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
           return;
         }
         normalized = normalizeServerUrl(url);
+        if (hostedRoute(normalized)) {
+          const owner = parseHostOwnerLink(normalized);
+          const saved = (await listServers()).find(value => {
+            const route = hostedRoute(value.baseUrl);
+            return route?.origin === owner.origin && route.hostId === owner.hostId;
+          });
+          if (saved && saved.baseUrl !== owner.url) {
+            throw new Error('This host has a saved owner link. Import its updated checkpoint or root transition before connecting.');
+          }
+          normalized = owner.url;
+        }
       } catch (err) {
         // The other two failure branches below both echo the address and say
         // what to do; this is the one a new user hits most, from a typo or a
         // pasted path. `describeServerUrlError` keeps its wording in step with
         // the same question asked by `ServerHub`'s Join-a-Server dialog.
-        setError(err instanceof Error && /invite/i.test(err.message) ? err.message : describeServerUrlError(url, err));
+        setError(err instanceof Error && /invite|owner|authority/i.test(err.message) ? err.message : describeServerUrlError(url, err));
         setPhase('choose');
         return;
       }
@@ -379,6 +395,21 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     setError('');
   };
 
+  const openOwnerRecovery = async () => {
+    setOpeningOwner(true); setError('');
+    try {
+      const owner = parseHostOwnerLink(normalizeServerUrl(remoteUrl.trim()));
+      await useServersStore.getState().loadServers();
+      const server = useServersStore.getState().servers.find(value => {
+        const route = hostedRoute(value.baseUrl);
+        return route?.origin === owner.origin && route.hostId === owner.hostId;
+      });
+      setOwnerRecovery({ server, nextUrl: owner.url });
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Enter the current owner link');
+    } finally { setOpeningOwner(false); }
+  };
+
   const handleClientSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     applyRemote(remoteUrl, false);
@@ -522,20 +553,40 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
             <input
               type="text"
               value={remoteUrl}
+              maxLength={8192}
+              disabled={openingOwner}
               onChange={(e) => setRemoteUrl(e.target.value)}
               placeholder="annex.example.com"
             />
+            {hostedRoute(remoteUrl.trim()) && (
+              <button type="button" className="secondary-btn" disabled={openingOwner}
+                onClick={() => { void openOwnerRecovery(); }}>
+                {openingOwner ? 'Opening owner link...' : 'Import owner checkpoint or root transition'}
+              </button>
+            )}
             {error && <div className="form-error" role="alert">{error}</div>}
             <button
               type="submit"
               className="primary-btn"
-              disabled={!remoteUrl.trim()}
+              disabled={openingOwner || !remoteUrl.trim()}
             >
               Connect
             </button>
           </form>
         </div>
       </div>
+      {ownerRecovery && (
+        <OwnerLinkDialog server={ownerRecovery.server} initialNextUrl={ownerRecovery.nextUrl}
+          onClose={() => setOwnerRecovery(null)} finishLabel="Back to setup"
+          onImport={async approved => {
+            if (ownerRecovery.server) {
+              await useServersStore.getState().adoptHostOwnerLink(
+                ownerRecovery.server.id, ownerRecovery.server.baseUrl, approved,
+              );
+            }
+            setRemoteUrl(approved); setError('');
+          }} />
+      )}
       {inTauri && <>
         <button className="secondary-btn" onClick={() => setShowIdentityTools(value => !value)}>
           {showIdentityTools ? 'Close identity options' : 'Restore an existing identity'}

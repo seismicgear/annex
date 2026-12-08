@@ -1,8 +1,11 @@
 import { clientHello, type TunnelCipher } from './host-tunnel-crypto';
+import { type HostOwnerLink } from './host-authority';
+import { requireActive } from './host-checkpoint';
 
 const PROTOCOL = 'annex-direct-v3';
-const peers = new Map<string, Promise<RTCPeerConnection>>();
-const MAX_SDP = 24 * 1024;
+interface AdmittedPeer{pc:RTCPeerConnection;authority:TunnelCipher}
+const peers = new Map<string, Promise<AdmittedPeer>>();
+const MAX_SDP = 60 * 1024;
 const DEADLINE = 25_000;
 
 function waitForChannel(channel: RTCDataChannel): Promise<void> {
@@ -55,14 +58,14 @@ function answerDescription(value: unknown): RTCSessionDescriptionInit {
   return { type: 'answer', sdp: answer.sdp };
 }
 
-function introduce(socketUrl: string, host: string): Promise<RTCPeerConnection> {
+async function introduce(socketUrl: string, owner: HostOwnerLink): Promise<AdmittedPeer> {
+  const hello=await clientHello(owner);
   return new Promise((resolve, reject) => {
     // STUN discovers peer addresses. There is deliberately no TURN fallback.
     const pc = new RTCPeerConnection({ iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }] });
     const control = pc.createDataChannel('annex-peer-v3');
-    const hello = clientHello();
     const socket = new WebSocket(socketUrl);
-    let cipher: TunnelCipher | undefined, answered = false, complete = false;
+    let cipher: TunnelCipher | undefined, answered = false, complete = false, answerPackets = 0;
     let queue = Promise.resolve();
     const fail = (error: unknown) => {
       if (complete) return; complete = true; clearTimeout(timer);
@@ -78,21 +81,27 @@ function introduce(socketUrl: string, host: string): Promise<RTCPeerConnection> 
         if (typeof event.data !== 'string' || event.data.length > 64 * 1024) throw new Error('Invalid introduction packet.');
         const packet = JSON.parse(event.data);
         if (!cipher && packet.type === 'tunnel_hello') {
-          cipher = hello.finish(host, packet.hello);
+          cipher = await hello.finish(packet.hello);
+          requireActive(cipher.checkpoint,Math.floor(Date.now()/1000),true);
+          cipher.signal.addEventListener('abort',()=>pc.close(),{once:true});
           const sdp = await gatherDirectOffer(pc);
           if (complete) return;
-          const packets = cipher.seal({ protocol: PROTOCOL, type: 'offer', sdp });
-          if (packets.length !== 1) throw new Error('Peer introduction exceeds its limit.');
-          socket.send(JSON.stringify({ type: 'peer_offer', ...packets[0] }));
+          const packets = await cipher.seal({ protocol: PROTOCOL, type: 'offer', sdp });
+          if (packets.length<1||packets.length>2) throw new Error('Peer introduction exceeds its limit.');
+          for(const part of packets) await cipher.effect(()=>socket.send(JSON.stringify({type:'peer_offer',...part})));
         } else if (cipher && !answered && packet.type === 'peer_answer') {
-          const answer = answerDescription(cipher.open(packet));
+          if(++answerPackets>2)throw new Error('Peer answer exceeds its bounded introduction');
+          const value=await cipher.open(packet);if(value===undefined)return;
+          if(new TextEncoder().encode(JSON.stringify(value)).length>64*1024)throw new Error('Peer answer exceeds its bound');
+          const answer = answerDescription(value);
           answered = true;
+          await cipher.effect(()=>{void 0;});
           await pc.setRemoteDescription(answer);
           socket.close(1000, 'Peers introduced');
-          cipher.destroy(); hello.destroy();
+          // The peer retains current owner authority after the introducer closes.
           await waitForChannel(control);
           if (complete) return;
-          complete = true; clearTimeout(timer); resolve(pc);
+          complete = true; clearTimeout(timer); resolve({pc,authority:cipher});
         } else throw new Error('Unexpected introduction packet.');
       }).catch(fail);
     };
@@ -102,20 +111,20 @@ function introduce(socketUrl: string, host: string): Promise<RTCPeerConnection> 
 /** One introduction per live peer, followed by independent ordered channels.
  * Every subsequent request uses the existing peer even if Monolith is offline.
  */
-export async function openDirectChannel(socketUrl: string, host: string): Promise<RTCDataChannel> {
-  const key = `${host}|${socketUrl}`;
+export async function openDirectChannel(socketUrl: string, owner: HostOwnerLink): Promise<RTCDataChannel> {
+  const key = `${owner.url}|${socketUrl}`;
   let pending = peers.get(key);
   if (!pending) {
     if (peers.size >= 64) throw new Error('Too many direct server connections.');
-    pending = introduce(socketUrl, host);
+    pending = introduce(socketUrl, owner);
     peers.set(key, pending);
     const current = pending;
-    void pending.then(pc => {
+    void pending.then(({pc,authority}) => {
       let disconnected: ReturnType<typeof setTimeout> | undefined;
       const retire = () => {
         clearTimeout(disconnected);
         if (peers.get(key) === current) peers.delete(key);
-        pc.removeEventListener('connectionstatechange', changed); pc.close();
+        pc.removeEventListener('connectionstatechange', changed); pc.close(); authority.destroy();
       };
       const changed = () => {
         clearTimeout(disconnected);
@@ -125,13 +134,13 @@ export async function openDirectChannel(socketUrl: string, host: string): Promis
       pc.addEventListener('connectionstatechange', changed); changed();
     }, () => { if (peers.get(key) === current) peers.delete(key); });
   }
-  const pc = await pending;
-  const channel = pc.createDataChannel('annex-application-v3');
+  const {pc,authority} = await pending;
+  const channel = await authority.effect(()=>pc.createDataChannel('annex-application-v3'));
   try { await waitForChannel(channel); return channel; }
   catch (error) { channel.close(); throw error; }
 }
 
 export function closeDirectPeers(): void {
-  for (const pending of peers.values()) void pending.then(pc => pc.close(), () => {});
+  for (const pending of peers.values()) void pending.then(({pc,authority})=>{pc.close();authority.destroy();}, () => {});
   peers.clear();
 }

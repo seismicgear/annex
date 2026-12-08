@@ -125,6 +125,7 @@ pub(crate) async fn start_embedded_server(
         *guard = Some(ServerState {
             url: url.clone(),
             database_path,
+            host_router: router.clone(),
             shutdown: shutdown.clone(),
             shutdown_complete,
         });

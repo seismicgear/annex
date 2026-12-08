@@ -183,6 +183,7 @@ pub fn with_effect_database<T>(state:&AppState,effect:impl FnOnce(&Connection)->
     conn.execute_batch("COMMIT")?;drop(scope);Ok(result)
 }
 pub fn check_active(state:&AppState)->Result<()>{
+    annex_federation::host_custody::check_current_request().map_err(anyhow::Error::msg)?;
     let request=ACTIVE.with(|value|value.borrow().last().cloned()).or_else(||REQUEST.try_with(Clone::clone).ok());
     if let Some(request)=request{request.check(state)?;}Ok(())
 }
@@ -194,11 +195,12 @@ pub fn admitted_peer(state:&AppState)->Result<Peer>{
 pub fn spawn_blocking<T,E,F>(state:Arc<AppState>,effect:F)->tokio::task::JoinHandle<std::result::Result<T,E>>
 where T:Send+'static,E:From<AdmissionError>+Send+'static,F:FnOnce()->std::result::Result<T,E>+Send+'static{
     let request=REQUEST.try_with(Clone::clone).ok().or_else(||ACTIVE.with(|value|value.borrow().last().cloned()));
-    tokio::task::spawn_blocking(move||{
+    let host=annex_federation::host_custody::current_connection();
+    tokio::task::spawn_blocking(move||annex_federation::host_custody::with_connection_context(host,||{
         let _scope=request.map(|request|{ACTIVE.with(|value|value.borrow_mut().push(request));ActiveScope});
         if let Err(error)=check_active(&state){return Err(E::from(AdmissionError(error.to_string())));}
         effect()
-    })
+    }))
 }
 pub fn spawn_transaction<T,E,F>(state:Arc<AppState>,effect:F)->tokio::task::JoinHandle<std::result::Result<T,E>>
 where T:Send+'static,E:From<AdmissionError>+From<anyhow::Error>+Send+'static,

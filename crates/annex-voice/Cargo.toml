@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+annex-pq = { workspace = true }
+native-ice = { package = "webrtc-ice", version = "=0.11.0", path = "../../vendor/webrtc-ice" }
+uuid = { workspace = true }
 annex-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

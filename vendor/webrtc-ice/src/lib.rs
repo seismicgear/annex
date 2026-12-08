@@ -9,6 +9,7 @@ pub mod external_ip_mapper;
 pub mod mdns;
 pub mod network_type;
 pub mod priority;
+pub mod relay_authority;
 pub mod rand;
 pub mod state;
 pub mod stats;

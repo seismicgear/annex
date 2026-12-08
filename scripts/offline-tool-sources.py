@@ -435,6 +435,202 @@ def materialize(directory, output, pin):
         os.close(lock)
 
 
+
+REGISTRY_SCHEMA = 'annex-offline-tool-registry-v1'
+MAX_CRATE_BYTES = 64 * 1024 * 1024
+MAX_REGISTRY_BYTES = 512 * 1024 * 1024
+PACKAGE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}')
+PACKAGE_VERSION = re.compile(r'[0-9][A-Za-z0-9.+-]{0,127}')
+
+
+def package_name(name, version):
+    require(isinstance(name, str) and PACKAGE_NAME.fullmatch(name)
+            and isinstance(version, str) and PACKAGE_VERSION.fullmatch(version))
+    return name + '-' + version
+
+
+def read_registry_archive(directory, package, consume):
+    root = package_name(package['name'], package['version'])
+    require(HASH.fullmatch(package['checksum']))
+    encoded = bytearray()
+    digest, length = retained(directory / (root + '.crate'), MAX_CRATE_BYTES, encoded.extend)
+    require(length > 0 and digest == package['checksum'])
+    # Authentication covers the original registry archive, before decompression
+    # or interpretation of any package-controlled path, lockfile or build code.
+    names, count, expanded = set(), 0, 0
+    with gzip.GzipFile(fileobj=io.BytesIO(encoded), mode='rb') as compressed:
+        inflated = BoundedInflated(compressed, MAX_BYTES)
+        with tarfile.open(fileobj=inflated, mode='r|') as archive:
+            for member in archive:
+                require(not member.issym() and not member.islnk() and not member.sparse)
+                name = member.name.rstrip('/') if member.isdir() else member.name
+                pieces = relative(name)
+                require(pieces[0] == root)
+                if member.isdir():
+                    continue
+                require(member.isfile() and len(pieces) > 1 and 0 <= member.size <= MAX_FILE
+                        and pieces[1:] != ['.cargo-checksum.json'] and name.casefold() not in names)
+                names.add(name.casefold())
+                count += 1
+                expanded += member.size
+                require(count <= MAX_FILES and expanded <= MAX_BYTES)
+                stream = archive.extractfile(member)
+                require(stream is not None)
+                consume('/'.join(pieces[1:]), 0o755 if member.mode & 0o111 else 0o644, member.size, stream)
+                require(not stream.read(1))
+        while True:
+            tail = inflated.read(65536)
+            if not tail:
+                break
+            require(not any(tail))
+    require(count > 0)
+    return length
+
+
+def registry_plan(directory):
+    ordinary(directory, True)
+    documents = {}
+    def document(name, mode, size, stream):
+        if name in {'Cargo.lock', 'Cargo.toml'}:
+            require(size <= 4 * 1024 * 1024 and name not in documents)
+            documents[name] = stream.read(size)
+            require(len(documents[name]) == size)
+        else:
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, 65536))
+                require(chunk)
+                remaining -= len(chunk)
+    read_registry_archive(directory, {'name': TOOL, 'version': VERSION, 'checksum': PACKAGE}, document)
+    require(set(documents) == {'Cargo.lock', 'Cargo.toml'})
+    manifest = tomllib.loads(documents['Cargo.toml'].decode('utf-8'))
+    require(manifest['package']['name'] == TOOL and manifest['package']['version'] == VERSION)
+    locked = tomllib.loads(documents['Cargo.lock'].decode('utf-8'))
+    require(isinstance(locked.get('package'), list) and 0 < len(locked['package']) <= 512)
+    required = {(TOOL, VERSION): PACKAGE}
+    for package in locked['package']:
+        package_name(package['name'], package['version'])
+        if package.get('source'):
+            require(package['source'] == 'registry+https://github.com/rust-lang/crates.io-index'
+                    and HASH.fullmatch(package.get('checksum', '')))
+            key = (package['name'], package['version'])
+            require(key not in required)
+            required[key] = package['checksum']
+        else:
+            require(package['name'] == TOOL and package['version'] == VERSION)
+    packages = [{'name': name, 'version': version, 'checksum': checksum}
+                for (name, version), checksum in sorted(required.items())]
+    tool = {'name': TOOL, 'version': VERSION, 'packageSha256': PACKAGE,
+            'lockSha256': hashlib.sha256(documents['Cargo.lock']).hexdigest()}
+    identity = {'schema': REGISTRY_SCHEMA, 'version': 1, 'tool': tool, 'packages': packages}
+    return {**identity, 'closureSha256': hashlib.sha256(canonical(identity)).hexdigest()}
+
+
+def registry_materialize(directory, output, expected_closure):
+    require(HASH.fullmatch(expected_closure))
+    plan = registry_plan(directory)
+    require(plan['closureSha256'] == expected_closure)
+    ordinary(output.parent, True)
+    lock_path = output.parent / (output.name + '.lock')
+    lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    stage = None
+    try:
+        require(stat.S_ISREG(os.fstat(lock).st_mode) and os.fstat(lock).st_nlink == 1)
+        if os.name == 'nt':
+            import msvcrt
+            if os.fstat(lock).st_size == 0:
+                os.write(lock, b'0')
+            os.lseek(lock, 0, os.SEEK_SET)
+            msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if output.exists():
+            ordinary(output, True)
+        else:
+            require(not output.is_symlink())
+            stage = Path(tempfile.mkdtemp(prefix=output.name + '.pending-', dir=output.parent))
+        inventory, seen, expanded, compressed = [], set(), 0, 0
+
+        for package in plan['packages']:
+            root = package_name(package['name'], package['version'])
+            file_hashes = {}
+            def write_member(name, mode, size, stream):
+                nonlocal expanded
+                relative_name = root + '/' + name
+                require(relative_name.casefold() not in seen and len(inventory) < MAX_FILES)
+                seen.add(relative_name.casefold())
+                expanded += size
+                require(expanded <= MAX_BYTES)
+                digest, remaining, fd = hashlib.sha256(), size, None
+                if stage:
+                    target = stage.joinpath(*relative(relative_name))
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    ordinary(target.parent, True)
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+                                 | getattr(os, 'O_BINARY', 0), 0o700 if mode & 0o111 else 0o600)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, 65536))
+                        require(chunk)
+                        digest.update(chunk)
+                        if fd is not None:
+                            offset = 0
+                            while offset < len(chunk):
+                                written = os.write(fd, chunk[offset:])
+                                require(written > 0)
+                                offset += written
+                        remaining -= len(chunk)
+                    if fd is not None:
+                        os.fsync(fd)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                file_hashes[name] = digest.hexdigest()
+                inventory.append({'path': relative_name, 'sha256': digest.hexdigest(), 'bytes': size, 'mode': mode})
+
+            compressed += read_registry_archive(directory, package, write_member)
+            require(compressed <= MAX_REGISTRY_BYTES)
+            checksum = canonical({'package': package['checksum'], 'files': file_hashes})
+            require(len(checksum) <= 16 * 1024 * 1024 and len(inventory) < MAX_FILES)
+            relative_name = root + '/.cargo-checksum.json'
+            require(relative_name.casefold() not in seen)
+            seen.add(relative_name.casefold())
+            expanded += len(checksum)
+            require(expanded <= MAX_BYTES)
+            inventory.append({'path': relative_name, 'sha256': hashlib.sha256(checksum).hexdigest(),
+                              'bytes': len(checksum), 'mode': 0o644})
+            if stage:
+                destination = stage / root / '.cargo-checksum.json'
+                with open(destination, 'xb') as stream:
+                    os.chmod(destination, 0o600)
+                    stream.write(checksum)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        inventory.sort(key=lambda value: value['path'])
+        target = stage or output
+        validate_tree(target, {entry['path']: entry for entry in inventory})
+        require(check_packages(target, plan['packages'], inventory) == plan['tool']['lockSha256'])
+        require(registry_plan(directory) == plan)
+        # The inventory is derived from authenticated archive bytes on every
+        # admission; a self-asserted package checksum cannot bless altered files.
+        receipt = {'schema': REGISTRY_SCHEMA, 'version': 1, 'repository': 'seismicgear/annex',
+                   'tool': plan['tool'], 'packages': plan['packages'], 'files': inventory,
+                   'closureSha256': expected_closure}
+        manifest_sha256 = hashlib.sha256(canonical(receipt)).hexdigest()
+        if stage:
+            os.rename(stage, output)
+            stage = None
+        return {'directory': str(output), 'manifestSha256': manifest_sha256,
+                'closureSha256': expected_closure, 'lockSha256': plan['tool']['lockSha256'],
+                'packages': len(plan['packages']), 'files': len(inventory), 'archiveBytes': compressed,
+                'expandedBytes': expanded}
+    finally:
+        if stage:
+            shutil.rmtree(stage)
+        os.close(lock)
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
@@ -446,11 +642,21 @@ def main():
     extract.add_argument('--directory', type=Path, required=True)
     extract.add_argument('--output', type=Path, required=True)
     extract.add_argument('--sha256', required=True)
+    plan = commands.add_parser('registry-plan')
+    plan.add_argument('--directory', type=Path, required=True)
+    registry = commands.add_parser('registry-materialize')
+    registry.add_argument('--directory', type=Path, required=True)
+    registry.add_argument('--output', type=Path, required=True)
+    registry.add_argument('--closure-sha256', required=True)
     arguments = parser.parse_args()
     if arguments.command == 'pack':
         result = pack(arguments.vendor.absolute(), arguments.inventory.absolute(), arguments.directory.absolute())
-    else:
+    elif arguments.command == 'materialize':
         result = materialize(arguments.directory.absolute(), arguments.output.absolute(), arguments.sha256)
+    elif arguments.command == 'registry-plan':
+        result = registry_plan(arguments.directory.absolute())
+    else:
+        result = registry_materialize(arguments.directory.absolute(), arguments.output.absolute(), arguments.closure_sha256)
     print(json.dumps(result, separators=(',', ':')))
 
 

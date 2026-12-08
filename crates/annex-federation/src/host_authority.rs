@@ -43,3 +43,22 @@ impl EffectGate {
     }
 }
 
+
+
+/// The same retained effect source is used by native ICE, TURN and TLS. It
+/// admits the actual socket poll without exporting signing keys.
+impl annex_pq::transport::TransportEffectGuard for EffectGate {
+    fn with_current(&self,effect:&mut dyn FnMut())->std::io::Result<()>{
+        EffectGate::with_current(self,||{effect();Ok(())})
+            .map_err(|_|std::io::Error::new(std::io::ErrorKind::PermissionDenied,"current host transport authority refused"))
+    }
+}
+pub fn checkpoint_gate(checkpoint:&crate::host_checkpoint::HostCheckpoint)->EffectGate{
+    struct PublicHost(crate::host_checkpoint::HostCheckpoint);
+    impl HostAuthorityFence for PublicHost{
+        fn with_current(&self,effect:&mut dyn FnMut()->Result<(),String>)->Result<(),String>{
+            self.0.require_direct(crate::host_custody::now()?)?;effect()
+        }
+    }
+    EffectGate::from_fence(Arc::new(PublicHost(checkpoint.clone())),checkpoint.expires_at)
+}

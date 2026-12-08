@@ -2,8 +2,8 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, open
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalRecord } from '@kuykendall/constellation-protocol/authority';
-import { assertNodeProtectedPath } from '@kuykendall/constellation-protocol/authority-node';
+import { canonicalRecord } from './authority-sdk.mjs';
+import { assertNodeProtectedPath } from './authority-sdk.mjs';
 import { admitSdkRuntimeArtifact, requireSdkRuntimeProvider } from './vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 import { admitSourceRelease, recheckSourceFiles, exportSourceAuthoritySnapshot, importSourceAuthoritySnapshot } from './source.mjs';
 import { configureSourceBootstrap } from './prepare-bootstrap.mjs';

@@ -3,17 +3,15 @@
 use crate::app_state::{AppManagedState, RouterSessionState};
 use serde::Serialize;
 
-const DEFAULT_GATEWAY: &str = "https://www.monolithannex.com";
-
 #[tauri::command]
 pub(crate) async fn acquire_public_endpoint(
     state: tauri::State<'_, AppManagedState>,
 ) -> Result<String, String> {
     let _lifecycle = state.server_lifecycle.lock().await;
-    let (local_url, database_path) = {
+    let (local_url, database_path, bridge) = {
         let guard = state.server.lock().map_err(|e| e.to_string())?;
         let server = guard.as_ref().ok_or("Start the embedded server first")?;
-        (server.url.clone(), server.database_path.clone())
+        (server.url.clone(), server.database_path.clone(),crate::host_bridge::HostBridge::new(server.host_router.clone(),server.shutdown.clone()))
     };
     // No public listener is established before the local founder exists.
     let context = tokio::task::spawn_blocking(move || {
@@ -24,23 +22,23 @@ pub(crate) async fn acquire_public_endpoint(
     if context.founder_pseudonym_id.is_none() {
         return Err("Create the host founder before enabling public access".into());
     }
-    let existing = state
-        .router_session
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .map(|session| (session.public_url.clone(), session.connected.clone()));
+    let (identity,approved_url)=tokio::task::spawn_blocking(||{
+        let identity=annex_federation::host_custody::HostIdentity::from_environment()?;
+        let device=annex_server::device_authority::public_invitation().map_err(|e|e.to_string())?;
+        let public_url=identity.owner_url(&device.root_sha256,device.minimum_epoch)?;
+        Ok::<_,String>((identity,public_url))
+    }).await.map_err(|e|e.to_string())??;
+    let existing={
+        let mut selected=state.router_session.lock().map_err(|e|e.to_string())?;
+        if selected.as_ref().is_some_and(|session|session.stop.is_cancelled()||session.public_url!=approved_url){
+            if let Some(previous)=selected.take(){previous.stop.cancel();}
+        }
+        selected.as_ref().map(|session|(session.public_url.clone(),session.connected.clone()))
+    };
     let (public_url, mut connected) = match existing {
         Some(existing) => existing,
         None => {
-            let directory = state.data_dir.clone();
-            let key =
-                tokio::task::spawn_blocking(move || crate::public_transport::load_key(&directory))
-                    .await
-                    .map_err(|e| e.to_string())??;
-            let gateway = std::env::var("ANNEX_PUBLIC_HOST_URL")
-                .unwrap_or_else(|_| DEFAULT_GATEWAY.to_string());
-            let transport = crate::public_transport::start(local_url.clone(), gateway, key)?;
+            let transport=crate::public_transport::start(bridge,identity,approved_url)?;
             let public_url = transport.public_url.clone();
             let connected = transport.connected.clone();
             *state.router_session.lock().map_err(|e| e.to_string())? = Some(RouterSessionState {

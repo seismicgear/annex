@@ -1,156 +1,57 @@
-# Annex server multi-stage Docker build.
-#
-# Stage 1: Build Rust server binary
-# Stage 2: Prepare ZK proving/verification artifacts (profile-aware)
-# Stage 3: Download Piper TTS binary and default voice model
-# Stage 4: Build whisper.cpp STT binary (no model file is bundled by default)
-# Stage 5: Build client static files (consumes ZK wasm/zkey)
-# Stage 6: Minimal runtime image
-#
-# Public endpoint provisioning is handled at the application level
-# (Annex router for desktop, or a standard reverse proxy for production).
-# No tunnel binary is bundled in the Docker image.
-#
-# ── Build profiles ─────────────────────────────────────────────────────────
-# This Dockerfile is profile-aware. The build-time argument
-# `ANNEX_BUILD_PROFILE` selects between two ZK code paths:
-#
-#   ANNEX_BUILD_PROFILE=production (DEFAULT)
-#     - DOES NOT generate Groth16 artifacts inside the image.
-#     - Calls `node zk/scripts/verify-artifacts.js` against the pinned
-#       manifest at zk/artifacts/membership/manifest.json. The script
-#       refuses dev-fixture ceremony metadata under a production profile
-#       and exits non-zero, which fails the Docker build. This is the
-#       intended behaviour until real multi-party ceremony artifacts
-#       (membership.wasm, membership_final.zkey, membership_vkey.json)
-#       are produced and shipped in the build context — see
-#       docs/refactor/zk-merkle-production.md.
-#     - The build context MUST contain the ceremony artifacts at the
-#       paths declared in the manifest. They are gitignored on purpose,
-#       so producers ship them out-of-band.
-#
-#   ANNEX_BUILD_PROFILE=dev
-#     - Compiles the circuits with circom inside the image and runs
-#       `node zk/scripts/dev-setup-groth16.js`, which generates Groth16
-#       keys from random entropy on a single machine. Useful for local
-#       Docker iteration; NEVER use this image as a production release.
-#
-# Usage:
-#   # Production (default) — fails until real ceremony artifacts exist:
-#   docker build -t annex:prod .
-#
-#   # Dev / local — explicitly opts in to random-entropy keys:
-#   docker build --build-arg ANNEX_BUILD_PROFILE=dev -t annex:dev .
-# ───────────────────────────────────────────────────────────────────────────
-
-# `production` is the safe default: it refuses dev-fixture artifacts and
-# never generates fresh ones inside the image. Override at build time
-# (`--build-arg ANNEX_BUILD_PROFILE=dev`) to take the dev path.
+# syntax=docker/dockerfile:1.7
+# Full independently approved source is mounted read-only for each compiler.
+# Mutable provider, Cargo, npm and browser outputs remain under /build-output.
 ARG ANNEX_BUILD_PROFILE=production
 
-# ── Build server ──
-# Rust toolchain version is pinned to match rust-toolchain.toml and the
-# `dtolnay/rust-toolchain@1.96.0` step in .github/workflows/release-desktop.yml.
-# Drift between CI and Docker has bitten us before — change all three together
-# or not at all.
+FROM python:3.13-slim-bookworm AS source-admission
+ARG ANNEX_BUILD_INPUTS_SHA256
+ARG ANNEX_SOURCE_COMMIT
+ARG ANNEX_SOURCE_TREE
+COPY . /source-input
+RUN --mount=type=secret,id=annex_build_inputs,required=true \
+    python3 -B -I /source-input/scripts/import-build-inputs.py \
+      --bundle /run/secrets/annex_build_inputs --sha256 "$ANNEX_BUILD_INPUTS_SHA256" \
+      --directory /build-inputs --source /source-input --source-directory /source \
+      --source-commit "$ANNEX_SOURCE_COMMIT" --source-tree "$ANNEX_SOURCE_TREE"
+
+# npm is a locked build tool; every candidate Node command below runs through
+# the independently admitted SDK executable, never this image's Node binary.
+FROM node:24.23.0-slim AS npm-tools
+
 FROM rust:1.96.0-slim-bookworm AS server-builder
-
-WORKDIR /build
-COPY rust-toolchain.toml ./
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
-COPY vendor/ vendor/
-
-# Build OpenSSL bindings and the pinned reference Opus decoder.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev cmake build-essential libclang-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Build release binary
-RUN cargo build --release --bin annex-server \
-    && strip target/release/annex-server
-
-# ── Build ZK artifacts ──
-#
-# In production: verifies pinned artifacts only; fails on dev-fixture or
-# missing files. In dev: compiles circuits and generates fresh random-
-# entropy keys. The branching keeps the production image off the dev path
-# entirely — there is no code path here that would silently ship dev
-# fixtures under a production tag.
-FROM node:22-slim AS zk-builder
-
 ARG ANNEX_BUILD_PROFILE
-ENV ANNEX_BUILD_PROFILE=${ANNEX_BUILD_PROFILE}
+ENV ANNEX_BUILD_PROFILE=${ANNEX_BUILD_PROFILE} \
+    ANNEX_ADMITTED_SOURCE_ROOT=/source \
+    ANNEX_CRYPTO_BUILD_ROOT=/build-output \
+    CARGO_TARGET_DIR=/build-output/cargo-target \
+    ANNEX_CLIENT_STAGING_DIR=/build-output/frontend \
+    ANNEX_CLIENT_OUTPUT_DIR=/build-output/frontend-dist \
+    ANNEX_NPM_CLI=/usr/local/lib/node_modules/npm/bin/npm-cli.js \
+    NPM_CONFIG_CACHE=/build-output/npm-cache \
+    ANNEX_WASM_BINDGEN_CRATE_CACHE=/build-output/binding-crates
+COPY --from=source-admission /build-inputs /build-inputs
+COPY --from=npm-tools /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 ca-certificates pkg-config cmake ninja-build build-essential libclang-dev git perl \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -m 700 /build-output
+WORKDIR /source
+RUN --mount=type=bind,from=source-admission,source=/source,target=/source,ro <<'SH'
+set -eu
+python3 -B - <<'PY'
+import json, os, subprocess
+values = json.load(open('/build-inputs/environment.json', encoding='utf-8'))
+if set(values) != {'KI_RTC_SOURCE_CUSTODY','KI_SDK_RUNTIME_MANIFEST_FILE','KI_SDK_RUNTIME_MANIFEST_SHA256'}:
+    raise SystemExit('ANNEX_BUILD_INPUTS_REFUSED')
+environment = {**os.environ, **values}
+environment['PATH'] = '/build-inputs/node/bin:' + environment['PATH']
+subprocess.run(['/build-inputs/node/bin/node', '/source/scripts/prepare-runtime-crypto.mjs',
+    '--bootstrap', '--offline', '--cargo', 'build', '--release', '--locked', '--bin', 'annex-server'],
+    check=True, env=environment, cwd='/source')
+PY
+strip /build-output/cargo-target/release/annex-server
+SH
 
-WORKDIR /build/zk
-COPY zk/ ./
-RUN npm ci
-
-# Profile branch.
-#
-# production / release: verify pinned artifacts; refuse dev-fixture and
-# missing files. Exits non-zero on any failure — the Docker build fails
-# fast and obviously, which is the whole point of this gate.
-#
-# dev: compile circuits with circom, then run dev-setup-groth16.js to
-# produce random-entropy keys. dev-setup-groth16.js itself refuses to run
-# when ANNEX_BUILD_PROFILE=production, so even if the branch logic ever
-# regresses, the inner script catches it.
-# `--all`, then the ceremony, then INSTALL the verified bytes.
-#
-# This stage used to run `verify-artifacts.js` with no arguments — a single
-# manifest — and stop there. Three gaps, all of which the desktop path had
-# already closed:
-#
-#   * `--all` covers every circuit's manifest, not just membership. Without it
-#     a tampered channel-eligibility or federation-attestation key passes.
-#   * `verify-ceremony.js` is what checks the artifacts descend from the
-#     recorded trusted setup and that its beacon is the published one. The
-#     desktop release runs it; Docker did not, so the container's guarantee was
-#     strictly weaker than the installer's for the same commit.
-#   * `install-ceremony.js` copies the VERIFIED bytes from `zk/artifacts/` into
-#     `zk/keys/`, re-hashing each one as it lands. Without it the image shipped
-#     whatever happened to be in `zk/keys` — which, in a developer's checkout,
-#     is the random-entropy dev fixtures, and which in a clean checkout is
-#     nothing at all. Verifying one set of files and shipping another is not a
-#     chain of custody.
-#
-# `--offline` is NOT used: a production image build that cannot reach drand
-# should fail rather than quietly ship an unverified beacon.
-RUN set -e; \
-    case "${ANNEX_BUILD_PROFILE}" in \
-      production|release) \
-        echo "[docker zk-builder] profile=${ANNEX_BUILD_PROFILE}: verifying pinned ZK artifacts (no fixture generation)"; \
-        node scripts/verify-artifacts.js --all; \
-        node scripts/verify-ceremony.js; \
-        node scripts/install-ceremony.js; \
-        ;; \
-      dev|development|"") \
-        echo "[docker zk-builder] profile=${ANNEX_BUILD_PROFILE:-dev}: generating dev-fixture Groth16 keys (DEV ONLY)"; \
-        node scripts/build-circuits.js; \
-        node scripts/dev-setup-groth16.js; \
-        ;; \
-      *) \
-        echo "[docker zk-builder] unrecognised ANNEX_BUILD_PROFILE='${ANNEX_BUILD_PROFILE}' — use 'production' or 'dev'" >&2; \
-        exit 1; \
-        ;; \
-    esac
-
-# ── Download the VRP alignment model ──
-#
-# `minishlab/potion-base-2M` (MIT), 7.5 MB, revision-pinned and digest-verified.
-# Not optional for this image: `ANNEX_BUILD_PROFILE=production` makes the server
-# REFUSE TO START without it, because the score it produces decides which peers
-# and agents are trusted and the lexicon fallback is a different instrument
-# whose verdicts a peer running the pinned model cannot reproduce.
-#
-# Unlike the Piper binary above, the digests here are not placeholders — the
-# model is fetched from huggingface.co, which this build environment can reach,
-# so they were measured rather than asserted. They must match
-# `scripts/setup-embedding-model.sh` and the constants in
-# `crates/annex-vrp/src/embedding.rs`; the server re-verifies both files at load
-# and refuses a mismatch, so a drift here surfaces at startup rather than as a
-# peer that quietly disagrees.
 FROM debian:bookworm-slim AS embedding-downloader
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -355,28 +256,26 @@ RUN git clone --depth 1 --branch "${WHISPER_CPP_TAG}" \
     rm -rf /tmp/whisper
 
 # ── Build client ──
-FROM node:22-slim AS client-builder
-
-WORKDIR /build/client
-COPY client/package.json client/package-lock.json ./
-RUN npm ci
-
-COPY client/ ./
-COPY scripts/verify-client-verifier.mjs /build/scripts/verify-client-verifier.mjs
-# The browser's independently pinned verifier is a build gate, not a remote
-# server-provided trust anchor. Preserve its manifest and exact proof inputs.
-COPY --from=zk-builder /build/zk/artifacts/membership_v2/ /build/zk/artifacts/membership_v2/
-COPY --from=zk-builder /build/zk/build/membership_js/membership.wasm public/zk/
-COPY --from=zk-builder /build/zk/keys/membership_final.zkey public/zk/
-COPY --from=zk-builder /build/zk/build/membership_v2_js/membership_v2.wasm public/zk/
-COPY --from=zk-builder /build/zk/keys/membership_v2_final.zkey public/zk/
-COPY --from=zk-builder /build/zk/build/channel_eligibility_js/channel_eligibility.wasm public/zk/
-COPY --from=zk-builder /build/zk/keys/channel_eligibility_final.zkey public/zk/
-COPY --from=zk-builder /build/zk/build/link_pseudonyms_js/link_pseudonyms.wasm public/zk/
-COPY --from=zk-builder /build/zk/keys/link_pseudonyms_final.zkey public/zk/
-COPY --from=zk-builder /build/zk/build/federation_attestation_js/federation_attestation.wasm public/zk/
-COPY --from=zk-builder /build/zk/keys/federation_attestation_final.zkey public/zk/
-RUN npm run build
+# The existing frontend prebuild compiles the actual fixed STARK, native DTLS
+# and media providers. Their receipts and WASM stay in external build outputs.
+FROM server-builder AS client-builder
+RUN rustup target add wasm32-unknown-unknown
+RUN --mount=type=bind,from=source-admission,source=/source,target=/source,ro <<'SH'
+set -eu
+python3 -B - <<'PY'
+import json, os, subprocess
+values = json.load(open('/build-inputs/environment.json', encoding='utf-8'))
+if set(values) != {'KI_RTC_SOURCE_CUSTODY','KI_SDK_RUNTIME_MANIFEST_FILE','KI_SDK_RUNTIME_MANIFEST_SHA256'}:
+    raise SystemExit('ANNEX_BUILD_INPUTS_REFUSED')
+environment = {**os.environ, **values}
+environment['PATH'] = '/build-inputs/node/bin:' + environment['PATH']
+subprocess.run(['/build-inputs/node/bin/node', '/source/scripts/acquire-wasm-bindgen-sources.mjs',
+    '--source-root', '/source', '--cache', environment['ANNEX_WASM_BINDGEN_CRATE_CACHE']],
+    check=True, env=environment, cwd='/source')
+subprocess.run(['/build-inputs/node/bin/node', '/source/scripts/build-client.mjs'],
+    check=True, env=environment, cwd='/source')
+PY
+SH
 
 # ── Runtime ──
 FROM debian:bookworm-slim
@@ -399,33 +298,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Server binary
-COPY --from=server-builder /build/target/release/annex-server /app/annex-server
+COPY --from=server-builder /build-output/cargo-target/release/annex-server /app/annex-server
 COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 
 # Client static files
-COPY --from=client-builder /build/client/dist /app/client/dist
+COPY --from=client-builder /build-output/frontend-dist /app/client/dist
 
-# ZK verification keys — EVERY circuit the server can be asked to verify.
-#
-# This copied `membership_vkey.json` alone, on the reasoning that it is the
-# only key the runtime needs. That was wrong in two ways, and the first one
-# meant the default image could not start at all:
-#
-#   * `SecurityConfig` defaults `enabled_zk_versions` to BOTH `v1` and `v2`,
-#     and under the default `enforce_zk_proofs = true` startup refuses to run
-#     without the v2 verifying key. So a `docker compose -f
-#     docker-compose.prod.yml up` — the documented ordinary command — built an
-#     image that aborted on boot, and the only way past it was to disable v2 or
-#     relax enforcement, i.e. to weaken the thing the image exists to enforce.
-#   * The capability circuits are treated as OPTIONAL by the loader, so their
-#     absence disables those endpoints rather than stopping the server. That is
-#     worse than a hard failure, not better: the container comes up healthy and
-#     proof-backed features answer "not configured" forever, with nothing in
-#     the logs connecting that to a packaging decision.
-#
-# The whole directory is copied so that adding a circuit does not silently
-# require remembering this line.
-COPY --from=zk-builder /build/zk/keys/ /app/zk/keys/
+# The maintained hiding STARK verifier is compiled into the server; browser
+# proof, native DTLS and media providers are bundled into the static client.
 
 # The VRP alignment model. Digest-verified in its own stage above, and
 # re-verified by the server at load.
@@ -471,11 +351,6 @@ RUN groupadd --system --gid 10001 annex \
 RUN mkdir -p /app/data && chown annex:annex /app/data
 
 ENV ANNEX_CONFIG_PATH=/app/config.toml
-ENV ANNEX_ZK_KEY_PATH=/app/zk/keys/membership_vkey.json
-# v2 is enabled by default and startup refuses to run without its key under
-# enforcement, so this is not optional configuration — it is the difference
-# between an image that boots and one that does not.
-ENV ANNEX_ZK_KEY_PATH_V2=/app/zk/keys/membership_v2_vkey.json
 ENV ANNEX_DB_PATH=/app/data/annex.db
 ENV ANNEX_TTS_BINARY_PATH=/app/assets/piper/piper
 ENV ANNEX_TTS_VOICES_DIR=/app/assets/voices
@@ -513,8 +388,8 @@ EXPOSE 3000
 # because it returned a literal. `/readyz` takes a pooled connection, queries,
 # and reads the storage gate and the Merkle tree.
 #
-# `start-period` is generous: first boot runs migrations and, on a fresh
-# volume, generates a signing key.
+# Startup retains the independently configured native authority and existing
+# readiness/database gates. The image never creates an authority root.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${ANNEX_PORT:-3000}/readyz" >/dev/null || exit 1
 

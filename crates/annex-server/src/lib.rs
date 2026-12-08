@@ -18,6 +18,7 @@ pub mod api_agent;
 pub mod api_channels;
 pub mod api_content_migration;
 pub mod api_native_federation;
+pub mod api_native_carrier;
 pub mod api_e2e;
 pub mod api_federated_uploads;
 pub mod api_federation;

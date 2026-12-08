@@ -62,6 +62,44 @@ export async function materializeToolSources(sourceRoot, environment = process.e
   const { admitBuildSource, buildPaths, buildEnvironment } = await import('./native-build-environment.mjs');
   const selected = buildPaths(sourceRoot, environment), env = buildEnvironment(sourceRoot, environment);
   const admitted = await admitBuildSource(selected.sourceRoot, env);
+  // An explicit registry-cache selection authenticates each original .crate
+  // against the pinned CLI archive's genuine lockfile. This path never fetches.
+  if (environment.ANNEX_WASM_BINDGEN_CRATE_CACHE !== undefined) {
+    const directory = environment.ANNEX_WASM_BINDGEN_CRATE_CACHE;
+    if (typeof directory !== 'string' || !path.isAbsolute(directory) || path.normalize(directory) !== directory)
+      throw new Error('ANNEX_OFFLINE_TOOL_CACHE_PATH');
+    const relative = path.relative(selected.sourceRoot, directory);
+    if (!relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative))
+      throw new Error('ANNEX_OFFLINE_TOOL_CACHE_SEPARATION');
+    const { assertPrivateSdkRuntimePath } = await import('../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs');
+    assertPrivateSdkRuntimePath(directory, true);
+    if (await fs.realpath(directory) !== directory) throw new Error('ANNEX_OFFLINE_TOOL_CACHE_PATH');
+    const cache = path.join(selected.root, 'tool-sources');
+    await fs.mkdir(cache, { recursive: true, mode: 0o700 });
+    const python = environment.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+    const helper = path.join(selected.sourceRoot, 'scripts/offline-tool-sources.py');
+    const plan = JSON.parse(await command(python, ['-B', '-I', helper, 'registry-plan', '--directory', directory],
+      { cwd: selected.root, env }, { maximum: 256 * 1024, timeout: 120_000 }));
+    if (plan.schema !== 'annex-offline-tool-registry-v1' || plan.version !== 1
+      || plan.tool?.name !== 'wasm-bindgen-cli' || plan.tool.version !== '0.2.108'
+      || plan.tool.packageSha256 !== '44ec68e22cd8878c34e01b55fc514eaf75bd3b1c2d095deeb022fa6f8856d174'
+      || !/^[0-9a-f]{64}$/.test(plan.tool.lockSha256) || !/^[0-9a-f]{64}$/.test(plan.closureSha256)
+      || !Array.isArray(plan.packages) || plan.packages.length < 1 || plan.packages.length > 512)
+      throw new Error('ANNEX_OFFLINE_TOOL_CACHE_SCOPE');
+    const output = path.join(cache, 'registry-' + plan.closureSha256);
+    const result = JSON.parse(await command(python, ['-B', '-I', helper, 'registry-materialize',
+      '--directory', directory, '--output', output, '--closure-sha256', plan.closureSha256],
+      { cwd: selected.root, env }, { maximum: 4096, timeout: 10 * 60 * 1000 }));
+    if (result.directory !== output || result.closureSha256 !== plan.closureSha256
+      || result.lockSha256 !== plan.tool.lockSha256 || !/^[0-9a-f]{64}$/.test(result.manifestSha256)
+      || result.packages !== plan.packages.length || !Number.isSafeInteger(result.files)
+      || result.files < 1 || result.files > 32768 || !Number.isSafeInteger(result.archiveBytes)
+      || result.archiveBytes < 1 || result.archiveBytes > 512 * 1024 * 1024)
+      throw new Error('ANNEX_OFFLINE_TOOL_CACHE_RESULT');
+    const current = await admitBuildSource(selected.sourceRoot, env);
+    if (current.manifestSha256 !== admitted.manifestSha256) throw new Error('ANNEX_OFFLINE_TOOL_SOURCE_CHANGED');
+    return Object.freeze({ directory: output, manifestSha256: result.manifestSha256, lockSha256: result.lockSha256 });
+  }
   const directory = path.join(selected.sourceRoot, 'third_party/rust/toolchains/wasm-bindgen-0.2.108');
   const manifestPath = path.join(directory, 'source-manifest.json');
   const raw = await boundedFile(manifestPath, 16 * 1024 * 1024);

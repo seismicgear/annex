@@ -85,7 +85,12 @@ pub struct AgentInternal {
 }
 
 impl AgentInternal {
+    #[cfg(test)]
     pub(super) fn new(config: &AgentConfig) -> (Self, ChanReceivers) {
+        Self::new_with_authority(config, None)
+    }
+
+    pub(super) fn new_with_authority(config: &AgentConfig, relay_authority: Option<Arc<dyn annex_pq::transport::TransportEffectGuard>>) -> (Self, ChanReceivers) {
         let (chan_state_tx, chan_state_rx) = mpsc::channel(1);
         let (chan_candidate_tx, chan_candidate_rx) = mpsc::channel(1);
         let (chan_candidate_pair_tx, chan_candidate_pair_rx) = mpsc::channel(1);
@@ -95,7 +100,7 @@ impl AgentInternal {
         let (started_ch_tx, _) = broadcast::channel(1);
 
         let ai = AgentInternal {
-            relay_lifetime: Arc::new(crate::turn_tls::RelayLifetime::new()),
+            relay_lifetime: Arc::new(crate::turn_tls::RelayLifetime::new(relay_authority)),
             on_connected_tx: Mutex::new(Some(on_connected_tx)),
             on_connected_rx: Mutex::new(Some(on_connected_rx)),
 

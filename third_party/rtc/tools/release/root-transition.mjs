@@ -1,8 +1,8 @@
-import { ed25519 } from '@noble/curves/ed25519.js';
-import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
-import { slh_dsa_sha2_256s } from '@noble/post-quantum/slh-dsa.js';
-import { authorityDecodeBytes, authorityFingerprint, canonicalRecord, issuerLifecycleBytes, validateAuthority, validateAuthorityRoots } from '@kuykendall/constellation-protocol/authority';
-import { loadNodeAuthorityRootSigner, writeNodeAuthorityDocument } from '@kuykendall/constellation-protocol/authority-node';
+import { ed25519 } from './authority-sdk.mjs';
+import { ml_dsa87 } from './authority-sdk.mjs';
+import { slh_dsa_sha2_256s } from './authority-sdk.mjs';
+import { authorityDecodeBytes, authorityFingerprint, canonicalRecord, issuerLifecycleBytes, validateAuthority, validateAuthorityRoots } from './authority-sdk.mjs';
+import { loadNodeAuthorityRootSigner, writeNodeAuthorityDocument } from './authority-sdk.mjs';
 import { MAX_MANIFEST_BYTES, exact, hashPattern, readCanonical, refuse } from './files.mjs';
 
 const roles=['classical','postQuantum','hashBased'];

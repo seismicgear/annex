@@ -36,10 +36,11 @@ struct Epoch {
 /// take this short write barrier before any candidate cleanup can await.
 pub(crate) struct RelayLifetime {
     epoch: RwLock<Epoch>,
+    external: Option<Arc<dyn TransportEffectGuard>>,
 }
 impl RelayLifetime {
-    pub(crate) fn new() -> Self {
-        Self { epoch: RwLock::new(Epoch {
+    pub(crate) fn new(external: Option<Arc<dyn TransportEffectGuard>>) -> Self {
+        Self { external, epoch: RwLock::new(Epoch {
             generation: 1, closed: false, cancelled: CancellationToken::new(),
         }) }
     }
@@ -85,12 +86,20 @@ impl RelayGuard {
 }
 impl TransportEffectGuard for RelayGuard {
     fn with_current(&self, effect: &mut dyn FnMut()) -> io::Result<()> {
-        let epoch = self.lifetime.epoch.read().map_err(|_| closed())?;
-        if epoch.closed || epoch.generation != self.generation
-            || !self.active.load(Ordering::Acquire) || self.epoch_cancelled.is_cancelled()
-        { return Err(closed()); }
-        effect();
-        Ok(())
+        let mut result = None;
+        let mut guarded = || {
+            result = Some((|| {
+                let epoch = self.lifetime.epoch.read().map_err(|_| closed())?;
+                if epoch.closed || epoch.generation != self.generation
+                    || !self.active.load(Ordering::Acquire) || self.epoch_cancelled.is_cancelled()
+                { return Err(closed()); }
+                effect();
+                Ok(())
+            })());
+        };
+        if let Some(external) = &self.lifetime.external { external.with_current(&mut guarded)?; }
+        else { guarded(); }
+        result.ok_or_else(closed)?
     }
 }
 

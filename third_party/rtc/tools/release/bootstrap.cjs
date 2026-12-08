@@ -52,11 +52,9 @@ function canonical(value) {
 }
 function document(file,limit) { const raw = bytes(file,limit), text = new TextDecoder('utf-8',{fatal:true}).decode(raw), value = JSON.parse(text); if (canonical(value) !== text) fail('RTC_BOOTSTRAP_NONCANONICAL'); return { raw,value }; }
 
-async function main() {
-  const args = process.argv.slice(2);
-  if (args.length !== 8 || args[0] !== '--configuration' || args[2] !== '--source-root' || args[4] !== '--repository' || args[6] !== '--package-version') fail('RTC_BOOTSTRAP_ARGUMENTS');
+function admitVerifierClosure(configurationFile, scope) {
   if (process.execArgv.length || Object.entries(process.env).some(([key, value]) => value && /^(?:NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|OPENSSL_CONF|OPENSSL_CONF_INCLUDE|OPENSSL_MODULES|OPENSSL_ENGINES|LD_.*|DYLD_.*|GLIBC_TUNABLES)$/i.test(key))) fail('RTC_BOOTSTRAP_INJECTION');
-  const configurationFile = args[1]; privatePath(path.dirname(configurationFile), true); privatePath(configurationFile);
+  privatePath(path.dirname(configurationFile), true); privatePath(configurationFile);
   const configuration = document(configurationFile, 65536).value;
   if (!exact(configuration, ['schema', 'nodeExecutable', 'nodeSha256', 'bootstrapFile', 'bootstrapSha256', 'bootstrapLockSha256', 'admissions']) ||
       configuration.schema !== 'ki.rtc.source-bootstrap.v1' || !hash.test(configuration.nodeSha256) || !hash.test(configuration.bootstrapSha256) ||
@@ -70,9 +68,12 @@ async function main() {
   if (![major, minor, patch].every(Number.isSafeInteger) || !(major === 24 && minor >= 23 || major === 26 && minor >= 14)) fail('RTC_BOOTSTRAP_RUNTIME');
   const root = path.dirname(configuration.bootstrapFile);
   if (contained(root, configurationFile)) fail('RTC_BOOTSTRAP_CUSTODY_SEPARATION');
-  const sourceRoot = args[3]; plain(sourceRoot, true);
-  const selected = configuration.admissions.filter(item => item.repository === args[5] && item.packageVersion === args[7] && item.sourceDirectory === sourceRoot);
-  if (selected.length !== 1) fail('RTC_BOOTSTRAP_SOURCE_SCOPE');
+  let selected = [];
+  if (scope !== undefined) {
+    plain(scope.sourceRoot, true);
+    selected = configuration.admissions.filter(item => item.repository === scope.repository && item.packageVersion === scope.packageVersion && item.sourceDirectory === scope.sourceRoot);
+    if (selected.length !== 1) fail('RTC_BOOTSTRAP_SOURCE_SCOPE');
+  }
   const seen = new Set();
   for (const admission of configuration.admissions) {
     if (!exact(admission, ['repository', 'packageVersion', 'sourceDirectory', 'releaseDirectory', 'authorityDirectory', 'manifestSha256', 'minimumReleaseSequence', 'minimumSecurityEpoch']) ||
@@ -116,8 +117,38 @@ async function main() {
   };
   walk(root, '');
   if (found !== expected.size || !expected.has('bootstrap-main.mjs') || !expected.has('bootstrap.cjs')) fail('RTC_BOOTSTRAP_CLOSURE');
-  const { admitNativeSource } = await import(pathToFileURL(path.join(root, 'bootstrap-main.mjs')).href);
-  const result = admitNativeSource(Object.freeze({ ...selected[0] }));
+  return Object.freeze({ root, configuration: Object.freeze(configuration), files: expected,
+    selected: selected.length ? Object.freeze({ ...selected[0] }) : null });
+}
+
+/** Import only the independently pinned installed loader. Candidate source and
+ * public response documents cannot choose an unpinned dependency directory. */
+function loadOwnerVerifier(configurationFile, scope) {
+  privatePath(path.dirname(configurationFile), true); privatePath(configurationFile);
+  const initial = document(configurationFile, 65536);
+  const value = initial.value;
+  if (!exact(value, ['schema','nodeExecutable','nodeSha256','bootstrapFile','bootstrapSha256','bootstrapLockSha256','admissions']) ||
+      value.schema !== 'ki.rtc.source-bootstrap.v1' || !hash.test(value.bootstrapSha256) ||
+      !hash.test(value.nodeSha256) || !hash.test(value.bootstrapLockSha256)) fail('RTC_BOOTSTRAP_CONFIGURATION');
+  privatePath(path.dirname(value.bootstrapFile), true); privatePath(value.bootstrapFile);
+  privatePath(path.dirname(value.nodeExecutable), true); privatePath(value.nodeExecutable);
+  if (value.nodeExecutable !== fs.realpathSync(process.execPath) ||
+      digest(value.nodeExecutable, 768 * 1024 * 1024).sha256 !== value.nodeSha256 ||
+      digest(value.bootstrapFile, 128 * 1024).sha256 !== value.bootstrapSha256) fail('RTC_BOOTSTRAP_PIN');
+  const loader = require(value.bootstrapFile);
+  if (typeof loader.admitVerifierClosure !== 'function') fail('RTC_BOOTSTRAP_CLOSURE_API');
+  const admitted = loader.admitVerifierClosure(configurationFile, scope);
+  if (!initial.raw.equals(document(configurationFile, 65536).raw)) fail('RTC_BOOTSTRAP_CHANGED');
+  return admitted;
+}
+module.exports = { admitVerifierClosure, loadOwnerVerifier };
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.length !== 8 || args[0] !== '--configuration' || args[2] !== '--source-root' || args[4] !== '--repository' || args[6] !== '--package-version') fail('RTC_BOOTSTRAP_ARGUMENTS');
+  const admitted = admitVerifierClosure(args[1], { sourceRoot: args[3], repository: args[5], packageVersion: args[7] });
+  const { admitNativeSource } = await import(pathToFileURL(path.join(admitted.root, 'bootstrap-main.mjs')).href);
+  const result = admitNativeSource(admitted.selected);
   process.stdout.write(canonical(result) + '\n');
 }
-main().catch(error => { process.stderr.write(String(error?.code ?? 'RTC_BOOTSTRAP_REFUSED') + '\n'); process.exitCode = 1; });
+if (require.main === module) main().catch(error => { process.stderr.write(String(error?.code ?? 'RTC_BOOTSTRAP_REFUSED') + '\n'); process.exitCode = 1; });
+

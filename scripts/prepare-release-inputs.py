@@ -117,6 +117,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', required=True)
     parser.add_argument('--directory', required=True)
+    parser.add_argument('--no-export', action='store_true')
     args = parser.parse_args()
     source = Path(args.source).resolve(strict=True)
     base = Path(args.directory).resolve(strict=False)
@@ -128,6 +129,8 @@ def main():
     require(bool(url) != bool(selected_file))
     commit, tree = git(source, 'rev-parse', 'HEAD'), git(source, 'rev-parse', 'HEAD^{tree}')
     require(re.fullmatch(r'[a-f0-9]{40}', commit) and re.fullmatch(r'[a-f0-9]{40}', tree))
+    git_directory = Path(git(source, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    require(git_directory.is_absolute() and git_directory.is_dir())
     selected_npm = npm_cli()
     script = source / 'scripts/import-build-inputs.py'
     ordinary(script)
@@ -169,6 +172,9 @@ def main():
     importer.main()
     build.mkdir(mode=0o700)
     importer.protect_created(build, True)
+    work = build / 'release'
+    work.mkdir(mode=0o700)
+    importer.protect_created(work, True)
     environment_file = custody / 'environment.json'
     raw = environment_file.read_bytes()
     require(len(raw) <= 65536)
@@ -179,6 +185,8 @@ def main():
     ordinary(node)
     environment.update({
         'ANNEX_ADMITTED_SOURCE_ROOT': str(admitted), 'ANNEX_SOURCE_COMMIT': commit, 'ANNEX_SOURCE_TREE': tree,
+        'ANNEX_SOURCE_GIT_DIRECTORY': str(git_directory), 'ANNEX_RELEASE_WORK_ROOT': str(work),
+        'ANNEX_WASM_BINDGEN_CRATE_CACHE': str(build / 'binding-crates'),
         'ANNEX_BUILD_INPUTS_FILE': str(bundle), 'ANNEX_BUILD_INPUTS_SHA256': pin, 'ANNEX_NPM_CLI': selected_npm,
         'ANNEX_ADMITTED_NODE': str(node), 'ANNEX_CRYPTO_BUILD_ROOT': str(build),
         'CARGO_TARGET_DIR': str(build / 'cargo-target'),
@@ -195,7 +203,7 @@ def main():
     output = base / 'release-environment.json'
     output.write_text(json.dumps(environment, sort_keys=True, separators=(',', ':')) + '\n', encoding='utf-8')
     importer.protect_created(output)
-    if os.environ.get('GITHUB_ENV'):
+    if os.environ.get('GITHUB_ENV') and not args.no_export:
         with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as stream:
             for key, value in environment.items():
                 stream.write(key + '=' + value + '\n')

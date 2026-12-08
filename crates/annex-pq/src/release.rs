@@ -653,9 +653,12 @@ pub fn publish_from_file(selection:&Path,input:&[u8])->Result<Value>{
             copy_public_artifact(&config.artifact_directory.join(&name),&artifacts.join(&name),16384)?;
         }
     }
+    let mut native_directories=std::collections::BTreeSet::new();
     for file in &body.native_files{
         let target=native.join(&file.artifact_name);
-        crate::custody_path::create_owner_custody_directory(&target)?;
+        if native_directories.insert(file.artifact_name.clone()) {
+            crate::custody_path::create_owner_custody_directory(&target)?;
+        }
         copy_public_artifact(&config.native_directory.join(&file.artifact_name).join(&file.name),&target.join(&file.name),MAX_ARTIFACT_BYTES)?;
     }
     verify_files(&body,&artifacts,&native)?;
