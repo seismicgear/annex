@@ -360,7 +360,12 @@ pub fn persist_server_image(
             "server image must be a supported ordinary image".into(),
         ));
     }
-    persist_upload(state, metadata, bytes, true)
+    crate::federation_authority::with_transaction(state, || {
+        persist_upload(state, metadata, bytes, true).map_err(anyhow::Error::from)
+    }).map_err(|error| match error.downcast::<UploadError>() {
+        Ok(error) => error,
+        Err(_) => UploadError::Unauthorized("Current authority is required for server image publication".into()),
+    })
 }
 
 fn authorize_intent(
@@ -465,6 +470,10 @@ fn persist_upload(
             params![state.server_id, metadata.upload_id, metadata.uploader, metadata.original_filename, metadata.content_type,
                 bytes.len() as i64, if branding {None} else {Some(metadata.channel_id.as_str())}, metadata.category, epoch.is_some(), epoch.map(|value| value.0),
                 epoch.map(|value| value.1), hash, relative, staged, if branding {"server_image"} else {"chat"}])?;
+        if branding {
+            crate::federation_authority::before_commit(state)
+                .map_err(|_| UploadError::Unauthorized("Authority changed before image staging commit".into()))?;
+        }
         tx.commit()?;
     }
     let result = (|| -> Result<(), UploadError> {
@@ -514,6 +523,17 @@ fn persist_upload(
             // the new URL. Concurrent in-flight staging intents remain valid.
             tx.execute("DELETE FROM uploads WHERE server_id = ?1 AND purpose = 'server_image' AND lifecycle != 'staging' AND upload_id != ?2",
                 params![state.server_id,metadata.upload_id])?;
+            let payload = annex_observe::EventPayload::ModerationAction {
+                moderator_pseudonym: metadata.uploader.clone(),
+                action_type: "server_image_upload".into(),
+                target_pseudonym: None,
+                description: "Server image updated".into(),
+            };
+            crate::emit_and_broadcast(&tx, state.server_id, &metadata.uploader,
+                &payload, &state.observe_tx, state)
+                .map_err(|e| UploadError::Internal(format!("event publication failed: {e}")))?;
+            crate::federation_authority::before_commit(state)
+                .map_err(|_| UploadError::Unauthorized("Authority changed before image publication commit".into()))?;
         }
         tx.commit()?;
         Ok(())

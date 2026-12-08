@@ -56,33 +56,35 @@ pub async fn start_pruning_task(state: Arc<AppState>, threshold_seconds: u64) {
             return;
         }
 
-        let pool = state.pool.clone();
-        let server_id = state.server_id;
+        let current = state.clone();
         let tx = state.presence_tx.clone();
-        let observe_tx = state.observe_tx.clone();
-        let signing_key = state.signing_key.clone();
 
         let res = tokio::task::spawn_blocking(move || {
-            let conn = pool.get().map_err(|e| e.to_string())?;
-            let pruned = prune_inactive_nodes(&conn, server_id, threshold_seconds)
-                .map_err(|e| e.to_string())?;
+            crate::federation_authority::with_transaction(&current, || {
+                anyhow::ensure!(!current.shutdown.is_cancelled(), "server stopped before pruning");
+                let mut conn = current.pool.get()?;
+                let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let pruned = prune_inactive_nodes(&transaction, current.server_id, threshold_seconds)?;
 
-            // Write pruned events to the persistent audit log
-            for pseudonym_id in &pruned {
-                let observe_payload = EventPayload::NodePruned {
-                    pseudonym_id: pseudonym_id.clone(),
-                };
-                crate::emit_and_broadcast(
-                    &conn,
-                    server_id,
-                    pseudonym_id,
-                    &observe_payload,
-                    &observe_tx,
-                    &signing_key,
-                );
-            }
+                for pseudonym_id in &pruned {
+                    let observe_payload = EventPayload::NodePruned {
+                        pseudonym_id: pseudonym_id.clone(),
+                    };
+                    crate::emit_and_broadcast(
+                        &transaction,
+                        current.server_id,
+                        pseudonym_id,
+                        &observe_payload,
+                        &current.observe_tx,
+                        &current,
+                    )?;
+                }
 
-            Ok::<_, String>(pruned)
+                anyhow::ensure!(!current.shutdown.is_cancelled(), "server stopped before pruning commit");
+                crate::federation_authority::before_commit(&current)?;
+                transaction.commit()?;
+                Ok(pruned)
+            })
         })
         .await;
 

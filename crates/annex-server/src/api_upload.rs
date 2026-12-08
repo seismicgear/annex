@@ -7,7 +7,6 @@
 //! type spoofing (e.g. zip bombs disguised as images).
 
 use crate::{api::ApiError, middleware::IdentityContext, AppState};
-use annex_observe::EventPayload;
 use axum::{
     extract::{Extension, Multipart, Path},
     response::{IntoResponse, Response},
@@ -268,22 +267,6 @@ pub async fn upload_server_image_handler(
     let image_url = tokio::task::spawn_blocking(move || {
         let (url, _) =
             crate::services::upload_service::persist_server_image(&state, &metadata, &cleaned)?;
-        if let Ok(conn) = state.pool.get() {
-            let payload = EventPayload::ModerationAction {
-                moderator_pseudonym: metadata.uploader.clone(),
-                action_type: "server_image_upload".into(),
-                target_pseudonym: None,
-                description: "Server image updated".into(),
-            };
-            crate::emit_and_broadcast(
-                &conn,
-                state.server_id,
-                &metadata.uploader,
-                &payload,
-                &state.observe_tx,
-                &state.signing_key,
-            );
-        }
         Ok::<_, ApiError>(url)
     })
     .await

@@ -10,6 +10,30 @@ pub fn create_agreement(
     report: &VrpValidationReport,
     handshake: Option<&VrpFederationHandshake>,
 ) -> Result<i64> {
+    let sp = conn.savepoint()?;
+    let id = insert_agreement(&sp, local_server_id, remote_instance_id, report, handshake)?;
+    sp.commit()?;
+    Ok(id)
+}
+
+/// Lets the server commit the agreement and its signed event as one mutation.
+pub fn create_agreement_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    local_server_id: i64,
+    remote_instance_id: i64,
+    report: &VrpValidationReport,
+    handshake: Option<&VrpFederationHandshake>,
+) -> Result<i64> {
+    insert_agreement(tx, local_server_id, remote_instance_id, report, handshake)
+}
+
+fn insert_agreement(
+    conn: &Connection,
+    local_server_id: i64,
+    remote_instance_id: i64,
+    report: &VrpValidationReport,
+    handshake: Option<&VrpFederationHandshake>,
+) -> Result<i64> {
     let report_json = serde_json::to_string(report).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
             5, // index of agreement_json
@@ -34,22 +58,15 @@ pub fn create_agreement(
     let alignment_status = report.alignment_status.to_string();
     let transfer_scope = report.transfer_scope.to_string();
 
-    // Use a savepoint to ensure atomicity of deactivation + insertion.
-    // If this is called from within an existing transaction, the savepoint
-    // acts as a nested transaction. If not, rusqlite's savepoint starts
-    // an implicit outer transaction. A crash between deactivation and
-    // insertion previously could leave the federation link permanently broken.
-    let sp = conn.savepoint()?;
-
     // Deactivate any existing active agreements for this instance,
     // scoped to local_server_id to prevent multi-tenant interference.
-    sp.execute(
+    conn.execute(
         "UPDATE federation_agreements SET active = 0, updated_at = datetime('now')
          WHERE local_server_id = ?1 AND remote_instance_id = ?2 AND active = 1",
         params![local_server_id, remote_instance_id],
     )?;
 
-    sp.execute(
+    conn.execute(
         "INSERT INTO federation_agreements (
             local_server_id,
             remote_instance_id,
@@ -68,8 +85,7 @@ pub fn create_agreement(
         ],
     )?;
 
-    let id = sp.last_insert_rowid();
-    sp.commit()?;
+    let id = conn.last_insert_rowid();
 
     Ok(id)
 }

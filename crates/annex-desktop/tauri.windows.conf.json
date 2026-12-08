@@ -2,19 +2,18 @@
   "bundle": {
     "windows": {
       "wix": {
-        "fragmentPaths": ["windows/webview2.wxs"],
-        "componentGroupRefs": ["AnnexWebView2Prerequisite"]
+        "fragmentPaths": [
+          "windows/webview2.wxs"
+        ],
+        "componentGroupRefs": [
+          "AnnexWebView2Prerequisite"
+        ]
       }
     },
     "resources": {
       "../../THIRD_PARTY_NOTICES.md": "_up_/_up_/THIRD_PARTY_NOTICES.md",
       "../../LICENSE.md": "_up_/_up_/LICENSE.md",
       "../../client/PRODUCT_NOTICE.md": "_up_/_up_/client/PRODUCT_NOTICE.md",
-      "../../zk/keys/membership_vkey.json": "_up_/_up_/zk/keys/membership_vkey.json",
-      "../../zk/keys/membership_v2_vkey.json": "_up_/_up_/zk/keys/membership_v2_vkey.json",
-      "../../zk/keys/channel_eligibility_vkey.json": "_up_/_up_/zk/keys/channel_eligibility_vkey.json",
-      "../../zk/keys/link_pseudonyms_vkey.json": "_up_/_up_/zk/keys/link_pseudonyms_vkey.json",
-      "../../zk/keys/federation_attestation_vkey.json": "_up_/_up_/zk/keys/federation_attestation_vkey.json",
       "../../assets/piper/": "_up_/_up_/assets/piper/",
       "../../assets/voices/": "_up_/_up_/assets/voices/",
       "../../assets/whisper/": "_up_/_up_/assets/whisper/",

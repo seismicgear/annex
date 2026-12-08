@@ -179,6 +179,8 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
             (updates, disconnects)
         };
 
+        // Publish presence only after the signed event and mutation commit.
+        let mut presence_events = Vec::new();
         // Apply updates within the transaction
         for (pseudonym, previous_status, report, active) in agents_to_update {
              let active_int = if active { 1 } else { 0 };
@@ -231,8 +233,7 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
                 }
             }
 
-            // Emit presence event (SSE)
-             let _ = state_clone.presence_tx.send(PresenceEvent::NodeUpdated {
+            presence_events.push(PresenceEvent::NodeUpdated {
                 pseudonym_id: pseudonym.clone(),
                 active,
             });
@@ -250,8 +251,8 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
                     &pseudonym,
                     &observe_payload,
                     &state_clone.observe_tx,
-                    &state_clone.signing_key,
-                );
+                    &state_clone,
+                ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
             } else {
                 let observe_payload = EventPayload::AgentDisconnected {
                     pseudonym_id: pseudonym.clone(),
@@ -263,8 +264,8 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
                     &pseudonym,
                     &observe_payload,
                     &state_clone.observe_tx,
-                    &state_clone.signing_key,
-                );
+                    &state_clone,
+                ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
             }
         }
 
@@ -274,6 +275,9 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
             ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
         })?;
 
+        for event in presence_events {
+            let _ = state_clone.presence_tx.send(event);
+        }
         Ok(agents_to_disconnect)
        })().map_err(anyhow::Error::from)
       }).map_err(|error| match error.downcast::<ApiError>() {
@@ -338,6 +342,9 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
 
     // 3. Process in Background (wrapped in a transaction for atomicity)
     let affected_peers = tokio::task::spawn_blocking(move || {
+      crate::federation_authority::with_transaction(&state_clone, || {
+       (|| -> Result<Vec<(String, i64)>, ApiError> {
+        let mut presence_events = Vec::new();
         let mut conn = state_clone
             .pool
             .get()
@@ -469,7 +476,7 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
                     "Federation severed with {} due to policy conflict",
                     base_url
                 );
-                let _ = state_clone.presence_tx.send(PresenceEvent::FederationSevered {
+                presence_events.push(PresenceEvent::FederationSevered {
                     remote_base_url: base_url.clone(),
                 });
 
@@ -483,8 +490,8 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
                     &base_url,
                     &observe_payload,
                     &state_clone.observe_tx,
-                    &state_clone.signing_key,
-                );
+                    &state_clone,
+                ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
             } else {
                 tracing::info!(
                     "Federation realigned with {}: {}",
@@ -498,9 +505,7 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
                     VrpAlignmentStatus::Conflict => annex_types::AlignmentStatus::Conflict,
                 };
 
-                let _ = state_clone
-                    .presence_tx
-                    .send(PresenceEvent::FederationRealigned {
+                presence_events.push(PresenceEvent::FederationRealigned {
                         remote_base_url: base_url.clone(),
                         alignment_status: status,
                     });
@@ -516,19 +521,29 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
                     &base_url,
                     &observe_payload,
                     &state_clone.observe_tx,
-                    &state_clone.signing_key,
-                );
+                    &state_clone,
+                ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
             }
 
             // Track this peer for outbound re-handshake notification
             affected_peers.push((base_url, remote_instance_id));
         }
 
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before federation policy commit".into()))?;
         tx.commit().map_err(|e| {
             ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
         })?;
 
-        Ok::<Vec<(String, i64)>, ApiError>(affected_peers)
+        for event in presence_events {
+            let _ = state_clone.presence_tx.send(event);
+        }
+        Ok(affected_peers)
+       })().map_err(anyhow::Error::from)
+      }).map_err(|error| match error.downcast::<ApiError>() {
+          Ok(error) => error,
+          Err(_) => ApiError::Unauthorized("Current authority is required for federation policy changes".into()),
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;

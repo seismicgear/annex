@@ -2,17 +2,18 @@
 // Prepare real, pinned native resources before Tauri reads bundle.resources.
 // Does not build the client, run Cargo, install Annex, or launch an Annex profile.
 import fs from 'node:fs/promises';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildMacPiper } from './build-macos-piper.mjs';
 import { preparePinnedGitSource } from './pinned-git-source.mjs';
 import { prepareNsisTools } from './prepare-nsis-tools.mjs';
+import { buildPaths, admitBuildSource, buildEnvironment } from './native-build-environment.mjs';
+import { downloadHybrid } from './release-hybrid-http.mjs';
+import { protectCreatedSdkRuntimePath, assertPrivateSdkRuntimePath } from '../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pinPath = path.join(root, 'scripts', 'desktop-assets.json');
@@ -72,41 +73,37 @@ function transientDownloadFailure(error) {
 export async function download(url, filename, pin, { timeoutMs = 300_000, retryDelayMs = 1000 } = {}) {
   if (await exists(filename)) { await verifyFile(filename, pin); return; }
   if (new URL(url).protocol !== 'https:') throw new Error('Resource downloads require HTTPS');
-  await fs.mkdir(path.dirname(filename), { recursive: true });
-  const source = new URL(url);
-  const label = `${source.origin}${source.pathname}`;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const temporary = `${filename}.${randomUUID()}.part`;
-    const signal = AbortSignal.timeout(timeoutMs);
-    try {
-      const response = await fetch(url, { signal, headers: pin.accept ? { Accept: pin.accept } : undefined });
-      if (new URL(response.url).protocol !== 'https:') {
-        await response.body?.cancel();
-        throw new Error('Resource redirect must retain HTTPS');
+  const directory = path.dirname(path.resolve(filename));
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const privateDirectory = path.join(directory, '.annex-pinned-downloads');
+  try {
+    await fs.mkdir(privateDirectory, { mode: 0o700 });
+    protectCreatedSdkRuntimePath(privateDirectory, true);
+  } catch (error) { if (error.code !== 'EEXIST') throw error; }
+  assertPrivateSdkRuntimePath(privateDirectory, true);
+  const staged = path.join(privateDirectory, randomUUID());
+  try {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await downloadHybrid(url, { destination: staged, expectedSha256: pin.sha256,
+          maximumBytes: pin.bytes || 2 * 1024 * 1024 * 1024, timeoutMs, maximumRedirects: 3,
+          accept: pin.accept || 'application/octet-stream' });
+        await verifyFile(staged, pin);
+        try { await fs.link(staged, path.resolve(filename)); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+        await verifyFile(filename, pin);
+        return;
+      } catch (error) {
+        if (attempt === 3 || !transientDownloadFailure(error)) throw new Error('Pinned desktop resource acquisition failed', { cause: error });
       }
-      if (!response.ok || !response.body) {
-        await response.body?.cancel();
-        const error = new Error(`HTTP ${response.status}`);
-        error.retryable = [408, 425, 429].includes(response.status) || response.status >= 500;
-        throw error;
-      }
-      await pipeline(Readable.fromWeb(response.body), createWriteStream(temporary, { flags: 'wx' }));
-      // Integrity and local file errors are terminal: never replace a bad pin
-      // or conceal an unwritable/full destination by retrying the network.
-      await verifyFile(temporary, pin);
-      await fs.rename(temporary, filename);
-      return;
-    } catch (error) {
-      const detail = error.cause?.code ?? error.code ?? error.message;
-      const timedOutBody = error.name === 'AbortError' && signal.reason?.name === 'TimeoutError';
-      if (attempt === 3 || (!timedOutBody && !transientDownloadFailure(error))) {
-        throw new Error(`Resource download failed after ${attempt} attempt(s): ${label} -> ${filename}: ${detail}`, { cause: error });
-      }
-      console.warn(`[desktop-assets] Retry ${attempt}/2 for ${label}: ${detail}`);
-    } finally { await fs.rm(temporary, { force: true }); }
-    await delay(retryDelayMs * attempt);
+      await delay(retryDelayMs * attempt);
+    }
+  } finally {
+    await fs.rm(staged, { force: true });
+    try { await fs.rmdir(privateDirectory); } catch (error) { if (error.code !== 'ENOTEMPTY' && error.code !== 'ENOENT') throw error; }
   }
 }
+
 function command(binary, args, cwd, capture = false) {
   const result = spawnSync(binary, args, { cwd, windowsHide: true, encoding: 'utf8',
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit', maxBuffer: 32 * 1024 * 1024 });
@@ -204,8 +201,13 @@ async function prepareWhisper(pins, platform, assets, cache) {
 export async function run(options = {}) {
   const platform = platformFor(options.target);
   const pins = JSON.parse(await fs.readFile(pinPath, 'utf8'));
-  const assets = path.resolve(options.assetsDir ?? path.join(root, 'assets'));
-  const cache = path.resolve(options.workDir ?? path.join(root, 'target', 'desktop-assets', platform));
+  const selected = buildPaths(root, process.env);
+  const admission = await admitBuildSource(root, process.env);
+  Object.assign(process.env, buildEnvironment(root));
+  const assets = path.resolve(options.assetsDir ?? selected.desktopAssets);
+  const cache = path.resolve(options.workDir ?? path.join(selected.root, 'desktop-assets', platform));
+  for (const output of [assets, cache]) { const relative = path.relative(root, output); if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) throw Error('Desktop outputs must be outside the admitted source'); }
+  void admission;
   const receiptPath = path.join(assets, 'desktop-provenance.json');
   const manifest = await digest(pinPath);
   if (options.verify) {
@@ -224,7 +226,7 @@ export async function run(options = {}) {
     await prepareNsisTools({ repositoryRoot: root, workDirectory: cache, download });
   }
   if (await exists(receiptPath)) return run({ ...options, verify: true });
-  await fs.mkdir(assets, { recursive: true }); await fs.mkdir(cache, { recursive: true });
+  await fs.mkdir(assets, { recursive: true, mode: 0o700 }); await fs.mkdir(cache, { recursive: true, mode: 0o700 });
   for (const pin of pins.files) await download(pin.url, checkedPath(assets, pin.path), pin);
   await preparePiper(pins, platform, assets, cache);
   if (options.dataOnly) { console.log('[desktop-assets] model/embedding/Piper data verified; Whisper build still required. No complete receipt written.'); return; }

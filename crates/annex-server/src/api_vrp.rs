@@ -330,6 +330,7 @@ pub async fn agent_handshake_handler(
         let mut handshake_ref = accepted.then(|| accepted_handshake_ref(state.server_id, handshake_id));
         let mut author_enrollment = None;
 
+        let mut node_reactivated = false;
         // 10. Upsert Agent Registration
         if report.alignment_status == VrpAlignmentStatus::Aligned
             || report.alignment_status == VrpAlignmentStatus::Partial
@@ -337,10 +338,7 @@ pub async fn agent_handshake_handler(
             // Update graph node activity if it exists
             match update_node_activity(&tx, state.server_id, &payload.pseudonym_id) {
                 Ok(true) => {
-                    let _ = state.presence_tx.send(PresenceEvent::NodeUpdated {
-                        pseudonym_id: payload.pseudonym_id.clone(),
-                        active: true,
-                    });
+                    node_reactivated = true;
 
                     let observe_payload = EventPayload::NodeReactivated {
                         pseudonym_id: payload.pseudonym_id.clone(),
@@ -351,8 +349,8 @@ pub async fn agent_handshake_handler(
                         &payload.pseudonym_id,
                         &observe_payload,
                         &state.observe_tx,
-                        &state.signing_key,
-                    );
+                        &state,
+                    ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
                 }
                 Ok(false) => {
                     // Node does not exist or was already active; no action needed
@@ -425,25 +423,30 @@ pub async fn agent_handshake_handler(
                 crate::rtx_authority::retire_pseudonym(&tx, &state, &payload.pseudonym_id)
                     .map_err(|_| ApiError::Unauthorized("Prior author retirement did not commit".into()))?;
             }
-            crate::federation_authority::before_commit(&state)
-                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
-            tx.commit().map_err(|e| {
-                ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
-            })?;
-
-            // Emit AGENT_CONNECTED to persistent log (after commit)
+            // Commit the admission and its signed event together.
             let observe_payload = EventPayload::AgentConnected {
                 pseudonym_id: payload.pseudonym_id.clone(),
                 alignment_status: report.alignment_status.to_string(),
             };
             crate::emit_and_broadcast(
-                &conn,
+                &tx,
                 state.server_id,
                 &payload.pseudonym_id,
                 &observe_payload,
                 &state.observe_tx,
-                &state.signing_key,
-            );
+                &state,
+            ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
+            tx.commit().map_err(|e| {
+                ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
+            })?;
+            if node_reactivated {
+                let _ = state.presence_tx.send(PresenceEvent::NodeUpdated {
+                    pseudonym_id: payload.pseudonym_id.clone(),
+                    active: true,
+                });
+            }
         } else if report.alignment_status == VrpAlignmentStatus::Conflict {
             // If an existing agent re-handshakes and gets Conflict, update their
             // status in the DB and deactivate them. New agents with Conflict are
@@ -501,26 +504,25 @@ pub async fn agent_handshake_handler(
                 }
             }
 
-            crate::federation_authority::before_commit(&state)
-                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
-            tx.commit().map_err(|e| {
-                ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
-            })?;
-
             if updated > 0 {
                 let observe_payload = EventPayload::AgentDisconnected {
                     pseudonym_id: payload.pseudonym_id.clone(),
                     reason: "VRP handshake resulted in Conflict alignment".to_string(),
                 };
                 crate::emit_and_broadcast(
-                    &conn,
+                    &tx,
                     state.server_id,
                     &payload.pseudonym_id,
                     &observe_payload,
                     &state.observe_tx,
-                    &state.signing_key,
-                );
+                    &state,
+                ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
             }
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
+            tx.commit().map_err(|e| {
+                ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
+            })?;
         } else {
             crate::federation_authority::before_commit(&state)
                 .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;

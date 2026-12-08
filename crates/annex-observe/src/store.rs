@@ -1,6 +1,6 @@
 //! Persistence operations for the public event log.
 //!
-//! All writes go through [`emit_event`], which serialises the payload,
+//! Current writes go through [`emit_event_authorized`], which serialises the payload,
 //! assigns a monotonically increasing sequence number, and inserts into
 //! the `public_event_log` table in a single statement.
 //!
@@ -8,10 +8,32 @@
 //! event type, entity, and time range with cursor-based pagination.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::ObserveError;
 use crate::event::{EventDomain, EventPayload, PublicEvent};
+
+/// Explicit, synchronous offline scope for legacy fixture/import operations.
+/// No normal request handler enters this scope and it cannot cross an await.
+pub enum LegacyEventMigration { ExplicitOffline }
+thread_local! {
+    static LEGACY_EVENT_MIGRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn with_legacy_event_migration<T>(
+    _mode: LegacyEventMigration, effect: impl FnOnce() -> Result<T, ObserveError>,
+) -> Result<T, ObserveError> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { LEGACY_EVENT_MIGRATION.with(|mode| mode.set(self.0)); }
+    }
+    let prior = LEGACY_EVENT_MIGRATION.with(|mode| mode.replace(true));
+    let _restore = Restore(prior);
+    effect()
+}
+fn require_legacy_migration() -> Result<(), ObserveError> {
+    if cfg!(test) || LEGACY_EVENT_MIGRATION.with(|mode| mode.get()) { return Ok(()); }
+    Err(ObserveError::Authority("legacy event decoding or issuance requires the explicit offline migration scope".into()))
+}
 
 /// Domain-separation prefix for per-event Ed25519 signatures.
 ///
@@ -46,9 +68,8 @@ pub fn event_signing_input(event_hash: &str) -> String {
 /// and a structured payload. A monotonically increasing sequence number
 /// is assigned automatically via [`next_seq`].
 ///
-/// Production callers should prefer [`emit_event_signed`] so the row
-/// carries a per-event Ed25519 signature (ADR-0013); this unsigned
-/// variant exists for tooling and tests that have no signing key.
+/// Production callers use [`emit_event_authorized`]. This unsigned
+/// variant is restricted to the explicit offline migration scope and fixtures.
 ///
 /// # Errors
 ///
@@ -63,6 +84,7 @@ pub fn emit_event(
     entity_id: &str,
     payload: &EventPayload,
 ) -> Result<PublicEvent, ObserveError> {
+    require_legacy_migration()?;
     emit_event_inner(
         conn,
         server_id,
@@ -71,6 +93,7 @@ pub fn emit_event(
         entity_type,
         entity_id,
         payload,
+        None,
         None,
     )
 }
@@ -101,6 +124,7 @@ pub fn emit_event_signed(
     payload: &EventPayload,
     signing_key: &SigningKey,
 ) -> Result<PublicEvent, ObserveError> {
+    require_legacy_migration()?;
     emit_event_inner(
         conn,
         server_id,
@@ -110,6 +134,7 @@ pub fn emit_event_signed(
         entity_id,
         payload,
         Some(signing_key),
+        None,
     )
 }
 
@@ -123,6 +148,7 @@ fn emit_event_inner(
     entity_id: &str,
     payload: &EventPayload,
     signing_key: Option<&SigningKey>,
+    authority: Option<&dyn Fn(&[u8]) -> Result<String, ObserveError>>,
 ) -> Result<PublicEvent, ObserveError> {
     let payload_json = serde_json::to_string(payload)?;
 
@@ -144,7 +170,7 @@ fn emit_event_inner(
             params![server_id],
             |row| row.get::<_, String>(0),
         )
-        .ok()
+        .optional()?
         .unwrap_or_else(|| "GENESIS".to_string());
 
     // Pre-compute occurred_at so it goes into the hash. SQLite's
@@ -171,10 +197,16 @@ fn emit_event_inner(
         &prev_hash,
     );
 
-    let event_signature: Option<String> = signing_key.map(|key| {
-        let sig = key.sign(event_signing_input(&event_hash).as_bytes());
-        hex::encode(sig.to_bytes())
-    });
+    let mut event = PublicEvent {
+        id: 0, server_id, domain: domain.as_str().into(), event_type: event_type.into(),
+        entity_type: entity_type.into(), entity_id: entity_id.into(), seq, payload_json: payload_json.clone(),
+        occurred_at: occurred_at.clone(), prev_hash: prev_hash.clone(), event_hash: event_hash.clone(),
+        event_signature: None,
+    };
+    let event_signature = match authority {
+        Some(sign) => Some(sign(&event_authority_input(&event)?)?),
+        None => signing_key.map(|key| hex::encode(key.sign(event_signing_input(&event_hash).as_bytes()).to_bytes())),
+    };
 
     let id: i64 = conn.query_row(
         "INSERT INTO public_event_log
@@ -198,17 +230,46 @@ fn emit_event_inner(
         |row| row.get::<_, i64>(0),
     )?;
 
-    Ok(PublicEvent {
-        id,
-        server_id,
-        domain: domain.as_str().to_string(),
-        event_type: event_type.to_string(),
-        entity_type: entity_type.to_string(),
-        entity_id: entity_id.to_string(),
-        seq,
-        payload_json,
-        occurred_at,
-    })
+    event.id = id;
+    event.event_signature = event_signature;
+    Ok(event)
+}
+
+
+pub const EVENT_AUTHORITY_DOMAIN: &str = "annex-public-event-v3";
+/// Sign complete canonical row bytes, including chain position, under the native issuer's bound suite.
+pub fn event_authority_input(event: &PublicEvent) -> Result<Vec<u8>, ObserveError> {
+    if event.server_id < 1 || event.seq < 1 || event.seq > 9_007_199_254_740_991
+        || event.payload_json.len() > 1024 * 1024 || event.entity_id.len() > 4096
+        || event.domain.len() > 32 || event.event_type.len() > 128 || event.entity_type.len() > 128
+        || event.occurred_at.len() > 64
+        || !(event.prev_hash == "GENESIS" || event.prev_hash.len() == 64 && event.prev_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        || event.event_hash.len() != 64 {
+        return Err(ObserveError::Authority("event context exceeds its canonical bounds".into()));
+    }
+    let recomputed = compute_event_hash(event.server_id, event.seq, &event.domain, &event.event_type,
+        &event.entity_type, &event.entity_id, &event.payload_json, &event.occurred_at, &event.prev_hash);
+    if recomputed != event.event_hash {
+        return Err(ObserveError::Authority("event row differs from its retained chain digest".into()));
+    }
+    Ok(serde_json::to_vec(&serde_json::json!([EVENT_AUTHORITY_DOMAIN, 3, event.server_id, event.seq,
+        event.domain, event.event_type, event.entity_type, event.entity_id, event.payload_json,
+        event.occurred_at, event.prev_hash, event.event_hash]))?)
+}
+/// The caller retains its independent authority guard through this write and COMMIT.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_event_authorized(
+    conn: &Connection, server_id: i64, domain: EventDomain, event_type: &str,
+    entity_type: &str, entity_id: &str, payload: &EventPayload,
+    sign: &dyn Fn(&[u8]) -> Result<String, ObserveError>,
+) -> Result<PublicEvent, ObserveError> {
+    if conn.is_autocommit() {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let event = emit_event_inner(&tx, server_id, domain, event_type, entity_type, entity_id, payload, None, Some(sign))?;
+        tx.commit()?; Ok(event)
+    } else {
+        emit_event_inner(conn, server_id, domain, event_type, entity_type, entity_id, payload, None, Some(sign))
+    }
 }
 
 /// Canonical SHA-256 of an event's hashed-fields, lowercase hex.
@@ -341,6 +402,7 @@ pub fn verify_event_log_signatures(
     server_id: i64,
     verifying_key: &VerifyingKey,
 ) -> Result<Option<i64>, ObserveError> {
+    require_legacy_migration()?;
     let mut stmt = conn.prepare(
         "SELECT seq, domain, event_type, entity_type, entity_id, \
                 payload_json, occurred_at, prev_hash, event_signature \
@@ -425,6 +487,7 @@ pub fn verify_event_log_signatures(
 ///
 /// Returns `ObserveError::Database` on SQL failure.
 pub fn backfill_event_log_chain(conn: &Connection) -> Result<usize, ObserveError> {
+    require_legacy_migration()?;
     // Distinct servers that have any events.
     let server_ids: Vec<i64> = {
         let mut stmt =
@@ -441,12 +504,24 @@ pub fn backfill_event_log_chain(conn: &Connection) -> Result<usize, ObserveError
             continue;
         }
 
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // Only migration-038 rows that have never carried chain evidence can be
+        // initialized. A broken signed or previously hashed log is corruption;
+        // rebuilding it would destroy the very evidence this store preserves.
+        let evidence: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM public_event_log WHERE server_id = ?1 AND
+             (COALESCE(prev_hash, '') <> '' OR COALESCE(event_hash, '') <> '' OR event_signature IS NOT NULL)",
+            params![server_id], |row| row.get(0))?;
+        if evidence != 0 {
+            return Err(ObserveError::Authority("refusing to rewrite existing event-chain evidence".into()));
+        }
+
         // Read the full chain in seq order, recompute, and UPDATE each row
         // atomically. The canonical fields are exactly those hashed by
         // `compute_event_hash`, so the rebuilt chain matches what a
         // fresh-from-GENESIS emit sequence would have produced.
         let rows: Vec<(i64, String, String, String, String, String, String)> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT seq, domain, event_type, entity_type, entity_id, \
                         payload_json, occurred_at \
                  FROM public_event_log WHERE server_id = ?1 ORDER BY seq ASC",
@@ -472,8 +547,6 @@ pub fn backfill_event_log_chain(conn: &Connection) -> Result<usize, ObserveError
         // handler is never called, so `busy_timeout` cannot help. That is
         // what made message sends fail intermittently with "database is
         // locked"; see `ws_send_immediate_tx.rs`.
-        let tx =
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let mut prev_hash = "GENESIS".to_string();
         for (seq, domain, event_type, entity_type, entity_id, payload_json, occurred_at) in &rows {
             let event_hash = compute_event_hash(
@@ -516,7 +589,8 @@ pub fn next_seq(conn: &Connection, server_id: i64) -> Result<i64, ObserveError> 
         params![server_id],
         |row| row.get(0),
     )?;
-    Ok(max_seq.unwrap_or(0) + 1)
+    max_seq.unwrap_or(0).checked_add(1).filter(|seq| *seq <= 9_007_199_254_740_991)
+        .ok_or_else(|| ObserveError::Authority("event sequence exhausted its canonical bound".into()))
 }
 
 /// Filter criteria for querying the public event log.
@@ -546,13 +620,27 @@ pub struct EventFilter {
 ///
 /// Returns `ObserveError::Database` on SQL failure.
 pub fn query_events(
-    conn: &Connection,
-    server_id: i64,
-    filter: &EventFilter,
+    conn: &Connection, server_id: i64, filter: &EventFilter,
+) -> Result<Vec<PublicEvent>, ObserveError> {
+    require_legacy_migration()?;
+    query_events_inner(conn, server_id, filter, false)
+}
+
+/// The normal public feed contains only the versioned post-quantum writer's
+/// records. Legacy rows remain in storage for explicit migration/export.
+pub fn query_events_authorized(
+    conn: &Connection, server_id: i64, filter: &EventFilter,
+) -> Result<Vec<PublicEvent>, ObserveError> {
+    query_events_inner(conn, server_id, filter, true)
+}
+
+fn query_events_inner(
+    conn: &Connection, server_id: i64, filter: &EventFilter, authorized_only: bool,
 ) -> Result<Vec<PublicEvent>, ObserveError> {
     // Build a parameterised query dynamically.  We collect WHERE clauses
     // and bind parameters separately so nothing is interpolated.
     let mut clauses = vec!["server_id = ?1".to_string()];
+    if authorized_only { clauses.push("seq >= (SELECT MIN(seq) FROM public_event_log WHERE server_id = ?1 AND substr(event_signature, 1, 1) = '{')".into()); }
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(server_id)];
     let mut idx = 2u32;
 
@@ -586,10 +674,10 @@ pub fn query_events(
         idx += 1;
     }
 
-    let limit = filter.limit.unwrap_or(100);
+    let limit = filter.limit.unwrap_or(100).clamp(1, 1000);
     let where_clause = clauses.join(" AND ");
     let sql = format!(
-        "SELECT id, server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at
+        "SELECT id, server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at, prev_hash, event_hash, event_signature
          FROM public_event_log
          WHERE {where_clause}
          ORDER BY seq ASC
@@ -612,13 +700,33 @@ pub fn query_events(
             seq: row.get(6)?,
             payload_json: row.get(7)?,
             occurred_at: row.get(8)?,
+            prev_hash: row.get(9)?, event_hash: row.get(10)?, event_signature: row.get(11)?,
         })
     })?;
 
     let mut events = Vec::new();
+    let mut encoded_bytes = 0usize;
     for row in rows {
-        events.push(row?);
+        let event = row?;
+        if authorized_only { event_authority_input(&event)?; }
+        let size = serde_json::to_vec(&event)?.len();
+        if size > 2 * 1024 * 1024 { return Err(ObserveError::Authority("event exceeds its storage bound".into())); }
+        if encoded_bytes + size > 16 * 1024 * 1024 { break; }
+        encoded_bytes += size;
+        events.push(event);
     }
 
     Ok(events)
+}
+
+/// Normal startup preserves all existing evidence and refuses a broken chain.
+pub fn require_event_log_chains(conn: &Connection) -> Result<(), ObserveError> {
+    let mut statement = conn.prepare("SELECT DISTINCT server_id FROM public_event_log ORDER BY server_id")?;
+    let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+    for server in rows {
+        if let Some(seq) = verify_event_log_chain(conn, server?)? {
+            return Err(ObserveError::Authority(format!("event chain is inconsistent at sequence {seq}; explicit migration may initialize only never-hashed legacy rows")));
+        }
+    }
+    Ok(())
 }

@@ -4,7 +4,9 @@
  */
 
 import type { AgentInfo, PublicEvent } from '@/types';
-import { request } from './core';
+import { request, getCredentialContext, isCredentialContextCurrent, StaleCredentialContextError } from './core';
+import { bytesToHex } from '@noble/hashes/utils.js';
+import { verifyPublicEventPage } from '@/lib/public-event-authority';
 
 /**
  * Pull a list out of a wrapper object without trusting its shape.
@@ -61,12 +63,29 @@ export async function getPublicEvents(
   domain?: string,
   since?: number,
   limit?: number,
+  signal?: AbortSignal,
 ): Promise<PublicEvent[]> {
-  const params = new URLSearchParams();
+  const context = getCredentialContext();
+  const current = () => {
+    signal?.throwIfAborted();
+    if (!isCredentialContextCurrent(context)) throw new StaleCredentialContextError('Public event read');
+  };
+  current();
+  const sourceOrigin = new URL(context.baseUrl || globalThis.location.origin).origin;
+  const count = Math.min(1000, Math.max(1, Math.trunc(limit ?? 100)));
+  if (!Number.isFinite(count)) throw new Error('Invalid event limit');
+  const sinceValue = since === undefined ? null : new Date(since).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '');
+  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  const params = new URLSearchParams({ limit: String(count), nonce });
   if (domain) params.set('domain', domain);
-  if (since) params.set('since', since.toString());
-  if (limit) params.set('limit', limit.toString());
-  const qs = params.toString();
-  const resp = await request<unknown>(`/api/public/events${qs ? '?' + qs : ''}`);
-  return listFrom<PublicEvent>(resp, 'events');
+  if (sinceValue !== null) params.set('since', sinceValue);
+  const response = await request<unknown>('/api/public/events?' + params, { signal, cache: 'no-store' },
+    30_000, 17 * 1024 * 1024);
+  current();
+  const page = await verifyPublicEventPage(response, {
+    scope: ['events', domain || null, null, null, null, sinceValue, count, nonce],
+    sourceOrigin, current, signal,
+  });
+  current();
+  return page.events;
 }

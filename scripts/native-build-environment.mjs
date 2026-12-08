@@ -33,6 +33,10 @@ export function buildPaths(sourceRoot, environment = process.env) {
   const selected = (name, suffix) => outside(source, environment[name] || path.join(browserGenerated, suffix), name);
   return Object.freeze({
     sourceRoot: source, root, cargoTarget, browserGenerated,
+    desktopAssets: outside(source, environment.ANNEX_DESKTOP_ASSETS_DIR || path.join(root, 'assets'), 'ANNEX_DESKTOP_ASSETS_DIR'),
+    clientStaging: outside(source, environment.ANNEX_CLIENT_STAGING_DIR || path.join(root, 'frontend'), 'ANNEX_CLIENT_STAGING_DIR'),
+    clientDist: outside(source, environment.ANNEX_CLIENT_OUTPUT_DIR || path.join(root, 'frontend-dist'), 'ANNEX_CLIENT_OUTPUT_DIR'),
+    tauriTools: outside(source, environment.ANNEX_TAURI_TOOLS_DIR || path.join(root, 'tauri-cli'), 'ANNEX_TAURI_TOOLS_DIR'),
     membershipProof: selected('ANNEX_MEMBERSHIP_PROOF_OUTPUT', 'membership-proof'),
     browserDtls: selected('ANNEX_BROWSER_DTLS_OUTPUT', 'browser-dtls'),
     browserMedia: selected('ANNEX_BROWSER_MEDIA_OUTPUT', 'browser-media'),
@@ -46,6 +50,10 @@ export function buildEnvironment(sourceRoot, environment = process.env) {
     ANNEX_ADMITTED_SOURCE_ROOT: selected.sourceRoot,
     ANNEX_CRYPTO_BUILD_ROOT: selected.root,
     CARGO_TARGET_DIR: selected.cargoTarget,
+    ANNEX_DESKTOP_ASSETS_DIR: selected.desktopAssets,
+    ANNEX_CLIENT_STAGING_DIR: selected.clientStaging,
+    ANNEX_CLIENT_OUTPUT_DIR: selected.clientDist,
+    ANNEX_TAURI_TOOLS_DIR: selected.tauriTools,
     ANNEX_MEMBERSHIP_PROOF_OUTPUT: selected.membershipProof,
     ANNEX_BROWSER_DTLS_OUTPUT: selected.browserDtls,
     ANNEX_BROWSER_MEDIA_OUTPUT: selected.browserMedia,

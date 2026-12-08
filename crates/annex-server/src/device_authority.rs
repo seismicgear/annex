@@ -8,7 +8,7 @@ use std::{cell::RefCell,collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sy
 pub const SUITE:&str="ed25519+ml-dsa87+slh-dsa-sha2-256s";
 pub const PURPOSE:&str="annex-device-issuer";
 pub const MAX_AUTHORITY_BYTES:usize=4*1024*1024;
-pub const PURPOSES:[&str;5]=["annex-channel-authority","annex-device-ownership","annex-federation","annex-native-media","annex-rtx-author"];
+pub const PURPOSES:[&str;6]=["annex-channel-authority","annex-device-ownership","annex-federation","annex-native-media","annex-observe","annex-rtx-author"];
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +92,7 @@ pub fn verify_chain_for_trust(trust:&DeviceAuthorityTrust,chain:&DeviceAuthority
             ||!matches!(checkpoint.operation.as_str(),"issue"|"rotate"|"revoke"|"recover")
             ||checkpoint.trust_epoch==0||checkpoint.expires_at<=checkpoint.not_before
             ||checkpoint.expires_at-checkpoint.not_before>31*86400
-            ||checkpoint.authorized_purposes.is_empty()||checkpoint.authorized_purposes.len()>5
+            ||checkpoint.authorized_purposes.is_empty()||checkpoint.authorized_purposes.len()>PURPOSES.len()
             ||!sorted(&checkpoint.authorized_purposes)||checkpoint.authorized_purposes.iter().any(|p|!PURPOSES.contains(&p.as_str()))
             ||checkpoint.accepted_epochs.is_empty()||checkpoint.accepted_epochs.len()>64||!sorted(&checkpoint.accepted_epochs)
             ||checkpoint.accepted_epochs.iter().any(|e|*e==0||*e>checkpoint.trust_epoch)

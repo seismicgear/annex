@@ -1,29 +1,57 @@
 // Actual local and cross-server RTX acceptance. Imported by federation.mjs;
 // this file does not start servers, seed databases, or substitute responses.
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto';
-import { register, request, handshake, socket, signingIdentityFromSeed, until } from './protocol.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
+import { register, request, handshake, socket, until, closeIdentity } from './protocol.mjs';
+import { createRtxAuthor, authorSigningBytes, verifyAuthorBundle, verifyFederationStatement } from '../rtx-author.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest();
-const field = value => `${Buffer.byteLength(value, 'utf8')}:${value}\n`;
-
-/** Independent encoding of annex-rtx/src/validation.rs:author_signing_payload.
- * Lengths are UTF-8 bytes, vectors preserve order, null and empty chain differ. */
+/** Exact current dual author statement, including the issued enrollment. */
 export function authorSigningPayload(bundle) {
-  let out = 'annex/rtx/author-sig/v1\n';
-  out += field(bundle.bundle_id) + field(bundle.source_pseudonym) + field(bundle.source_server);
-  out += `${bundle.created_at}\n` + field(bundle.vrp_handshake_ref) + field(bundle.summary);
-  out += bundle.reasoning_chain === null ? '0\n' : `1\n${field(bundle.reasoning_chain)}`;
-  out += `tags:${bundle.domain_tags.length}\n` + bundle.domain_tags.map(field).join('');
-  out += `caveats:${bundle.caveats.length}\n` + bundle.caveats.map(field).join('');
-  return out;
+  return authorSigningBytes(bundle).toString('utf8');
 }
-function authorSignatureValid(bundle, key) {
-  const publicKey = createPublicKey({
-    key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(key.publicKey, 'hex')]),
-    format: 'der', type: 'spki',
-  });
-  return verify(null, sha256(authorSigningPayload(bundle)), publicKey, Buffer.from(bundle.signature, 'hex'));
+const encodedField = value => `${Buffer.byteLength(value,'utf8')}:${value}\n`;
+const encodedU64 = value => { const bytes=Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(value)); return bytes; };
+function absorb(hash,value) { const bytes=Buffer.from(value); hash.update(encodedU64(bytes.length)); hash.update(bytes); }
+function scopeInvariant(bundle) {
+  const first=createHash('sha256');
+  for(const value of ['annex/rtx/scope-invariant/v1',bundle.bundle_id,bundle.source_pseudonym,bundle.source_server,
+    bundle.summary,String(bundle.created_at),bundle.signature,bundle.vrp_handshake_ref]) absorb(first,value);
+  const second=createHash('sha256').update('annex/rtx/scope-invariant/v2\n').update(first.digest('hex'));
+  for(const values of [bundle.domain_tags,bundle.caveats]) { second.update(encodedU64(values.length)); for(const value of values) absorb(second,value); }
+  return second.digest('hex');
+}
+function contentHash(bundle) {
+  const hash=createHash('sha256');
+  for(const value of [bundle.bundle_id,bundle.source_pseudonym,bundle.source_server,bundle.summary,bundle.reasoning_chain??'']) absorb(hash,value);
+  for(const values of [bundle.domain_tags,bundle.caveats]) { hash.update(encodedU64(values.length)); for(const value of values) absorb(hash,value); }
+  for(const value of [String(bundle.created_at),bundle.signature,bundle.vrp_handshake_ref]) absorb(hash,value);
+  return hash.digest('hex');
+}
+function contractField(value) {
+  assert(value && Number.isSafeInteger(value.max_exchange_size));
+  return encodedField(JSON.stringify({knowledge_domains_allowed:value.knowledge_domains_allowed,
+    retention_seconds:value.retention_seconds,max_exchange_size:value.max_exchange_size}));
+}
+/** Verify the actual two-peer native origin and relay tokens under the source's owner pin. */
+export async function verifyRtxProvenance(frame,sourceFounder,receiverUrl,original) {
+  const provenance=frame.provenance, bundle=frame.bundle, origin=provenance.origin;
+  assert.equal(provenance.origin_server,sourceFounder.url); assert.equal(provenance.bundle_id,bundle.bundle_id);
+  assert.equal(origin.version,3); assert(Number.isSafeInteger(origin.max_hops)&&origin.max_hops>=1&&origin.max_hops<=3);
+  assert.equal(provenance.hops.length,1); assert.equal(provenance.hops[0].server,sourceFounder.url);
+  assert.equal(origin.reasoning_commitment,JSON.parse(bundle.signature).reasoning_commitment);
+  const payload='annex/rtx/origin-attestation/v3\n'+encodedField(bundle.bundle_id)+encodedField(sourceFounder.url)
+    +encodedField(bundle.source_pseudonym)+`${bundle.created_at}\n`+encodedField(bundle.vrp_handshake_ref)
+    +encodedField(scopeInvariant(bundle))+encodedField(origin.reasoning_commitment)+`${origin.max_hops}\n`+contractField(origin.contract);
+  assert(await verifyFederationStatement(sourceFounder,'annex-federation',sha256(payload),origin.signature),
+    'Current independently rooted origin authority must authenticate its exact RTX statement');
+  const hop=provenance.hops[0];
+  const hopPayload='annex/rtx/hop/v2\n'+encodedField(bundle.bundle_id)+encodedField(sourceFounder.url)+encodedField(origin.signature)
+    +'0\n'+encodedField(hop.server)+encodedField(receiverUrl)+encodedField(hop.content_hash)+encodedField('')+contractField(hop.contract);
+  assert(await verifyFederationStatement(sourceFounder,'annex-federation',sha256(hopPayload),hop.signature),
+    'Current independently rooted relay authority must authenticate its exact recipient');
+  assert([contentHash(original),contentHash({...original,reasoning_chain:null})].includes(hop.content_hash));
 }
 function normalizedStoredBundle(row) {
   return {
@@ -41,7 +69,7 @@ const bundleFrame = (actor, id) => actor.connection.frames.find(frame => frame.t
  * rtx_bundles row (or null). No database mutation is performed by this module.
  * record receives only public IDs, hashes and outcomes, never auth/key bytes. */
 export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, policyVm, record, readStoredBundle,
-  setPeerOnline, restartPeer, readStoredOutboxEnvelope }) {
+  setPeerOnline, restartPeer, retryStoredOutbox }) {
   assert.equal(typeof record, 'function');
   const tag = `rtx-${randomUUID().slice(0, 12)}`;
   const nodes = [
@@ -68,14 +96,10 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
     assert.equal(stored.subscription.accept_federated, acceptFederated);
     actor.subscribed = true;
   };
-  const align = async (actor, redactedTopics = [], includeKey = true) => {
+  const align = async (actor, redactedTopics = []) => {
     const payload = handshake(actor.node.policy);
     payload.capability_contract.redacted_topics = redactedTopics;
-    const body = { pseudonymId: actor.identity.pseudonym, handshake: payload,
-      ...(includeKey ? { signingPubkey: actor.key.publicKey } : {}) };
-    const report = await request(actor.identity.url, '/api/vrp/agent-handshake', {
-      method: 'POST', token: actor.identity.token, body,
-    });
+    const report = await actor.author.register(payload);
     assert.equal(report.alignment_status, 'Aligned');
     assert.equal(report.transfer_scope, actor.node.policy.allow_full_knowledge ? 'FullKnowledgeBundle' : 'ReflectionSummariesOnly');
     assert.match(report.handshakeRef, /^vrp:\d+:\d+$/);
@@ -87,16 +111,16 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
     assert.equal(profile.handshakeRef, report.handshakeRef, 'Profile must expose the actual accepted decision returned by the handshake');
     return report;
   };
-  const make = (actor, label, overrides = {}) => {
+  const make = async (actor, label, overrides = {}) => {
     const bundle = {
       bundle_id: randomUUID(), source_pseudonym: actor.identity.pseudonym, source_server: actor.identity.url,
       domain_tags: [tag, 'systems'], summary: `${tag}: ${label}. UTF-8 boundary π; newline\nverified.`,
       reasoning_chain: null, caveats: ['Controlled acceptance content: no private knowledge.'],
       created_at: Date.now(), signature: '', vrp_handshake_ref: actor.handshakeRef, ...overrides,
     };
-    bundle.signature = actor.key.sign(sha256(authorSigningPayload(bundle)));
-    assert.equal(authorSignatureValid(bundle, actor.key), true, 'Producing agent must sign its exact actual bytes');
-    return bundle;
+    const signed = await actor.author.signBundle(bundle);
+    assert(await verifyAuthorBundle(actor.identity,signed), 'Current enrolled author must sign the exact bundle statement');
+    return signed;
   };
   const publish = async (actor, bundle) => {
     const response = await request(actor.identity.url, '/api/rtx/publish', { method: 'POST', token: actor.identity.token, body: bundle });
@@ -106,18 +130,18 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
     expectedStored.set(bundle.bundle_id, actor.node.policy.allow_full_knowledge ? bundle : { ...bundle, reasoning_chain: null });
     return response;
   };
-  const received = async (actor, expected, source, verifyAuthor = true) => {
+  const received = async (actor, expected, source) => {
     const frame = await actor.connection.wait(candidate => candidate.type === 'rtx_bundle' && candidate.bundle?.bundle_id === expected.bundle_id,
       `${actor.node.label} real RTX WebSocket ${expected.bundle_id}`);
     assert.deepEqual(frame.bundle, expected, 'Delivered bundle fields must equal the expected policy-scoped bytes');
-    if (verifyAuthor) assert.equal(authorSignatureValid(frame.bundle, source.key), true, 'Receiver independently verifies actual author signature');
+    assert(await verifyAuthorBundle(source.identity,frame.bundle), 'Independent current enrollment and both author signatures must verify');
     if (actor.identity.url !== source.identity.url) {
       assert.equal(frame.federated, true);
       assert.equal(frame.provenance.origin_server, source.identity.url);
       assert.equal(frame.provenance.bundle_id, expected.bundle_id);
       assert.equal(frame.provenance.hops.length, 1, 'This bounded lane has two nodes and one real relay hop');
       assert.equal(frame.provenance.hops[0].server, source.identity.url);
-      assert.match(frame.provenance.hops[0].signature, /^[0-9a-f]{128}$/i);
+      await verifyRtxProvenance(frame,source.node.founder,actor.identity.url,published.find(value=>value.bundle_id===expected.bundle_id)??expected);
     } else assert.notEqual(frame.federated, true);
     return frame;
   };
@@ -169,7 +193,7 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
       node.agents = [];
       for (let index = 0; index < 2; index += 1) {
         const identity = await register(node.founder.url, 2, `${tag}:${node.label}:${index}`);
-        const actor = { identity, key: signingIdentityFromSeed(randomBytes(32).toString('hex')), node, subscribed: false };
+        const actor = { identity, author: await createRtxAuthor(identity), node, subscribed: false };
         actors.push(actor); node.agents.push(actor);
         await align(actor);
         const before = await request(identity.url, '/api/rtx/subscriptions', { token: identity.token });
@@ -184,14 +208,14 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
     const [host, vm] = nodes;
     const [hostAuthor, hostObserver] = host.agents;
     const [vmAuthor, vmObserver] = vm.agents;
-    emit('Four genuine registered and aligned agents subscribed with independent Ed25519 keys', {
+    emit('Four genuine registered and aligned agents subscribed with independently enrolled dual author keys', {
       agents: actors.map(actor => ({ server: actor.identity.url, pseudonym: actor.identity.pseudonym })), scope: 'ReflectionSummariesOnly',
     });
 
     for (const [source, local, remote, remoteObserver] of [
       [hostAuthor, hostObserver, vmAuthor, vmObserver], [vmAuthor, vmObserver, hostAuthor, hostObserver],
     ]) {
-      const bundle = make(source, `${source.node.label} to independent local and federated recipients`);
+      const bundle = await make(source, `${source.node.label} to independent local and federated recipients`);
       const response = await publish(source, bundle);
       assert(response.delivered_to >= 1, 'Actual local subscriber must receive the bundle');
       await received(local, bundle, source);
@@ -215,49 +239,49 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
       vrp_handshake_ref: value => `${value}:altered`, signature: () => '00'.repeat(64),
     };
     for (const [name, alter] of Object.entries(tamperChanges)) {
-      const bundle = make(hostAuthor, `author integrity ${name}`);
+      const bundle = await make(hostAuthor, `author integrity ${name}`);
       const tampered = { ...bundle, [name]: alter(bundle[name]) };
-      assert.equal(authorSignatureValid(tampered, hostAuthor.key), false);
-      await assertRejected(hostAuthor, tampered, 401);
+      assert.equal(await verifyAuthorBundle(hostAuthor.identity,tampered), false);
+      await assertRejected(hostAuthor, tampered, name === 'vrp_handshake_ref' ? 403 : 401);
     }
-    await assertRejected(hostAuthor, make(hostAuthor, 'author cannot impersonate another agent', { source_pseudonym: hostObserver.identity.pseudonym }), 403);
-    await assertRejected(hostAuthor, make(hostAuthor, 'author cannot claim another source server', { source_server: vm.founder.url }), 400);
-    emit('Content tampering and forged signature return HTTP 401; mismatched author/server return 403/400 without persistence', { fieldsReturning401: Object.keys(tamperChanges) });
-    await assertRejected(hostAuthor, make(hostAuthor, 'invented accepted decision', { vrp_handshake_ref: 'vrp:999999:999999' }), 403);
-    await assertRejected(hostAuthor, make(hostAuthor, 'another author accepted decision', { vrp_handshake_ref: hostObserver.handshakeRef }), 403);
-    const staleDecision = make(hostAuthor, 'previous accepted decision after real rehandshake');
+    await assertRejected(hostAuthor, { ...await make(hostAuthor, 'author cannot impersonate another agent'), source_pseudonym: hostObserver.identity.pseudonym }, 403);
+    await assertRejected(hostAuthor, { ...await make(hostAuthor, 'author cannot claim another source server'), source_server: vm.founder.url }, 400);
+    emit('Content tampering and invalid dual envelopes are refused before persistence; author, server and current decision bindings remain exact', { changedFields: Object.keys(tamperChanges) });
+    await assertRejected(hostAuthor, { ...await make(hostAuthor, 'invented accepted decision'), vrp_handshake_ref: 'vrp:999999:999999' }, 403);
+    await assertRejected(hostAuthor, { ...await make(hostAuthor, 'another author accepted decision'), vrp_handshake_ref: hostObserver.handshakeRef }, 403);
+    const staleDecision = await make(hostAuthor, 'previous accepted decision after real rehandshake');
     const previousRef = hostAuthor.handshakeRef;
-    await align(hostAuthor, [], false);
+    await align(hostAuthor, []);
     assert.notEqual(hostAuthor.handshakeRef, previousRef);
     await assertRejected(hostAuthor, staleDecision, 403);
-    const missingKeyAttempt = make(hostAuthor, 'rehandshake cannot erase author signature requirement');
+    const missingKeyAttempt = await make(hostAuthor, 'rehandshake cannot erase author signature requirement');
     missingKeyAttempt.signature = '00'.repeat(64);
     await assertRejected(hostAuthor, missingKeyAttempt, 401);
-    emit('Real rehandshake without signingPubkey preserves author-signature enforcement');
-    emit('Invented, another-author and stale accepted handshake references return 403 despite valid author signatures');
+    emit('Current author rotation preserves dual-signature enforcement');
+    emit('Invented, another-author and stale accepted handshake references return 403');
 
     await subscribe(hostObserver, [`${tag}-excluded`], true);
-    const localFiltered = make(hostAuthor, 'local domain filter');
+    const localFiltered = await make(hostAuthor, 'local domain filter');
     await publish(hostAuthor, localFiltered);
     await assertBlocked(hostObserver, localFiltered, vmObserver);
-    const remoteFiltered = make(vmAuthor, 'federated domain filter');
+    const remoteFiltered = await make(vmAuthor, 'federated domain filter');
     await publish(vmAuthor, remoteFiltered);
     await assertBlocked(hostObserver, remoteFiltered, hostAuthor);
     await subscribe(hostObserver, [tag], true);
-    const filterRestored = make(vmAuthor, 'filter restored positive marker');
+    const filterRestored = await make(vmAuthor, 'filter restored positive marker');
     await publish(vmAuthor, filterRestored);
     await received(hostObserver, filterRestored, vmAuthor);
     emit('Domain filter prevents both local and federated delivery, then genuine resubscribe restores delivery');
 
     await subscribe(hostObserver, [tag], false);
-    const remoteDenied = make(vmAuthor, 'accept_federated false');
+    const remoteDenied = await make(vmAuthor, 'accept_federated false');
     await publish(vmAuthor, remoteDenied);
     await assertBlocked(hostObserver, remoteDenied, hostAuthor);
-    const localAllowed = make(hostAuthor, 'local delivery still works while federation opt-out is active');
+    const localAllowed = await make(hostAuthor, 'local delivery still works while federation opt-out is active');
     await publish(hostAuthor, localAllowed);
     await received(hostObserver, localAllowed, hostAuthor);
     await subscribe(hostObserver, [tag], true);
-    const federatedRestored = make(vmAuthor, 'federation opt-in positive marker');
+    const federatedRestored = await make(vmAuthor, 'federation opt-in positive marker');
     await publish(vmAuthor, federatedRestored);
     await received(hostObserver, federatedRestored, vmAuthor);
     emit('Federated opt-out blocks remote delivery while local delivery continues, and opt-in restores remote delivery');
@@ -268,28 +292,28 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
       { domain_tags: [restricted] }, { summary: `Content about ${restricted.toUpperCase()}.` },
       { reasoning_chain: `Known test content mentioning ${restricted}.` }, { caveats: [`Avoid ${restricted}.`] },
     ];
-    for (const content of restrictedFields) await assertRejected(hostAuthor, make(hostAuthor, 'restricted topic', content), 403);
+    for (const content of restrictedFields) await assertRejected(hostAuthor, await make(hostAuthor, 'restricted topic', content), 403);
     await align(hostAuthor, []);
-    const redactionRestored = make(hostAuthor, 'new actual handshake removes redaction restriction', { domain_tags: [tag, restricted] });
+    const redactionRestored = await make(hostAuthor, 'new actual handshake removes redaction restriction', { domain_tags: [tag, restricted] });
     await publish(hostAuthor, redactionRestored);
     await received(vmObserver, redactionRestored, hostAuthor);
     emit('Actual capability-contract rehandshake blocks redacted tags, summary, reasoning and caveats with HTTP 403');
 
     const chain = 'Controlled arithmetic explanation: seven plus nineteen equals twenty-six.';
-    const scoped = make(hostAuthor, 'negotiated summary-only transfer', { reasoning_chain: chain });
+    const scoped = await make(hostAuthor, 'negotiated summary-only transfer', { reasoning_chain: chain });
     await publish(hostAuthor, scoped);
     const delivered = { ...scoped, reasoning_chain: null };
     await received(hostObserver, delivered, hostAuthor, false);
     const remoteScoped = await received(vmObserver, delivered, hostAuthor, false);
-    assert.equal(authorSignatureValid(scoped, hostAuthor.key), true);
-    assert.equal(authorSignatureValid(delivered, hostAuthor.key), false,
-      'A scope-redacted body cannot be claimed to verify as the original unmodified signed body');
+    assert.equal(await verifyAuthorBundle(hostAuthor.identity,scoped), true);
+    assert.equal(await verifyAuthorBundle(hostAuthor.identity,delivered), true,
+      'The current envelope retains the signed reasoning commitment after authorized removal');
     assert.equal(remoteScoped.provenance.origin.reasoning_commitment, sha256(chain).toString('hex'));
     const senderAudit = await stored(host, delivered);
     await stored(vm, delivered);
     assert(senderAudit.transfers.some(row => row.destination_pseudonym === null && row.redactions_applied === 'reasoning_chain_stripped'));
     emit('Negotiated ReflectionSummariesOnly strips known test reasoning from local and remote delivery and storage', {
-      bundleId: scoped.bundle_id, originalAuthorSignatureVerified: true, rewrittenBodySignatureNotClaimedValid: true,
+      bundleId: scoped.bundle_id, originalAuthorSignatureVerified: true, signedReasoningCommitmentRetained: true,
       reasoningCommitment: sha256(chain).toString('hex'), independentStoredBytes: Boolean(readStoredBundle),
     });
 
@@ -304,7 +328,7 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
       for (const node of nodes) await changePolicy(node, { ...node.policy, allow_full_knowledge: true });
       for (const actor of actors) await align(actor);
       for (const [source, local, remote] of [[hostAuthor, hostObserver, vmObserver], [vmAuthor, vmObserver, hostObserver]]) {
-        const full = make(source, 'operator-authorized full knowledge', { reasoning_chain: 'Controlled full knowledge: seven plus nineteen equals twenty-six.' });
+        const full = await make(source, 'operator-authorized full knowledge', { reasoning_chain: 'Controlled full knowledge: seven plus nineteen equals twenty-six.' });
         await publish(source, full);
         await received(local, full, source);
         await received(remote, full, source);
@@ -315,7 +339,7 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
       for (const [index, node] of nodes.entries()) await changePolicy(node, originalPolicies[index]);
     }
     for (const actor of actors) await align(actor);
-    const narrowed = make(hostAuthor, 'operator restored summary scope', { reasoning_chain: 'Controlled explanation removed after policy narrowing.' });
+    const narrowed = await make(hostAuthor, 'operator restored summary scope', { reasoning_chain: 'Controlled explanation removed after policy narrowing.' });
     await publish(hostAuthor, narrowed);
     await received(vmObserver, { ...narrowed, reasoning_chain: null }, hostAuthor, false);
     emit('Restoring conservative policy narrows actual subsequent transfer again');
@@ -324,11 +348,11 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
     hostObserver.subscribed = false;
     assert.equal((await request(hostObserver.identity.url, '/api/rtx/subscriptions', { token: hostObserver.identity.token })).subscription, undefined);
     await request(hostObserver.identity.url, '/api/rtx/subscribe', { method: 'DELETE', token: hostObserver.identity.token, expected: 404 });
-    const afterUnsubscribe = make(vmAuthor, 'unsubscribed receiver remains silent');
+    const afterUnsubscribe = await make(vmAuthor, 'unsubscribed receiver remains silent');
     await publish(vmAuthor, afterUnsubscribe);
     await assertBlocked(hostObserver, afterUnsubscribe, hostAuthor);
     await subscribe(hostObserver);
-    const finalMarker = make(vmAuthor, 'resubscribe final ordered positive marker');
+    const finalMarker = await make(vmAuthor, 'resubscribe final ordered positive marker');
     await publish(vmAuthor, finalMarker);
     await received(hostObserver, finalMarker, vmAuthor);
     for (const [actor, deniedIds] of forbidden) for (const id of deniedIds) {
@@ -360,7 +384,7 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
         const result = await request(host.founder.url, '/api/admin/federation/outbox?limit=500', { token: host.founder.token });
         return result.entries.find(row => row.message_id === `rtx:${id}` && row.peer_base_url === vm.founder.url);
       };
-      const queued = make(hostAuthor, 'actual outage and process restart recovery', { reasoning_chain: 'Controlled arithmetic explanation stripped before durable relay.' });
+      const queued = await make(hostAuthor, 'actual outage and process restart recovery', { reasoning_chain: 'Controlled arithmetic explanation stripped before durable relay.' });
       const expectedQueued = { ...queued, reasoning_chain: null };
       await setPeerOnline(vm.founder.url, false);
       try {
@@ -400,31 +424,19 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
         emit('Actual peer outage, durable failed row across publisher process restart, and operator retry deliver exactly once', {
           bundleId: queued.bundle_id, outboxId: failed.id, attemptsAfterRetry: deliveredRow.attempts,
         });
-        if (readStoredOutboxEnvelope) {
-          const storedEnvelope = await readStoredOutboxEnvelope(host.founder.url, failed.id);
-          const wire = typeof storedEnvelope === 'string' ? JSON.parse(storedEnvelope) : storedEnvelope;
-          assert.equal(wire.bundle.bundle_id, queued.bundle_id);
-          assert.equal(wire.provenance.origin.version, 3);
-          assert.equal(wire.bundle.reasoning_chain, null);
-          assert.equal(wire.provenance.origin.reasoning_commitment, sha256(queued.reasoning_chain).toString('hex'));
+        if (retryStoredOutbox) {
           const before = await transfers(vm, { bundle_id: queued.bundle_id });
-          const duplicate = await request(vm.founder.url, '/api/federation/rtx', { method: 'POST', body: wire });
-          assert.equal(duplicate.delivered_to, 0);
+          await retryStoredOutbox(host.founder.url,failed.id,{expected:409});
           const after = await transfers(vm, { bundle_id: queued.bundle_id });
-          assert.equal(after.total, before.total);
-          for (const field of ['domain_tags', 'caveats']) {
-            const changed = structuredClone(wire);
-            changed.bundle[field].push(`unsigned-${field}`);
-            await request(vm.founder.url, '/api/federation/rtx', { method: 'POST', body: changed, expected: 401 });
-          }
-          const marker = make(vmAuthor, 'ordered delivery after duplicate rejection');
-          await publish(vmAuthor, marker);
-          await received(vmObserver, marker, vmAuthor);
-          await received(hostObserver, marker, vmAuthor);
-          for (const node of nodes) await stored(node, marker);
-          assert.equal(vmObserver.connection.frames.filter(frame => frame.type === 'rtx_bundle' && frame.bundle?.bundle_id === queued.bundle_id).length, 1);
-          authenticatedRetry = true;
-          emit('Actual signed envelope replay acknowledges without another delivery; tampered tags and caveats fail origin authentication', { bundleId: queued.bundle_id });
+          assert.equal(after.total,before.total);
+          const marker = await make(vmAuthor,'ordered delivery after completed retry refusal');
+          await publish(vmAuthor,marker);
+          await received(vmObserver,marker,vmAuthor);
+          await received(hostObserver,marker,vmAuthor);
+          for (const node of nodes) await stored(node,marker);
+          assert.equal(vmObserver.connection.frames.filter(frame=>frame.type==='rtx_bundle'&&frame.bundle?.bundle_id===queued.bundle_id).length,1);
+          authenticatedRetry=true;
+          emit('Authenticated native retry refuses a delivered row and preserves one delivery',{bundleId:queued.bundle_id,outboxId:failed.id});
         }
       } finally {
         await setPeerOnline(vm.founder.url, true);
@@ -442,6 +454,8 @@ export async function runRtxAcceptance({ hostFounder, vmFounder, policyHost, pol
   } finally {
     // Do not swallow assertion failures; closing our sockets releases resources
     // without changing unrelated peer agreements or server policy.
-    for (const actor of actors) actor.connection?.ws.close();
+    for (const actor of actors) {
+      actor.connection?.ws.close(); actor.author?.close(); closeIdentity(actor.identity);
+    }
   }
 }

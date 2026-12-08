@@ -66,9 +66,39 @@ pub fn register_identity(
     role: RoleCode,
     node_id: i64,
 ) -> Result<RegistrationResult, IdentityError> {
+    register_identity_with_commit(tree, conn, commitment_hex, role, node_id, |_| Ok::<(), IdentityError>(()))
+        .map_err(|error| match error {
+            RegistrationCommitError::Identity(error) | RegistrationCommitError::BeforeCommit(error) => error,
+        })
+}
+
+/// Distinguishes registry failures from the caller's final publication gate.
+#[derive(Debug)]
+pub enum RegistrationCommitError<E> {
+    Identity(IdentityError),
+    BeforeCommit(E),
+}
+
+impl<E> From<IdentityError> for RegistrationCommitError<E> {
+    fn from(error: IdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
+/// Runs the caller's event/authorization writes in the same transaction as
+/// the new identity and Merkle root. Failure leaves the in-memory tree intact.
+/// The callback is not invoked for a duplicate commitment.
+pub fn register_identity_with_commit<E>(
+    tree: &mut MerkleTree,
+    conn: &mut Connection,
+    commitment_hex: &str,
+    role: RoleCode,
+    node_id: i64,
+    before_commit: impl FnOnce(&Connection) -> Result<(), E>,
+) -> Result<RegistrationResult, RegistrationCommitError<E>> {
     // Validate format
     if commitment_hex.len() != 64 || !commitment_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(IdentityError::InvalidCommitmentFormat);
+        return Err(IdentityError::InvalidCommitmentFormat.into());
     }
 
     // Normalize to lowercase to prevent case-mismatch bugs when the same
@@ -84,7 +114,7 @@ pub fn register_identity(
     let mut padded = vec![0u8; 32usize.saturating_sub(leaf_bytes.len())];
     padded.extend_from_slice(&leaf_bytes);
     if padded.len() > 32 || padded != roundtrip {
-        return Err(IdentityError::InvalidHex);
+        return Err(IdentityError::InvalidHex.into());
     }
 
     // 1. Preview Merkle Tree changes (Read-Only)
@@ -114,13 +144,13 @@ pub fn register_identity(
             if err.code == rusqlite::ErrorCode::ConstraintViolation {
                 return Err(IdentityError::DuplicateCommitment(format!(
                     "commitment '{commitment_hex}' already registered"
-                )));
+                )).into());
             }
             return Err(IdentityError::DatabaseError(
                 rusqlite::Error::SqliteFailure(err, None),
-            ));
+            ).into());
         }
-        Err(e) => return Err(IdentityError::DatabaseError(e)),
+        Err(e) => return Err(IdentityError::DatabaseError(e).into()),
     };
 
     // 3. Persist Merkle Tree update (In Transaction). The `updates` slice
@@ -129,6 +159,8 @@ pub fn register_identity(
     //    touched nodes into `vrp_merkle_nodes` instead of reserialising
     //    the whole tree.
     tree.persist_leaf_and_root(&tx, leaf_index, leaf, new_root, &updates)?;
+
+    before_commit(&tx).map_err(RegistrationCommitError::BeforeCommit)?;
 
     // 4. Commit Transaction
     tx.commit().map_err(IdentityError::DatabaseError)?;

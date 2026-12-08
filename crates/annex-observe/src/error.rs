@@ -3,6 +3,10 @@
 /// Errors that can occur during event log operations.
 #[derive(Debug, thiserror::Error)]
 pub enum ObserveError {
+    /// Current independent authority refused this event effect.
+    #[error("observe authority unavailable: {0}")]
+    Authority(String),
+
     /// A database operation failed.
     #[error("observe database error: {0}")]
     Database(#[from] rusqlite::Error),

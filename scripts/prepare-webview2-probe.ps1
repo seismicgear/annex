@@ -8,8 +8,12 @@ foreach ($module in @('Microsoft.PowerShell.Utility','Microsoft.PowerShell.Manag
 }
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'WebView2 prerequisite preparation requires Windows.' }
 $repository = Split-Path -Parent $PSScriptRoot
-if (-not $AssetsDir) { $AssetsDir = Join-Path $repository 'assets' }
-if (-not $WorkDir) { $WorkDir = Join-Path $repository 'target\desktop-assets' }
+if (-not $AssetsDir) { $AssetsDir = $env:ANNEX_DESKTOP_ASSETS_DIR }
+if (-not $AssetsDir -or -not [IO.Path]::IsPathRooted($AssetsDir)) { throw 'An external admitted desktop asset directory is required.' }
+$sourceRoot = [IO.Path]::GetFullPath($repository).TrimEnd('\\') + '\\'
+if ([IO.Path]::GetFullPath($AssetsDir).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Desktop assets must stay outside the immutable source.' }
+if (-not $WorkDir) { if (-not $env:ANNEX_CRYPTO_BUILD_ROOT) { throw 'The external native build root is required.' }; $WorkDir = Join-Path $env:ANNEX_CRYPTO_BUILD_ROOT 'desktop-assets' }
+if ([IO.Path]::GetFullPath($WorkDir).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Desktop build output must stay outside the immutable source.' }
 $destination = [IO.Path]::GetFullPath((Join-Path $AssetsDir 'webview2'))
 $receiptPath = Join-Path $destination 'provenance.json'
 $sdkVersion = '1.0.3800.47'

@@ -760,10 +760,12 @@ pub async fn migrate_only(config: config::Config) -> Result<usize, StartupError>
     let conn = pool.get()?;
     let applied = annex_db::run_migrations(&conn)?;
 
-    // Same repair the normal startup path performs, for the same reason: a
-    // database upgraded across migration 038 has empty chain columns, and no
-    // new events may be emitted against a broken chain.
-    match annex_observe::backfill_event_log_chain(&conn) {
+    // This command exits without starting listeners. Only never-hashed legacy
+    // rows may be initialized; signed or previously hashed evidence is retained.
+    match annex_observe::with_legacy_event_migration(
+        annex_observe::LegacyEventMigration::ExplicitOffline,
+        || annex_observe::backfill_event_log_chain(&conn),
+    ) {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             servers = n,
@@ -805,19 +807,8 @@ pub async fn prepare_server(config: config::Config) -> Result<PreparedServer, St
             tracing::info!(count = applied, "applied database migrations");
         }
 
-        // Repair the event-log hash chain for databases upgraded across
-        // migration 038 (which added the chain columns with empty
-        // defaults for pre-existing rows). Idempotent and a no-op on
-        // healthy databases; runs before the server accepts traffic so no
-        // new events are emitted against a broken chain.
-        match annex_observe::backfill_event_log_chain(&conn) {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(
-                servers = n,
-                "rebuilt event-log hash chain for upgraded databases"
-            ),
-            Err(e) => tracing::error!("event-log hash-chain backfill failed: {}", e),
-        }
+        annex_observe::require_event_log_chains(&conn)
+            .map_err(|error| StartupError::MigrationFailed(error.to_string()))?;
     }
 
     // Start background retention task

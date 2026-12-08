@@ -5,7 +5,7 @@ import path from 'path'
 // The source gate/build recipe emits this provider outside the immutable tree.
 import { buildPaths } from '../scripts/native-build-environment.mjs'
 
-const generated = buildPaths(path.resolve(__dirname, '..'))
+const generated = buildPaths(process.env.ANNEX_ADMITTED_SOURCE_ROOT || path.resolve(__dirname, '..'))
 
 export default defineConfig({
   plugins: [
@@ -21,7 +21,7 @@ export default defineConfig({
     },
   },
   server: {
-    fs: { allow: [path.resolve(__dirname, '..'), generated.browserGenerated, generated.membershipProof, generated.browserDtls, generated.browserMedia] },
+    fs: { allow: [path.resolve(__dirname, '..'), generated.sourceRoot, generated.browserGenerated, generated.membershipProof, generated.browserDtls, generated.browserMedia] },
     port: 5173,
     proxy: {
       '/api': {
@@ -47,7 +47,8 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: 'dist',
+    outDir: generated.clientDist,
+    emptyOutDir: true,
     sourcemap: false,
   },
 })

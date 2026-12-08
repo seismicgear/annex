@@ -7978,8 +7978,6 @@ dependencies = [
 [[package]]
 name = "tauri-build"
 version = "2.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "641dd5fd297c99ab92717b0428cca5b9c6f960b2ac96ca131b3eebc9d70b8ddc"
 dependencies = [
  "anyhow",
  "cargo_toml",
@@ -9488,9 +9486,8 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d4f0ca6d4df8d1bdd34eece61b51b62540840b7a000397bcfb53a7bfcf347c8"
 dependencies = [
+ "annex-pq",
  "arc-swap",
  "async-trait",
  "crc",
@@ -9502,6 +9499,7 @@ dependencies = [
  "stun",
  "thiserror 1.0.69",
  "tokio 1.53.3",
+ "tokio-util",
  "turn",
  "url",
  "uuid 1.20.0",

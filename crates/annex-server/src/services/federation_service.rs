@@ -37,7 +37,7 @@ use annex_channels::{
     add_member, create_message_at, list_federated_channels, Channel, CreateMessageParams,
 };
 use annex_federation::{
-    process_incoming_handshake, AttestationRequest, FederatedEditEnvelope,
+    handshake::process_incoming_handshake_in_transaction, AttestationRequest, FederatedEditEnvelope,
     FederatedMessageEnvelope, FederatedRedactionEnvelope, FederatedRtxEnvelope, HandshakeError,
 };
 use annex_graph::{ensure_graph_node, GraphError};
@@ -158,6 +158,8 @@ pub enum FederationError {
     Handshake(#[from] HandshakeError),
     #[error("Database error: {0}")]
     DbError(#[from] rusqlite::Error),
+    #[error("Event publication failed: {0}")]
+    Observation(String),
     #[error("Unknown remote instance: {0}")]
     UnknownRemote(String),
     #[error("Server policy lock poisoned")]
@@ -560,18 +562,19 @@ impl FederationService {
 
         crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let mut conn = state.pool.get().map_err(pool_err)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             // 1. Resolve remote instance ID and public key from base_url
             tracing::debug!("Resolving instance for base_url: {}", payload.base_url);
             let (remote_instance_id, public_key_hex) =
-                repo::find_instance_id_and_key(&conn, &payload.base_url)
+                repo::find_instance_id_and_key(&tx, &payload.base_url)
                     .map_err(|e| {
                         tracing::error!("Instance resolution failed: {:?}", e);
                         FederationError::DbError(e)
                     })?
                     .ok_or_else(|| FederationError::UnknownRemote(payload.base_url.clone()))?;
 
-            // 1b. Verify Ed25519 signature over the handshake payload.
+            // 1b. Verify current enrolled dual authority over the handshake payload.
             let handshake_json = serde_json::to_string(&payload.handshake)?;
             let signing_payload = format!("{}\n{}", payload.base_url, handshake_json);
             verify_federation_signature(&state, 
@@ -590,8 +593,8 @@ impl FederationService {
                 .read()
                 .map_err(|_| FederationError::LockPoisoned)?;
 
-            let report = process_incoming_handshake(
-                &mut conn,
+            let report = process_incoming_handshake_in_transaction(
+                &tx,
                 state.server_id,
                 &policy,
                 remote_instance_id,
@@ -608,14 +611,17 @@ impl FederationService {
                 alignment_status: report.alignment_status.to_string(),
             };
             crate::emit_and_broadcast(
-                &conn,
+                &tx,
                 state.server_id,
                 &payload.base_url,
                 &observe_payload,
                 &state.observe_tx,
-                &state.signing_key,
-            );
+                &state,
+            ).map_err(|error| FederationError::Observation(error.to_string()))?;
 
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| FederationError::InvalidSignature("Authority changed before handshake commit".into()))?;
+            tx.commit()?;
             Ok::<_, FederationError>(report)
         }))
         .await

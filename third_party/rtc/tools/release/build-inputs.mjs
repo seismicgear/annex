@@ -73,7 +73,8 @@ function prepare(input) {
   const admission = admitSourceRelease({ directory: input.directory, sourceDirectory: input.sourceDirectory, authorityDirectory: input.authorityDirectory,
     expected: input.expected, approval: input.approval });
   const runtime = admitSdkRuntimeArtifact({ manifestFile: input.runtimeManifestFile, manifestSha256: input.runtimeManifestSha256, protectedInput: true });
-  if (runtime.manifest.platform !== 'linux' || runtime.manifest.executable !== 'bin/node') refuse('ANNEX_BUILD_RUNTIME_TARGET');
+  if (!['linux', 'darwin', 'win32'].includes(runtime.manifest.platform) ||
+      runtime.manifest.executable !== (runtime.manifest.platform === 'win32' ? 'bin/node.exe' : 'bin/node')) refuse('ANNEX_BUILD_RUNTIME_TARGET');
   const snapshot = exportSourceAuthoritySnapshot(admission);
   const manifest = readCanonical(path.join(input.directory, 'source-manifest.json'), MAX_HEADER, true);
   const provenance = readCanonical(path.join(input.directory, 'source-provenance.json'), MAX_HEADER, true);

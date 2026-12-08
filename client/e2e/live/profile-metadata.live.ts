@@ -1,11 +1,14 @@
 import { expect, test, type Locator } from '@playwright/test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { baseURL, newActor, publicIdentities, read, reload, row, select, type Actor } from './operator-helpers';
 import type { ServerPolicy } from '../../src/types';
 
 type Metadata = { capability_contract: { offered_capabilities: string[] }; [key: string]: unknown };
-type FixtureReply = { ok: boolean; error?: string; pseudonym: string; metadata: Metadata; backup?: string };
+type FixtureReply = { ok: boolean; error?: string; pseudonym: string; metadata: Metadata; backup?: string; archiveId?: string; records?: number };
 type GrantSnapshot = { owner_pseudonym: string; metadata_json: string | null; grantees: string[] };
 type Profile = { pseudonym_id: string; node_type: string; active: boolean; metadata_json?: string | null; visibility: string };
 
@@ -22,7 +25,7 @@ class GenuineAgent {
     this.child.stderr.resume();
     this.child.stdout.on('data', (chunk: Buffer) => {
       this.buffer += chunk.toString('utf8');
-      if (this.buffer.length > 1_048_576) { this.fail('Agent helper exceeded its private response bound'); return; }
+      if (Buffer.byteLength(this.buffer, 'utf8') > 32 * 1024 * 1024) { this.fail('Agent helper exceeded its private response bound'); return; }
       let end: number;
       while ((end = this.buffer.indexOf('\n')) >= 0) {
         const line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
@@ -48,6 +51,45 @@ class GenuineAgent {
     });
   }
   close() { this.fail('Agent helper closed'); this.buffer = ''; this.child.kill(); }
+}
+
+type PrivateSdkPaths = {
+  protectCreatedSdkRuntimePath(path: string, directory?: boolean): void;
+  assertPrivateSdkRuntimePath(path: string, directory?: boolean): void;
+};
+async function recoveryCustody(): Promise<PrivateSdkPaths> {
+  const moduleUrl = new URL('../../../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs', import.meta.url);
+  const sdk = await import(moduleUrl.href);
+  if (typeof sdk.protectCreatedSdkRuntimePath !== 'function' || typeof sdk.assertPrivateSdkRuntimePath !== 'function') {
+    throw new Error('Protected recovery custody is unavailable');
+  }
+  return sdk as PrivateSdkPaths;
+}
+function heldRecoveryKey(path: string, sdk: PrivateSdkPaths): Buffer {
+  sdk.assertPrivateSdkRuntimePath(path);
+  const before = lstatSync(path);
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.size < 1 || before.size > 4096) {
+    throw new Error('Protected recovery key is invalid');
+  }
+  const descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const bytes = Buffer.alloc(before.size);
+  let accepted = false;
+  try {
+    const opened = fstatSync(descriptor);
+    if (opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) {
+      throw new Error('Protected recovery custody changed');
+    }
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = readSync(descriptor, bytes, offset, bytes.length - offset, offset);
+      if (!read) throw new Error('Protected recovery custody changed');
+      offset += read;
+    }
+    const after = fstatSync(descriptor), named = lstatSync(path);
+    if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs
+      || named.dev !== opened.dev || named.ino !== opened.ino) throw new Error('Protected recovery custody changed');
+    sdk.assertPrivateSdkRuntimePath(path); accepted = true; return bytes;
+  } finally { closeSync(descriptor); if (!accepted) bytes.fill(0); }
 }
 
 async function sharing(who: Actor) {
@@ -80,9 +122,16 @@ const grants = (who: Actor) => read<GrantSnapshot>(who, '/api/graph/metadata-gra
 test('actual owner-controlled profile details: private default, explicit current/future sharing, topology and revocation', async ({ browser }, info) => {
   const actors: Actor[] = []; const helper = new GenuineAgent();
   let backup: string | undefined;
+  let recoveryDirectory: string | undefined;
   const markers = [`PROFILE_METADATA_${Date.now()}_FIRST`, `PROFILE_METADATA_${Date.now()}_UPDATED`];
   const receipts: string[] = [];
   try {
+    const sdk = await recoveryCustody();
+    // This private destination is outside browser profiles and report/artifact output.
+    recoveryDirectory = mkdtempSync(join(tmpdir(), 'annex-profile-recovery-'));
+    sdk.protectCreatedSdkRuntimePath(recoveryDirectory, true);
+    sdk.assertPrivateSdkRuntimePath(recoveryDirectory, true);
+    const recoveryKeyFile = join(recoveryDirectory, 'agent-recovery-key.json');
     const founder = await newActor(browser); actors.push(founder);
     const viewer = await newActor(browser); actors.push(viewer);
     const distant = await newActor(browser); actors.push(distant);
@@ -93,12 +142,25 @@ test('actual owner-controlled profile details: private default, explicit current
     const config = await read<{ slug: string }>(founder, '/api/admin/server');
     let created!: FixtureReply;
     await test.step('genuine role-2 proof and handshake import through the normal backup UI; actual shared channel', async () => {
-      created = await helper.command({ command: 'create', url: baseURL, serverSlug: config.slug, policy, marker: markers[0] });
+      created = await helper.command({ command: 'create', url: baseURL, serverSlug: config.slug, policy, marker: markers[0], recoveryKeyFile });
       backup = created.backup; delete created.backup;
-      if (!backup) throw new Error('Genuine agent helper did not supply an importable identity');
+      if (!backup || typeof created.archiveId !== 'string' || !Number.isSafeInteger(created.records)
+        || created.records! < 1) throw new Error('Genuine agent helper did not supply a complete encrypted archive');
+      const archive = JSON.parse(backup);
+      if (archive.format !== 'annex.recovery-archive' || archive.version !== 3 || archive.archiveId !== created.archiveId) {
+        throw new Error('Genuine agent helper supplied a different recovery archive');
+      }
       await agent.page.goto('/');
-      await agent.page.getByLabel('Choose an Annex backup file', { exact: true }).setInputFiles({ name: 'agent-identity.json', mimeType: 'application/json', buffer: Buffer.from(backup) });
+      const archiveBytes = Buffer.from(backup, 'utf8'), recoveryKey = heldRecoveryKey(recoveryKeyFile, sdk);
       backup = undefined;
+      try {
+        await agent.page.getByLabel('Choose an Annex backup file', { exact: true }).setInputFiles({
+          name: 'agent-identity-encrypted.json', mimeType: 'application/json', buffer: archiveBytes,
+        });
+        await agent.page.getByLabel('Choose the separate Annex recovery key', { exact: true }).setInputFiles({
+          name: 'agent-recovery-key.json', mimeType: 'application/json', buffer: recoveryKey,
+        });
+      } finally { archiveBytes.fill(0); recoveryKey.fill(0); }
       await agent.page.locator('.import-actions').getByRole('button', { name: 'Import', exact: true }).click();
       await agent.page.getByRole('button', { name: 'Continue', exact: true }).click();
       await expect(agent.page.getByRole('button', { name: 'Chat', exact: true })).toBeVisible({ timeout: 150_000 });
@@ -193,6 +255,7 @@ test('actual owner-controlled profile details: private default, explicit current
     for (const actor of actors) expect(actor.errors).toEqual([]);
   } finally {
     backup = undefined; helper.close();
+    if (recoveryDirectory) rmSync(recoveryDirectory, { recursive: true, force: true });
     await info.attach('profile-sharing-public-receipts', { body: JSON.stringify({ completed: receipts }, null, 2), contentType: 'application/json' });
     await Promise.all(actors.map(actor => actor.context.close()));
   }

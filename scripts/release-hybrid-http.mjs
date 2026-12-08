@@ -276,8 +276,10 @@ export async function hybridFetch(value,options={}) {
 function syncDirectory(directory){if(process.platform==='win32')return;
   const fd=fs.openSync(directory,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
 /** Public pinned archives are streamed without buffering the complete object. */
-export async function downloadHybrid(value,{destination,expectedSha256,maximumBytes,timeoutMs=600000,signal,assertCurrent}={}) {
+export async function downloadHybrid(value,{destination,expectedSha256,maximumBytes,timeoutMs=600000,signal,assertCurrent,maximumRedirects=0,accept='application/octet-stream'}={}) {
   const maximum=limit(maximumBytes,128*1024*1024,MAX_DOWNLOAD);
+  if(!Number.isSafeInteger(maximumRedirects)||maximumRedirects<0||maximumRedirects>3||
+    !['application/octet-stream','*/*'].includes(accept))fail('ANNEX_HYBRID_DOWNLOAD_INPUT');
   if(!HASH.test(expectedSha256)||typeof destination!=='string'||!path.isAbsolute(destination)
     ||path.normalize(destination)!==destination)fail('ANNEX_HYBRID_DOWNLOAD_INPUT');
   assertPrivateSdkRuntimePath(path.dirname(destination),true);
@@ -287,8 +289,26 @@ export async function downloadHybrid(value,{destination,expectedSha256,maximumBy
   try{
     protectCreatedSdkRuntimePath(temporary);
     const current=timing({timeoutMs,signal,assertCurrent});
-    const response=await hybridFetch(value,{maxResponseBytes:maximum,timeoutMs,signal,assertCurrent,redirect:'error'});
-    if(response.status!==200||!response.body)fail('ANNEX_HYBRID_DOWNLOAD_STATUS');
+    const until=Date.now()+timeoutMs;
+    let target=endpoint(value),response,redirects=0;
+    if(target.protocol!=='https:')fail('ANNEX_HYBRID_HTTP_URL');
+    const visited=new Set();
+    for(;;){
+      current();
+      if(visited.has(target.href))fail('ANNEX_HYBRID_REDIRECT');
+      visited.add(target.href);
+      response=await hybridFetch(target,{maxResponseBytes:maximum,timeoutMs:Math.max(1,until-Date.now()),
+        signal,assertCurrent,headers:{accept},redirect:maximumRedirects?'manual':'error'});
+      if(response.status<300||response.status>=400)break;
+      const location=response.headers.get('location');
+      await response.body?.cancel();
+      if(++redirects>maximumRedirects||!location)fail('ANNEX_HYBRID_REDIRECT');
+      target=endpoint(new URL(location,target));
+      if(target.protocol!=='https:')fail('ANNEX_HYBRID_REDIRECT');
+      // Each hop gets only the fixed public Accept header. Credentials and
+      // response cookies are never forwarded to the newly admitted socket.
+    }
+    if(response.status!==200||!response.body){await response.body?.cancel();fail('ANNEX_HYBRID_DOWNLOAD_STATUS');}
     const hash=createHash('sha256');
     for await(const bytes of response.body){
       current();total+=bytes.length;if(total>maximum)fail('ANNEX_HYBRID_DOWNLOAD_SIZE');hash.update(bytes);

@@ -3,7 +3,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or -not [Environment]::Is64BitProcess) { throw 'Windows x64 runtime preparation requires a native 64-bit Windows process.' }
 $repository = Split-Path -Parent $PSScriptRoot
-if (-not $AssetsDir) { $AssetsDir = Join-Path $repository 'assets' }
+if (-not $AssetsDir) { $AssetsDir = $env:ANNEX_DESKTOP_ASSETS_DIR }
+if (-not $AssetsDir -or -not [IO.Path]::IsPathRooted($AssetsDir)) { throw 'An external admitted desktop asset directory is required.' }
+$sourceRoot = [IO.Path]::GetFullPath($repository).TrimEnd('\\') + '\\'
+if ([IO.Path]::GetFullPath($AssetsDir).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Desktop assets must stay outside the immutable source.' }
 $destination = [IO.Path]::GetFullPath((Join-Path $AssetsDir 'windows-runtime'))
 $receiptPath = Join-Path $destination 'provenance.json'
 

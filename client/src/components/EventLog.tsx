@@ -4,7 +4,8 @@
  * Uses the public events API so no auth is required.
  */
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
+import { getCredentialContext, isCredentialContextCurrent, subscribeCredentialContext } from '@/api/core';
 import * as api from '@/lib/api';
 import { summarizeEventPayload } from '@/lib/event-summary';
 import type { PublicEvent } from '@/types';
@@ -16,18 +17,26 @@ export function EventLog() {
   const [domain, setDomain] = useState('ALL');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const active = useRef<AbortController | null>(null);
 
   const fetchEvents = useCallback(async () => {
+    active.current?.abort();
+    const controller = new AbortController(); active.current = controller;
+    const context = getCredentialContext();
+    const current = () => active.current === controller && !controller.signal.aborted && isCredentialContextCurrent(context);
     setLoading(true);
     try {
       const result = await api.getPublicEvents(
         domain === 'ALL' ? undefined : domain,
         undefined,
         100,
+        controller.signal,
       );
+      if (!current()) return;
       setEvents(result);
       setError(null);
     } catch (err) {
+      if (!current()) return;
       // Previously this swallowed the failure and left the last-known list on
       // screen. Combined with the 10s auto-refresh that meant a dead backend
       // looked exactly like a quiet server — the audit log silently stopped
@@ -35,12 +44,16 @@ export function EventLog() {
       // already fetched visible so a transient blip does not blank the table.
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   }, [domain]);
 
   useEffect(() => {
-    fetchEvents();
+    void fetchEvents();
+    const unsubscribe = subscribeCredentialContext(() => {
+      active.current?.abort(); setEvents([]); setError(null); void fetchEvents();
+    });
+    return () => { unsubscribe(); active.current?.abort(); };
   }, [fetchEvents]);
 
   // Auto-refresh every 10 seconds

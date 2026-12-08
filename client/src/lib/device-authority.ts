@@ -6,7 +6,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, bytesToHex } from '@noble/hashes/utils.js';
 
 export type DeviceAuthorityPurpose = 'annex-channel-authority' | 'annex-device-ownership' |
-  'annex-federation' | 'annex-native-media' | 'annex-rtx-author';
+  'annex-federation' | 'annex-native-media' | 'annex-observe' | 'annex-rtx-author';
 export interface DeviceAuthorityCheckpoint {
   version: 2; suite: 'ed25519+ml-dsa87+slh-dsa-sha2-256s'; purpose: 'annex-device-issuer';
   server_identity: string; tenant: string; audience: string; trust_epoch: number;
@@ -36,7 +36,7 @@ export interface DeviceAuthorityEffectLease {
 const utf8 = new TextEncoder();
 const canonical = (value: unknown): Uint8Array => utf8.encode(JSON.stringify(value));
 const digest = (value: Uint8Array): string => bytesToHex(sha256(value));
-const PURPOSES: DeviceAuthorityPurpose[] = ['annex-channel-authority', 'annex-device-ownership', 'annex-federation', 'annex-native-media', 'annex-rtx-author'];
+const PURPOSES: DeviceAuthorityPurpose[] = ['annex-channel-authority', 'annex-device-ownership', 'annex-federation', 'annex-native-media', 'annex-observe', 'annex-rtx-author'];
 const identities = /^annex-server:[0-9a-f]{64}$/;
 export class DeviceAuthorityError extends Error {
   constructor(message = 'The independently installed device authority is unavailable or changed') { super(message); this.name = 'DeviceAuthorityError'; }
@@ -203,7 +203,7 @@ function verifyEvidence(value: unknown, owner: OwnerDeviceRoot): CurrentDeviceAu
       || c.trust_epoch !== (prior?.trust_epoch ?? 0) + 1 || c.previous_sha256 !== previous
       || !['issue', 'rotate', 'revoke', 'recover'].includes(c.operation)
       || c.expires_at <= c.not_before || c.expires_at - c.not_before > 31 * 86400) throw new DeviceAuthorityError();
-    ordered<DeviceAuthorityPurpose>(c.authorized_purposes, 5, p => PURPOSES.includes(p));
+    ordered<DeviceAuthorityPurpose>(c.authorized_purposes, PURPOSES.length, p => PURPOSES.includes(p));
     ordered<number>(c.accepted_epochs, 64, e => Number.isSafeInteger(e) && e > 0 && e <= c.trust_epoch);
     if (!Array.isArray(c.revoked_certificates) || c.revoked_certificates.length > 4096
       || c.revoked_certificates.some((hash, i) => !/^[0-9a-f]{64}$/.test(hash) || i > 0 && c.revoked_certificates[i - 1] >= hash)) throw new DeviceAuthorityError();

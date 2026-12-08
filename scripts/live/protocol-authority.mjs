@@ -9,7 +9,7 @@ import { slh_dsa_sha2_256s } from '@noble/post-quantum/slh-dsa.js';
 import { assertPrivateSdkRuntimePath } from '../../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 const MAX_ROOT = 16384, MAX_WIRE = 8 * 1024 * 1024;
-const purposes = ['annex-channel-authority', 'annex-device-ownership', 'annex-federation', 'annex-native-media', 'annex-rtx-author'];
+const purposes = ['annex-channel-authority', 'annex-device-ownership', 'annex-federation', 'annex-native-media', 'annex-observe', 'annex-rtx-author'];
 const rootKeys = ['version', 'server_identity', 'source_server', 'root_public_hex', 'root_sha256',
   'minimum_epoch', 'current_epoch', 'current_checkpoint_sha256', 'generation'];
 const checkpointKeys = ['version', 'suite', 'purpose', 'server_identity', 'tenant', 'audience', 'trust_epoch',
@@ -174,7 +174,7 @@ function evidence(value, owner, purpose) {
       || c.server_identity !== owner.server_identity || c.audience !== owner.server_identity || c.previous_sha256 !== previous
       || c.trust_epoch !== (prior?.trust_epoch ?? 0) + 1 || !['issue', 'rotate', 'revoke', 'recover'].includes(c.operation)
       || c.expires_at <= c.not_before || c.expires_at - c.not_before > 31 * 86400) refuse();
-    sorted(c.authorized_purposes, 5, p => purposes.includes(p));
+    sorted(c.authorized_purposes, purposes.length, p => purposes.includes(p));
     sorted(c.accepted_epochs, 64, e => Number.isSafeInteger(e) && e > 0 && e <= c.trust_epoch);
     sorted(c.revoked_certificates, 4096, h => hex64.test(h), true);
     if (sha(strictHex(c.issuer_public_hex, 2624)) !== c.issuer_key_id

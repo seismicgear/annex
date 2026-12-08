@@ -15,6 +15,19 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
+use rusqlite::OptionalExtension;
+
+/// Retains current native authority before a mutation opens its SQLite writer.
+fn with_event_authority<T>(
+    state: &AppState,
+    effect: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    crate::federation_authority::with_transaction(state, || effect().map_err(anyhow::Error::from))
+        .map_err(|error| match error.downcast::<ApiError>() {
+            Ok(error) => error,
+            Err(_) => ApiError::Unauthorized("Current authority is required for this mutation".into()),
+        })
+}
 
 /// Handler for `GET /api/admin/policy`.
 ///
@@ -82,6 +95,7 @@ pub async fn update_policy_handler(
     let moderator_pseudonym = identity.pseudonym_id.clone();
 
     tokio::task::spawn_blocking(move || {
+      with_event_authority(&state_clone, || {
         let mut conn = state_clone.pool.get().map_err(|e| {
             ApiError::InternalServerError(format!("db connection failed: {e}"))
         })?;
@@ -123,14 +137,17 @@ pub async fn update_policy_handler(
             &moderator_pseudonym,
             &observe_payload,
             &state_clone.observe_tx,
-            &state_clone.signing_key,
-        );
+            &state_clone,
+        ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
 
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before administrative commit".into()))?;
         tx.commit().map_err(|e| {
             ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
         })?;
 
         Ok::<(), ApiError>(())
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -185,13 +202,17 @@ pub async fn revoke_federation_handler(
     let moderator = identity.pseudonym_id.clone();
 
     let remote_url = tokio::task::spawn_blocking(move || {
-        let conn = state_clone
+      with_event_authority(&state_clone, || {
+        let mut conn = state_clone
             .pool
             .get()
             .map_err(|e| ApiError::InternalServerError(format!("db connection failed: {e}")))?;
 
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| ApiError::InternalServerError(format!("administrative transaction: {e}")))?;
+
         // Look up the remote instance base_url before revoking so we can emit the event.
-        let remote_url: Option<String> = conn
+        let remote_url: Option<String> = tx
             .query_row(
                 "SELECT i.base_url FROM federation_agreements fa
                  JOIN instances i ON fa.remote_instance_id = i.id
@@ -199,10 +220,14 @@ pub async fn revoke_federation_handler(
                 rusqlite::params![agreement_id, state_clone.server_id],
                 |row| row.get(0),
             )
-            .ok();
+            .optional()
+            .map_err(|e| ApiError::InternalServerError(format!("federation lookup failed: {e}")))?;
+        if remote_url.is_none() {
+            return Err(ApiError::NotFound("federation agreement not found or already revoked".into()));
+        }
 
         let revoked =
-            annex_federation::revoke_agreement(&conn, agreement_id, state_clone.server_id)
+            annex_federation::revoke_agreement(&tx, agreement_id, state_clone.server_id)
                 .map_err(|e| {
                     ApiError::InternalServerError(format!("failed to revoke agreement: {e}"))
                 })?;
@@ -220,16 +245,21 @@ pub async fn revoke_federation_handler(
                 reason: format!("revoked by moderator {moderator}"),
             };
             crate::emit_and_broadcast(
-                &conn,
+                &tx,
                 state_clone.server_id,
                 &moderator,
                 &observe_payload,
                 &state_clone.observe_tx,
-                &state_clone.signing_key,
-            );
+                &state_clone,
+            ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
         }
 
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before administrative commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("administrative commit: {e}")))?;
+
         Ok::<Option<String>, ApiError>(remote_url)
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -298,13 +328,17 @@ pub async fn rename_server_handler(
     let moderator = identity.pseudonym_id.clone();
 
     tokio::task::spawn_blocking(move || {
-        let conn = state_clone
+      with_event_authority(&state_clone, || {
+        let mut conn = state_clone
             .pool
             .get()
             .map_err(|e| ApiError::InternalServerError(format!("db connection failed: {e}")))?;
 
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| ApiError::InternalServerError(format!("administrative transaction: {e}")))?;
+
         if let Some(ref l) = label_clone {
-            conn.execute(
+            tx.execute(
                 "UPDATE servers SET label = ?1 WHERE id = ?2",
                 rusqlite::params![l, state_clone.server_id],
             )
@@ -312,7 +346,7 @@ pub async fn rename_server_handler(
         }
 
         if let Some(ref d) = description_clone {
-            conn.execute(
+            tx.execute(
                 "UPDATE servers SET description = ?1 WHERE id = ?2",
                 rusqlite::params![d, state_clone.server_id],
             )
@@ -348,15 +382,20 @@ pub async fn rename_server_handler(
             description: event_desc,
         };
         crate::emit_and_broadcast(
-            &conn,
+            &tx,
             state_clone.server_id,
             &moderator,
             &observe_payload,
             &state_clone.observe_tx,
-            &state_clone.signing_key,
-        );
+            &state_clone,
+        ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before administrative commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("administrative commit: {e}")))?;
 
         Ok::<(), ApiError>(())
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -724,6 +763,7 @@ pub async fn update_member_capabilities_handler(
         .await;
 
     tokio::task::spawn_blocking(move || {
+      with_event_authority(&state_clone, || {
         let mut conn = state_clone.pool.get().map_err(|e| {
             ApiError::InternalServerError(format!("db connection failed: {e}"))
         })?;
@@ -763,7 +803,6 @@ pub async fn update_member_capabilities_handler(
                 ApiError::NotFound(format!("no such member: {target}")),
             other => ApiError::InternalServerError(format!("failed to update capabilities: {other}")),
         })?;
-        tx.commit().map_err(|e| ApiError::InternalServerError(format!("capability commit: {e}")))?;
 
         let observe_payload = EventPayload::ModerationAction {
             moderator_pseudonym: moderator.clone(),
@@ -775,15 +814,20 @@ pub async fn update_member_capabilities_handler(
             ),
         };
         crate::emit_and_broadcast(
-            &conn,
+            &tx,
             state_clone.server_id,
             &moderator,
             &observe_payload,
             &state_clone.observe_tx,
-            &state_clone.signing_key,
-        );
+            &state_clone,
+        ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before administrative commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("capability commit: {e}")))?;
 
         Ok::<(), ApiError>(())
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -880,9 +924,6 @@ pub async fn revoke_member_sessions_handler(
             other => ApiError::InternalServerError(format!("failed to revoke sessions: {other}")),
         })?;
 
-        crate::federation_authority::before_commit(&state_clone)
-            .map_err(|_| ApiError::Unauthorized("Authority changed before revocation commit".into()))?;
-        tx.commit().map_err(|e| ApiError::InternalServerError(format!("revocation commit: {e}")))?;
 
         let observe_payload = EventPayload::ModerationAction {
             moderator_pseudonym: moderator.clone(),
@@ -891,13 +932,17 @@ pub async fn revoke_member_sessions_handler(
             description: format!("Revoked all sessions for {target} (token epoch now {epoch})"),
         };
         crate::emit_and_broadcast(
-            &conn,
+            &tx,
             state_clone.server_id,
             &moderator,
             &observe_payload,
             &state_clone.observe_tx,
-            &state_clone.signing_key,
-        );
+            &state_clone,
+        ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before revocation commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("revocation commit: {e}")))?;
 
         Ok(epoch)
        })().map_err(anyhow::Error::from)
@@ -971,7 +1016,9 @@ pub async fn get_storage_health_handler(
 /// path: clearing the gate is an in-memory atomic store, and the audit
 /// event emitted afterwards is best-effort (if the disk is still full,
 /// the event write fails with a logged warning and the next failing
-/// SQLite write re-trips the gate with a fresh reason).
+/// SQLite write re-trips the gate with a fresh reason). The response reports
+/// gate_cleared and event_recorded separately, including any signing/storage
+/// failure. An unrecorded event is never represented as a recorded success.
 ///
 /// Requires `can_moderate` permission.
 pub async fn clear_storage_gate_handler(
@@ -1005,8 +1052,10 @@ pub async fn clear_storage_gate_handler(
             previous.as_str()
         )
     };
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(conn) = state_clone.pool.get() {
+    let event_result = tokio::task::spawn_blocking(move || {
+        crate::federation_authority::with_transaction(&state_clone, || {
+            let mut conn = state_clone.pool.get()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let observe_payload = EventPayload::ModerationAction {
                 moderator_pseudonym: moderator.clone(),
                 action_type: "storage_gate_clear".to_string(),
@@ -1014,21 +1063,34 @@ pub async fn clear_storage_gate_handler(
                 description,
             };
             crate::emit_and_broadcast(
-                &conn,
+                &tx,
                 state_clone.server_id,
                 &moderator,
                 &observe_payload,
                 &state_clone.observe_tx,
-                &state_clone.signing_key,
-            );
-        }
-    })
-    .await;
+                &state_clone,
+            )?;
+            crate::federation_authority::before_commit(&state_clone)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }).await;
+    let event_error = match event_result {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(error) => Some(format!("event task failed: {error}")),
+    };
+    if let Some(error) = &event_error {
+        tracing::warn!(error = %error, "storage gate cleared but its signed event was not recorded");
+    }
 
     Ok(AxumJson(serde_json::json!({
-        "status": "ok",
+        "status": if event_error.is_none() { "ok" } else { "gate_cleared_event_failed" },
+        "gate_cleared": true,
+        "event_recorded": event_error.is_none(),
+        "event_error": event_error,
         "previous_state": previous.as_str(),
-        "state": "healthy",
+        "state": state.storage_health.state().as_str(),
     }))
     .into_response())
 }
@@ -1229,16 +1291,20 @@ pub async fn retry_federation_outbox_handler(
     let state_clone = state.clone();
     let moderator = identity.pseudonym_id.clone();
     let message_id = tokio::task::spawn_blocking(move || {
-        let conn = state_clone
+      with_event_authority(&state_clone, || {
+        let mut conn = state_clone
             .pool
             .get()
             .map_err(|e| ApiError::InternalServerError(format!("db connection failed: {e}")))?;
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| ApiError::InternalServerError(format!("administrative transaction: {e}")))?;
 
         // Single conditional UPDATE so a concurrent worker tick can't
         // race between a read and a write. Zero rows affected means
         // the row is missing or in a non-retryable state — distinguish
         // afterwards for the right error code.
-        let updated = conn
+        let updated = tx
             .execute(
                 "UPDATE federation_outbox SET status = 'pending', attempts = 0, \
                  next_retry_at = datetime('now'), last_error = NULL, \
@@ -1249,7 +1315,7 @@ pub async fn retry_federation_outbox_handler(
             .map_err(|e| ApiError::InternalServerError(format!("update failed: {e}")))?;
 
         use rusqlite::OptionalExtension;
-        let row: Option<(String, String)> = conn
+        let row: Option<(String, String)> = tx
             .query_row(
                 "SELECT message_id, status FROM federation_outbox WHERE id = ?1",
                 rusqlite::params![outbox_id],
@@ -1282,15 +1348,20 @@ pub async fn retry_federation_outbox_handler(
             ),
         };
         crate::emit_and_broadcast(
-            &conn,
+            &tx,
             state_clone.server_id,
             &moderator,
             &observe_payload,
             &state_clone.observe_tx,
-            &state_clone.signing_key,
-        );
+            &state_clone,
+        ).map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before administrative commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("administrative commit: {e}")))?;
 
         Ok::<String, ApiError>(message_id)
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;

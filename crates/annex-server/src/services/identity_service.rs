@@ -29,13 +29,14 @@ use std::sync::Arc;
 use annex_graph::{ensure_graph_node, role_code_to_node_type};
 use annex_identity::{
     create_platform_identity, derive_nullifier_hex, derive_pseudonym_id, get_path_for_commitment,
-    insert_nullifier, register_identity,
+    insert_nullifier,
     zk::{
         fr_to_canonical_hex, parse_fr_from_hex, parse_proof, parse_public_signals,
         topic_hash_for_v2,
     },
     RegistrationResult, RoleCode,
 };
+use annex_identity::registry::{register_identity_with_commit, RegistrationCommitError};
 use annex_observe::EventPayload;
 use annex_types::PresenceEvent;
 use rusqlite::OptionalExtension;
@@ -77,6 +78,17 @@ pub enum IdentityServiceError {
     Internal(String),
 }
 
+fn with_event_authority<T>(
+    state: &AppState,
+    effect: impl FnOnce() -> Result<T, IdentityServiceError>,
+) -> Result<T, IdentityServiceError> {
+    crate::federation_authority::with_transaction(state, || effect().map_err(anyhow::Error::from))
+        .map_err(|error| match error.downcast::<IdentityServiceError>() {
+            Ok(error) => error,
+            Err(_) => IdentityServiceError::Unauthorized("Current authority is required for identity publication".into()),
+        })
+}
+
 /// Identity-plane orchestration. Holds an `Arc<AppState>` so it can be
 /// constructed cheaply per-request from a handler's `Extension<Arc<AppState>>`.
 pub struct IdentityService {
@@ -102,29 +114,13 @@ impl IdentityService {
     ///           `DuplicateCommitment`, fall back to `get_path_for_commitment`
     ///           and return the existing path — preserves idempotent
     ///           re-registration.
-    ///        c-pre. CLAIM a seat on the invite, refusing if none is left.
-    ///        d. Release the seat again if nothing was created.
-    ///        e. Emit `IdentityRegistered` to the observe bus.
+    ///        d. Claim the invite and emit the signed event inside the
+    ///           registry's transaction before its actual commit.
     ///
-    /// Invite atomicity: the seat is claimed BEFORE `register_identity`, not
-    /// after. The claim's `use_count < max_uses` predicate is atomic on its
-    /// own, so of two requests racing for the last seat exactly one wins and
-    /// the loser is refused while refusing is still free — before any identity
-    /// exists.
-    ///
-    /// This replaces a documented compensation path in which a claim that
-    /// affected zero rows was logged and the registration accepted anyway,
-    /// which meant a one-use invite could admit two identities with only a
-    /// warning to show for it. The old comment said a true atomic claim would
-    /// need a signature change in `annex-identity`; it needed an ordering
-    /// change here.
-    ///
-    /// The seat is released on any path that ends without a NEW identity: a
-    /// registration error, and an idempotent replay of a commitment that
-    /// already exists. Without that second one, retrying a request whose
-    /// response was lost would silently burn an invitation use while
-    /// returning the same identity — idempotent in its result, not in its
-    /// cost.
+    /// The caller gate runs only after a new identity has been staged.
+    /// Invite exhaustion or event failure rolls back the identity, invite
+    /// claim and root together; the in-memory Merkle tree changes only after
+    /// commit. An idempotent replay consumes no seat and emits no join event.
     /// Is this commitment already a leaf in this server's registry?
     ///
     /// The question that separates admission from re-authentication. Read
@@ -231,6 +227,7 @@ impl IdentityService {
 
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<_, IdentityServiceError> {
+          with_event_authority(&state, || {
             let mut conn = state
                 .pool
                 .get()
@@ -300,84 +297,47 @@ impl IdentityService {
                 IdentityServiceError::Internal("merkle tree lock poisoned".to_string())
             })?;
 
-            // 3c-pre. CLAIM the invite seat before creating anything.
-            //
-            // This used to run AFTER `register_identity`, and when the claim
-            // affected zero rows — because a concurrent request had taken the
-            // last seat between the check and the claim — the code logged a
-            // warning and accepted the registration anyway. The comment called
-            // it a documented compensation path. It is an over-issue: a
-            // one-use invite admits two identities, and the only record is a
-            // warning in a log.
-            //
-            // Inverting the order makes the invariant hold instead of being
-            // apologised for. The UPDATE's `use_count < max_uses` predicate is
-            // itself atomic, so exactly one of two racing requests gets the
-            // last seat; the loser is refused BEFORE any identity exists, which
-            // is the moment refusal is still free. If registration then fails,
-            // or turns out to be an idempotent replay that created nothing, the
-            // seat is handed back below.
-            //
-            // No signature change in `annex_identity::register_identity` was
-            // needed after all — the ordering was the whole problem.
-            // An enrolled member spends no seat: they took theirs when they
-            // joined, and `invite_code_for_registration` is already `None` for
-            // them, so this is belt and braces rather than a second decision.
-            let claimed_seat = if let Some(ref code) =
-                invite_code_for_registration.as_ref().filter(|_| !already_enrolled)
-            {
-                let updated = conn
-                    .execute(
-                        "UPDATE invite_codes SET use_count = use_count + 1 \
-                         WHERE server_id = ?1 AND code = ?2 \
-                         AND (max_uses IS NULL OR use_count < max_uses)",
-                        rusqlite::params![state.server_id, code],
-                    )
-                    .map_err(|e| {
-                        IdentityServiceError::Internal(format!("invite claim failed: {e}"))
-                    })?;
-                if updated == 0 {
-                    return Err(IdentityServiceError::Forbidden(
-                        "This invite code has already been used the maximum number of times."
-                            .to_string(),
-                    ));
-                }
-                true
-            } else {
-                false
-            };
-
-            // Hand the seat back. Used on every path that ends without a NEW
-            // identity having been created.
-            let release_seat = |conn: &rusqlite::Connection| {
-                if let Some(ref code) = invite_code_for_registration {
-                    if let Err(e) = conn.execute(
-                        "UPDATE invite_codes SET use_count = use_count - 1 \
-                         WHERE server_id = ?1 AND code = ?2 AND use_count > 0",
-                        rusqlite::params![state.server_id, code],
-                    ) {
-                        // Worth a loud log: the seat is lost until an operator
-                        // adjusts it. Still better than the alternative, which
-                        // was handing out a seat that was never claimed.
-                        tracing::error!(
-                            code = %code,
-                            error = %e,
-                            "could not release an invite seat after a registration that \
-                             created no identity; the invite has one fewer use than it should"
-                        );
-                    }
-                }
-            };
-
-            let registration_result = match register_identity(
+            // The invite seat, new identity, Merkle root and signed event
+            // commit together. A duplicate never spends another invite seat.
+            let registration_result = match register_identity_with_commit(
                 &mut tree,
                 &mut conn,
                 &payload.commitment_hex,
                 role,
                 payload.node_id,
+                |tx| {
+                    if let Some(code) = invite_code_for_registration.as_ref().filter(|_| !already_enrolled) {
+                        let expires_at: Option<String> = tx.query_row(
+                            "SELECT expires_at FROM invite_codes WHERE server_id=?1 AND code=?2",
+                            rusqlite::params![state.server_id, code], |row| row.get(0),
+                        ).map_err(|_| IdentityServiceError::Forbidden("Invalid or expired invite code.".into()))?;
+                        if expires_at.as_deref().is_some_and(|value|
+                            crate::api_invite::invite_expires_at_is_past(value, annex_types::clock::Timestamp::now()))
+                        {
+                            return Err(IdentityServiceError::Forbidden("Invalid or expired invite code.".into()));
+                        }
+                        let updated = tx.execute(
+                            "UPDATE invite_codes SET use_count=use_count+1 WHERE server_id=?1 AND code=?2 AND (max_uses IS NULL OR use_count<max_uses)",
+                            rusqlite::params![state.server_id, code],
+                        ).map_err(|e| IdentityServiceError::Internal(format!("invite claim failed: {e}")))?;
+                        if updated != 1 {
+                            return Err(IdentityServiceError::Forbidden("This invite code has already been used the maximum number of times.".into()));
+                        }
+                    }
+                    let observe_payload = EventPayload::IdentityRegistered {
+                        commitment_hex: payload.commitment_hex.clone(),
+                        role_code: role.as_u8(),
+                    };
+                    crate::emit_and_broadcast(tx, state.server_id, &payload.commitment_hex,
+                        &observe_payload, &state.observe_tx, &state)
+                        .map_err(|e| IdentityServiceError::Internal(format!("event publication failed: {e}")))?;
+                    crate::federation_authority::before_commit(&state)
+                        .map_err(|_| IdentityServiceError::Unauthorized("Authority changed before registration commit".into()))?;
+                    Ok::<(), IdentityServiceError>(())
+                },
             ) {
                 Ok(result) => result,
-                Err(annex_identity::IdentityError::DuplicateCommitment(_)) => {
+                Err(RegistrationCommitError::Identity(annex_identity::IdentityError::DuplicateCommitment(_))) => {
                     // Idempotent re-registration: client retried (or app
                     // restarted) but the commitment is already in the
                     // tree. Surface the existing leaf + path so the
@@ -400,14 +360,6 @@ impl IdentityService {
                                 "duplicate commitment id lookup failed: {e}"
                             ))
                         })?;
-                    // A replay created no identity, so it must not spend a
-                    // seat. Returning the same identity is not idempotent if
-                    // the retry costs an invitation use — a client retrying a
-                    // request whose response was lost would silently burn the
-                    // invite.
-                    if claimed_seat {
-                        release_seat(&conn);
-                    }
                     tracing::info!(
                         commitment = %commitment,
                         leaf_index,
@@ -421,10 +373,8 @@ impl IdentityService {
                         path_indices,
                     }
                 }
-                Err(e) => {
-                    if claimed_seat {
-                        release_seat(&conn);
-                    }
+                Err(RegistrationCommitError::BeforeCommit(error)) => return Err(error),
+                Err(RegistrationCommitError::Identity(e)) => {
                     return Err(match e {
                         annex_identity::IdentityError::InvalidCommitmentFormat
                         | annex_identity::IdentityError::InvalidRoleCode(_)
@@ -439,31 +389,8 @@ impl IdentityService {
                 }
             };
 
-            // 3e. Audit-log emission.
-            //
-            // Only for an actual registration. `IdentityRegistered` records the
-            // moment someone joined this server; a member fetching their Merkle
-            // path to re-prove did not join again, and emitting it here wrote a
-            // false entry into the signed, hash-chained audit log once per
-            // sign-in. `verify_membership` already makes this distinction for
-            // `PseudonymDerived` and `NodeAdded`; this site was the one left
-            // behind.
-            if !already_enrolled {
-                let observe_payload = EventPayload::IdentityRegistered {
-                    commitment_hex: payload.commitment_hex.clone(),
-                    role_code: role.as_u8(),
-                };
-                crate::emit_and_broadcast(
-                    &conn,
-                    state.server_id,
-                    &payload.commitment_hex,
-                    &observe_payload,
-                    &state.observe_tx,
-                    &state.signing_key,
-                );
-            }
-
             Ok(registration_result)
+          })
         })
         .await
         .map_err(|e| IdentityServiceError::Internal(format!("task join error: {e}")))??;
@@ -756,20 +683,6 @@ impl IdentityService {
                 None
             };
 
-            // Audit-log: identity_verified (post-validation, pre-mutation).
-            let observe_payload = EventPayload::IdentityVerified {
-                commitment_hex: payload.commitment.clone(),
-                topic: payload.topic.clone(),
-            };
-            crate::emit_and_broadcast(
-                &conn,
-                state.server_id,
-                &payload.commitment,
-                &observe_payload,
-                &state.observe_tx,
-                &state.signing_key,
-            );
-
             let nullifier_hex = nullifier_v2_hex
                 .ok_or_else(|| IdentityServiceError::Unauthorized("membership nullifier absent".into()))?;
 
@@ -841,6 +754,7 @@ impl IdentityService {
                 None
             };
 
+            with_event_authority(&state, || {
             // 6. Atomic mutation block.
             // IMMEDIATE — this block reads the nullifier and the tree before
             // writing both, which is the snapshot-conflict shape.
@@ -849,6 +763,12 @@ impl IdentityService {
                 .map_err(|e| {
                 IdentityServiceError::Internal(format!("failed to start transaction: {e}"))
             })?;
+
+            if !annex_identity::merkle::is_root_acceptable(&tx, &payload.root)
+                .map_err(|e| IdentityServiceError::Internal(format!("root check failed: {e}")))?
+            {
+                return Err(IdentityServiceError::Conflict("membership root retired before commit".into()));
+            }
 
             // Spend the challenge FIRST, inside this transaction.
             //
@@ -1017,6 +937,21 @@ impl IdentityService {
                 }
             }
 
+            // Identity verification and its session mutations share one commit.
+            let observe_payload = EventPayload::IdentityVerified {
+                commitment_hex: payload.commitment.clone(),
+                topic: payload.topic.clone(),
+            };
+            crate::emit_and_broadcast(
+                &tx,
+                state.server_id,
+                &payload.commitment,
+                &observe_payload,
+                &state.observe_tx,
+                &state,
+            ).map_err(|e| IdentityServiceError::Internal(format!("event publication failed: {e}")))?;
+
+
             // `PseudonymDerived` records the moment a pseudonym came into
             // existence. A returning member's pseudonym was derived on their
             // first visit, so re-emitting it on every re-authentication would
@@ -1033,8 +968,8 @@ impl IdentityService {
                     &pseudonym_id,
                     &observe_payload,
                     &state.observe_tx,
-                    &state.signing_key,
-                );
+                    &state,
+                ).map_err(|e| IdentityServiceError::Internal(format!("event publication failed: {e}")))?;
             }
 
             // `create_platform_identity` is a plain INSERT (its founder
@@ -1107,8 +1042,8 @@ impl IdentityService {
                     &pseudonym_id,
                     &observe_payload,
                     &state.observe_tx,
-                    &state.signing_key,
-                );
+                    &state,
+                ).map_err(|e| IdentityServiceError::Internal(format!("event publication failed: {e}")))?;
             }
 
             // Retain the mathematical receipt under the same transaction and
@@ -1119,6 +1054,8 @@ impl IdentityService {
                 .map_err(|_| IdentityServiceError::Unauthorized("membership assertion rejected".into()))?;
             let assertion_ref = crate::proof_assertions::prepared_reference(&assertion).to_owned();
 
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| IdentityServiceError::Unauthorized("Authority changed before membership commit".into()))?;
             tx.commit().map_err(|e| {
                 IdentityServiceError::Internal(format!("failed to commit transaction: {e}"))
             })?;
@@ -1131,6 +1068,7 @@ impl IdentityService {
             let _ = state.presence_tx.send(event);
 
             Ok((pseudonym_id, token_epoch, assertion_ref))
+            })
             },
         )
         .await

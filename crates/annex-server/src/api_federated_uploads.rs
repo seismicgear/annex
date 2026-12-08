@@ -399,19 +399,47 @@ pub async fn retry_delivery(
     let transfer_id = id
         .checked_neg()
         .ok_or_else(|| ApiError::BadRequest("invalid delivery id".into()))?;
-    let conn = state
-        .pool
-        .get()
-        .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
-    federated_upload_service::retry_transfer(&conn, state.server_id, transfer_id)?;
-    let message: String = conn
-        .query_row(
-            "SELECT message_id FROM federated_upload_transfers WHERE server_id=?1 AND id=?2",
-            rusqlite::params![state.server_id, transfer_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
-    crate::emit_and_broadcast(&conn,state.server_id,&identity.pseudonym_id,&annex_observe::EventPayload::ModerationAction{moderator_pseudonym:identity.pseudonym_id.clone(),action_type:"federation_attachment_retry".into(),target_pseudonym:None,description:format!("Attachment transfer {transfer_id} for message {message} returned to retry rotation")},&state.observe_tx,&state.signing_key);
+    let current = state.clone();
+    let message = tokio::task::spawn_blocking(move || {
+        crate::federation_authority::with_transaction(&current, || {
+            (|| -> Result<String, ApiError> {
+                let mut conn = current.pool.get()
+                    .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
+                let moderator = annex_identity::get_platform_identity(
+                    &tx, current.server_id, &identity.pseudonym_id,
+                ).map_err(|_| ApiError::Unauthorized("Moderator session is no longer active".into()))?;
+                if !moderator.active || !moderator.can_moderate
+                    || moderator.token_epoch != identity.token_epoch
+                {
+                    return Err(ApiError::Unauthorized("Moderator authority changed before retry".into()));
+                }
+                federated_upload_service::retry_transfer_in_transaction(&tx, current.server_id, transfer_id)?;
+                let message: String = tx.query_row(
+                    "SELECT message_id FROM federated_upload_transfers WHERE server_id=?1 AND id=?2",
+                    rusqlite::params![current.server_id, transfer_id],
+                    |r| r.get(0),
+                ).map_err(|e| ApiError::InternalServerError(e.to_string()))?;
+                let payload = annex_observe::EventPayload::ModerationAction {
+                    moderator_pseudonym: identity.pseudonym_id.clone(),
+                    action_type: "federation_attachment_retry".into(),
+                    target_pseudonym: None,
+                    description: format!("Attachment transfer {transfer_id} for message {message} returned to retry rotation"),
+                };
+                crate::emit_and_broadcast(&tx, current.server_id, &identity.pseudonym_id,
+                    &payload, &current.observe_tx, &current)
+                    .map_err(|e| ApiError::InternalServerError(format!("event publication failed: {e}")))?;
+                crate::federation_authority::before_commit(&current)
+                    .map_err(|_| ApiError::Unauthorized("Authority changed before attachment retry commit".into()))?;
+                tx.commit().map_err(|e| ApiError::InternalServerError(e.to_string()))?;
+                Ok(message)
+            })().map_err(anyhow::Error::from)
+        }).map_err(|error| match error.downcast::<ApiError>() {
+            Ok(error) => error,
+            Err(_) => ApiError::Unauthorized("Current authority is required for attachment retry".into()),
+        })
+    }).await.map_err(|e| ApiError::InternalServerError(format!("retry task failed: {e}")))??;
     Ok(Json(serde_json::json!({"status":"ok","outbox_id":id,"message_id":message,"new_status":"pending"})).into_response())
 }
 

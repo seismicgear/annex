@@ -1,6 +1,6 @@
 ; A stale nonempty EdgeUpdate registration bypasses Tauri's WebView2 section.
 ; Probe the actual SDK, then use the same embedded Evergreen installer to repair.
-!define ANNEX_WEBVIEW2_PROBE "${__FILEDIR__}\..\..\..\assets\webview2\AnnexWebView2Probe.dll"
+!define ANNEX_WEBVIEW2_PROBE "$%ANNEX_DESKTOP_ASSETS_DIR%\webview2\AnnexWebView2Probe.dll"
 !define ANNEX_WEBVIEW2_VERIFY "${__FILEDIR__}\..\..\..\scripts\verify-webview2-bundle.ps1"
 
 !macro NSIS_HOOK_PREINSTALL

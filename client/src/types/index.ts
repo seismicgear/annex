@@ -300,6 +300,7 @@ export interface GraphNode {
 /** Public event from event log. */
 export interface PublicEvent {
   id: number;
+  server_id: number;
   domain: string;
   event_type: string;
   entity_type: string;
@@ -307,6 +308,9 @@ export interface PublicEvent {
   seq: number;
   payload_json: string;
   occurred_at: string;
+  prev_hash: string;
+  event_hash: string;
+  event_signature: string;
 }
 
 /** Rate limiting configuration (matches server RateLimitConfig). */

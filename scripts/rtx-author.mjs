@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
-import { authenticatedFetch, ensureDeviceCertificate, verifiedAuthority } from './live/protocol.mjs';
+import { authenticatedFetch, ensureDeviceCertificate, verifiedAuthority, assertAuthorityCurrent } from './live/protocol.mjs';
 
 const SUITE='ed25519+ml-dsa87', PURPOSE='annex-rtx-author';
 const MAX_ENVELOPE=98_304, MAX_REGISTRATION=262_144;
@@ -166,22 +166,73 @@ async function currentContext(identity) {
   return selected;
 }
 export async function createRtxAuthor(identity) {
-  const token=identity.token,pseudonym=identity.pseudonym,url=identity.url;
+  let token=identity.token;
+  const pseudonym=identity.pseudonym,url=identity.url,commitment=identity.commitment,topic=identity.topic;
   if(typeof token!=='string'||!token||typeof pseudonym!=='string')fail();
-  let keys=newKeys(),enrollment=null,pending=null,closed=false;
+  let keys=newKeys(),enrollment=null,pending=null,closed=false,sessionVersion=1,suspended=false,resuming=false;
   const close=()=>{if(closed)return;closed=true;eraseKeys(keys);if(pending?.nextKeys&&pending.nextKeys!==keys)eraseKeys(pending.nextKeys);pending=null;enrollment=null;};
-  const current=()=>{if(closed||identity.token!==token||identity.pseudonym!==pseudonym||identity.url!==url){close();fail();}};
+  const sameIdentity=()=>identity.pseudonym===pseudonym&&identity.url===url
+    &&identity.commitment===commitment&&identity.topic===topic;
+  const current=(expected=sessionVersion)=>{
+    if(closed||!sameIdentity()){close();fail();}
+    if(suspended||identity.token!==token||expected!==sessionVersion)fail();
+    return sessionVersion;
+  };
+  const resume=async()=>{
+    if(closed||resuming||!sameIdentity()){if(!sameIdentity())close();fail();}
+    const nextToken=identity.token;
+    if(typeof nextToken!=='string'||!nextToken)fail();
+    resuming=true;suspended=true;
+    if(sessionVersion>=Number.MAX_SAFE_INTEGER){close();fail();}
+    const nextVersion=++sessionVersion;
+    const unchanged=()=>{
+      if(closed||!sameIdentity()||identity.token!==nextToken||sessionVersion!==nextVersion)fail();
+    };
+    try {
+      const device=await ensureDeviceCertificate(identity);unchanged();
+      const admitted=await verifiedAuthority(identity,PURPOSE);unchanged();
+      const selected=await currentContext(identity);unchanged();
+      authorityCheckpoint(admitted,selected.context,true);
+      if(selected.subject!==pseudonym||selected.context.source_server!==url.replace(/\/$/,'')
+        &&selected.context.source_server!==url)fail();
+      const prior=selected.current,floor=selected.floor;
+      let adoptedKeys=keys,adoptedEnrollment=enrollment;
+      if(prior===null){
+        if(floor!==null||enrollment!==null)fail();
+        adoptedEnrollment=null;
+      }else{
+        if(!floor||floor.status!=='active'||prior.status!=='active'
+          ||floor.generation!==prior.generation||floor.enrollment_sha256!==authorEnrollmentDigest(prior)
+          ||certificateDigest(device.certificate)!==prior.device_certificate_sha256)fail();
+        const retained=enrollment&&authorEnrollmentDigest(prior)===authorEnrollmentDigest(enrollment);
+        const committed=pending&&prior.registration_sha256===sha(authorPossessionBytes(pending.request))
+          &&prior.generation===pending.request.generation
+          &&prior.key_id===keyId(pending.request.public_keys)
+          &&prior.device_certificate_sha256===pending.request.device_certificate_sha256;
+        if(!retained&&!committed)fail();
+        adoptedKeys=committed?pending.nextKeys:keys;
+        if(prior.key_id!==keyId(publicKeys(adoptedKeys))||!await verifyAuthorEnrollment(identity,prior))fail();
+        unchanged();adoptedEnrollment=structuredClone(prior);
+      }
+      unchanged();assertAuthorityCurrent(admitted);
+      if(pending?.nextKeys&&pending.nextKeys!==keys&&pending.nextKeys!==adoptedKeys)eraseKeys(pending.nextKeys);
+      if(adoptedKeys!==keys)eraseKeys(keys);
+      keys=adoptedKeys;enrollment=adoptedEnrollment;pending=null;token=nextToken;suspended=false;
+      return Object.freeze({generation:enrollment?.generation??0,
+        enrollment_sha256:enrollment?authorEnrollmentDigest(enrollment):null,device_id:device.certificate.device_id});
+    }finally{resuming=false;}
+  };
   const prepare=async(handshake,{operation,rotateKeys=false}={})=>{
-    current();
+    const capturedSession=current();
     const handshakeJson=JSON.stringify(handshake);
     if(Buffer.byteLength(handshakeJson)>65536)fail();
     if(pending) {
       if(pending.request.handshake_json!==handshakeJson||operation&&pending.request.operation!==operation)fail();
       return structuredClone(pending.request);
     }
-    const device=await ensureDeviceCertificate(identity);current();
-    const admitted=await verifiedAuthority(identity,PURPOSE);current();
-    const selected=await currentContext(identity);current();
+    const device=await ensureDeviceCertificate(identity);current(capturedSession);
+    const admitted=await verifiedAuthority(identity,PURPOSE);current(capturedSession);
+    const selected=await currentContext(identity);current(capturedSession);
     if(selected.version!==2||selected.subject!==pseudonym)fail();
     authorityCheckpoint(admitted,selected.context,true);
     if(selected.context.source_server!==url.replace(/\/$/,'')&&selected.context.source_server!==url)fail();
@@ -210,12 +261,12 @@ export async function createRtxAuthor(identity) {
       request.author_signatures=sign(nextKeys,input);
       if(operation==='rotate'||operation==='revoke')request.previous_author_signatures=sign(keys,input);
       if(Buffer.byteLength(JSON.stringify(request))>MAX_REGISTRATION)fail();
-      current(); pending={request,nextKeys,handshake:structuredClone(handshake)};
+      current(capturedSession); pending={request,nextKeys,handshake:structuredClone(handshake)};
       return structuredClone(request);
     }catch(error){if(nextKeys!==keys)eraseKeys(nextKeys);throw error;}
   };
   const submit=async({recoveryApproval}={})=>{
-    current();if(!pending)fail();
+    const capturedSession=current();if(!pending)fail();
     const request=structuredClone(pending.request);
     if(request.operation==='recover') {
       if(!recoveryApproval||recoveryApproval.version!==2||recoveryApproval.purpose!==PURPOSE
@@ -225,27 +276,27 @@ export async function createRtxAuthor(identity) {
     }else if(recoveryApproval!==undefined)fail();
     const response=await jsonRequest(identity,'/api/vrp/agent-handshake',
       {pseudonymId:pseudonym,handshake:pending.handshake,authorEnrollment:request});
-    current();
+    current(capturedSession);
     const issued=response.authorEnrollment;
     if(!issued||issued.subject!==pseudonym||issued.registration_sha256!==sha(authorPossessionBytes(request))
       ||issued.generation!==request.generation||issued.key_id!==keyId(request.public_keys)
       ||issued.device_certificate_sha256!==request.device_certificate_sha256||issued.accepted_handshake_ref!==response.handshakeRef)fail();
     if(!await verifyAuthorEnrollment(identity,issued,{current:true,allowRevoked:request.operation==='revoke'}))fail();
-    current();if(pending.nextKeys!==keys){eraseKeys(keys);keys=pending.nextKeys;}
+    current(capturedSession);if(pending.nextKeys!==keys){eraseKeys(keys);keys=pending.nextKeys;}
     enrollment=structuredClone(issued);pending=null;return structuredClone(response);
   };
   const api={
-    prepare,submit,
+    prepare,submit,resume,
     async register(handshake,options={}) {await prepare(handshake,options);return submit(options);},
     async signBundle(value) {
-      current();if(!enrollment||pending||enrollment.status!=='active')fail();
-      if(!await verifyAuthorEnrollment(identity,enrollment))fail();current();
+      const capturedSession=current();if(!enrollment||pending||enrollment.status!=='active')fail();
+      if(!await verifyAuthorEnrollment(identity,enrollment))fail();current(capturedSession);
       const bundle=structuredClone(value);
       const envelope={version:2,suite:SUITE,purpose:PURPOSE,enrollment:structuredClone(enrollment),
         reasoning_present:bundle.reasoning_chain!==null&&bundle.reasoning_chain!==undefined,
         reasoning_commitment:sha(Buffer.from(bundle.reasoning_chain??'')),
         signatures:{signature_hex:'',ml_dsa87_signature_hex:''}};
-      envelope.signatures=sign(keys,authorSigningBytes(bundle,envelope));current();
+      envelope.signatures=sign(keys,authorSigningBytes(bundle,envelope));current(capturedSession);
       bundle.signature=JSON.stringify(envelope);
       if(Buffer.byteLength(bundle.signature)>MAX_ENVELOPE)fail();return bundle;
     },

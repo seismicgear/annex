@@ -1,0 +1,60 @@
+[package]
+name = "tauri-build"
+version = "2.7.3"
+description = "build time code to pair with https://crates.io/crates/tauri"
+exclude = ["CHANGELOG.md", "/target"]
+authors = ["Tauri Programme within The Commons Conservancy"]
+homepage = "https://tauri.app/"
+repository = "https://github.com/tauri-apps/tauri"
+categories = ["gui", "web-programming"]
+license = "Apache-2.0 OR MIT"
+edition = "2024"
+rust-version = "1.90"
+
+[package.metadata.docs.rs]
+all-features = true
+default-target = "x86_64-unknown-linux-gnu"
+targets = [
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "x86_64-linux-android",
+  "x86_64-apple-ios",
+]
+
+[dependencies]
+anyhow = "1"
+quote = { version = "1", optional = true }
+tauri-codegen = { version = "~2.7.3", optional = true }
+tauri-utils = { version = "~2.10.2", features = ["build-2", "resources"] }
+cargo_toml = "1.0"
+serde = "1"
+serde_json = "1"
+heck = "0.5"
+json-patch = "4"
+walkdir = "2"
+tauri-winres = "0.3"
+semver = "1"
+dirs = "7"
+glob = "0.3"
+# Our code requires at least 0.8.22 so don't simplify this to 0.8
+schemars = { version = "0.8.22", features = ["preserve_order"] }
+static_vcruntime = "3.0"
+strsim = "0.11"
+
+[features]
+default = ["config-json"]
+codegen = ["tauri-codegen", "quote"]
+isolation = ["tauri-codegen/isolation", "tauri-utils/isolation"]
+config-json = []
+config-json5 = ["tauri-utils/config-json5"]
+config-toml = ["tauri-utils/config-toml"]
+
+[lints.clippy]
+collapsible_if = "allow"
+redundant_clone = "warn"
+assigning_clones = "warn"
+or_fun_call = "warn"
+
+[dev-dependencies]
+serial_test = "3.5"

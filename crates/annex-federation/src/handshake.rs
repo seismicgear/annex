@@ -35,6 +35,29 @@ pub fn process_incoming_handshake(
     remote_instance_id: i64,
     handshake: &VrpFederationHandshake,
 ) -> Result<VrpValidationReport, HandshakeError> {
+    let report = validate_handshake(local_policy, handshake)?;
+    create_agreement(conn, local_server_id, remote_instance_id, &report, Some(handshake))?;
+    Ok(report)
+}
+
+/// The caller holds the native authority and commits the handshake event
+/// together with the agreement under this exact writer transaction.
+pub fn process_incoming_handshake_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    local_server_id: i64,
+    local_policy: &ServerPolicy,
+    remote_instance_id: i64,
+    handshake: &VrpFederationHandshake,
+) -> Result<VrpValidationReport, HandshakeError> {
+    let report = validate_handshake(local_policy, handshake)?;
+    crate::db::create_agreement_in_transaction(tx, local_server_id, remote_instance_id, &report, Some(handshake))?;
+    Ok(report)
+}
+
+fn validate_handshake(
+    local_policy: &ServerPolicy,
+    handshake: &VrpFederationHandshake,
+) -> Result<VrpValidationReport, HandshakeError> {
     // 1. Derive local policy root and anchor
     let local_policy_root = ServerPolicyRoot::from_policy(local_policy);
     let local_anchor = local_policy_root.to_anchor_snapshot()?;
@@ -87,15 +110,6 @@ pub fn process_incoming_handshake(
     if report.alignment_status == VrpAlignmentStatus::Conflict {
         return Err(HandshakeError::AlignmentConflict);
     }
-
-    // 7. Persist agreement (only Aligned or Partial)
-    create_agreement(
-        conn,
-        local_server_id,
-        remote_instance_id,
-        &report,
-        Some(handshake),
-    )?;
 
     Ok(report)
 }

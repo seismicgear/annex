@@ -1,12 +1,15 @@
 // Shared actual protocol callers. Private witness and device custody has no export.
 import { createRequire } from 'node:module';
 import https from 'node:https';
-import { createHash, randomBytes, randomInt, hkdfSync, createCipheriv, createDecipheriv } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomBytes, randomInt, randomUUID, hkdfSync, createCipheriv, createDecipheriv } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import WebSocket from 'ws';
+import { assertPrivateSdkRuntimePath, protectCreatedSdkRuntimePath } from '../../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 import { hybridFetch, connectHybridTls, assertHybridRuntime } from '../release-hybrid-http.mjs';
 import { proofDescriptor, proofJob, verifyMembership, MAX_PROOF_WIRE_BYTES } from './protocol-proof.mjs';
 import {
@@ -24,6 +27,7 @@ const HEX64=/^[a-f0-9]{64}$/;
 const privateIdentities=new WeakMap(),authenticatedIdentities=new Map(),activeIdentities=new Set();
 const devices=new WeakMap(),pendingDevices=new WeakMap(),retainedDevices=new WeakMap(),deviceWork=new WeakMap();
 const verifiedDeviceProofs=new Map(),renewals=new Map();
+const retainedChannelKeys=new WeakMap(),recoveryArchives=new WeakMap();
 const invalid=()=>new Error('ANNEX_CURRENT_PRIVATE_CUSTODY_REFUSED');
 const canonical=value=>Buffer.from(JSON.stringify(value),'utf8');
 const sha256=value=>createHash('sha256').update(value).digest('hex');
@@ -211,7 +215,7 @@ export async function register(url,roleCode=1,topic='annex:acceptance:v2'){
  let secret;
  do{secret?.fill(0);secret=randomBytes(32);}while(BigInt('0x'+secret.toString('hex'))===0n||BigInt('0x'+secret.toString('hex'))>=prime);
  const nodeId=randomInt(1,1_000_000),commitment=hex(p.F.toObject(p([BigInt('0x'+secret.toString('hex')),BigInt(roleCode),BigInt(nodeId)])));
- const state={secret,closed:false,authenticating:false,context:newContext()};
+ const state={secret,closed:false,authenticating:false,context:newContext(),identityId:randomUUID(),createdAt:new Date().toISOString()};
  const identity=Object.freeze({url,roleCode,topic,nodeId,commitment,server_identity:serverIdentity,
   get token(){return privateState(identity).context.token;},
   get pseudonym(){return privateState(identity).context.pseudonym;}});
@@ -251,6 +255,9 @@ export function closeIdentity(identity){
  const values=new Set([devices.get(identity),pendingDevices.get(identity),...(retainedDevices.get(identity)??[])]);
  for(const value of values){if(!value)continue;value.closed=true;value.retired=true;
   value.ed?.fill(0);value.ml?.fill(0);value.hybrid?.fill(0);value.pending=null;value.publicProof=null;}
+ for(const entry of retainedChannelKeys.get(identity)?.values()??[])entry.value.cek.fill(0);
+ for(const entry of recoveryArchives.get(identity)?.values()??[])entry.keyBytes?.fill(0);
+ retainedChannelKeys.delete(identity);recoveryArchives.delete(identity);
  devices.delete(identity);pendingDevices.delete(identity);retainedDevices.delete(identity);deviceWork.delete(identity);activeIdentities.delete(identity);
 }
 export async function socket(identity){
@@ -532,6 +539,7 @@ function deviceCapability(identity, context, device) {
         const sealed = Buffer.concat([header,metadataHash,kem.cipherText,nonce,ciphertext]);
         if (sealed.length !== 1228) throw invalid();
         currentSigningDevice(identity,context,device); assertAuthorityCurrent(channelAuthority); assertAuthorityCurrent(recipientAuthority);
+        retainChannelKey(identity,bound,clear);
         return sealed.toString('base64');
       } finally { clear.fill(0); kem?.sharedSecret.fill(0); key?.fill(0); }
     },
@@ -556,6 +564,7 @@ function deviceCapability(identity, context, device) {
         try { cek = Buffer.concat([provisional,final]); } finally { final.fill(0); }
         if (cek.length !== 32 || wrapKeyId(cek) !== bound.keyId) throw invalid();
         currentReadingDevice(identity,device); assertAuthorityCurrent(channelAuthority);
+        retainChannelKey(identity,bound,cek);
         return cek;
       } catch (error) { cek?.fill(0); throw error; }
       finally { provisional?.fill(0); shared?.fill(0); key?.fill(0); }
@@ -635,4 +644,201 @@ export async function ensureDeviceCertificate(identity, options = {}) {
   })();
   deviceWork.set(identity,{promise:work,previousDigest});
   try { return await work; } finally { if (deviceWork.get(identity)?.promise === work) deviceWork.delete(identity); }
+}
+
+
+// Complete portable custody uses the same v3 envelope as recovery-envelope.ts.
+// No scalar, device seed, signing key, CEK or recovery key is returned separately.
+const RECOVERY_SUITE='xwing-mlkem768-x25519-hkdf-sha256-chacha20poly1305';
+const RECOVERY_MAX=16*1024*1024;
+function retainChannelKey(identity,bound,cek) {
+  const key=[bound.authorityServer,identity.pseudonym,bound.channelId,'current',bound.epoch,bound.keyId];
+  let entries=retainedChannelKeys.get(identity);
+  if(!entries){entries=new Map();retainedChannelKeys.set(identity,entries);}
+  const id=JSON.stringify(key),prior=entries.get(id);
+  if(prior){if(!Buffer.from(prior.value.cek).equals(cek))throw invalid();return;}
+  if(entries.size>=10000)throw new Error('Complete channel custody exceeds its recovery record bound');
+  entries.set(id,{store:'channel_keyring_v3',key,value:{authorityServer:bound.authorityServer,
+    epoch:bound.epoch,keyId:bound.keyId,cek:new Uint8Array(cek),purpose:'current'}});
+}
+function recoveryPortable(value,depth=0) {
+  if(depth>32)throw invalid();
+  if(value instanceof Uint8Array)return {$annexBytes:Buffer.from(value).toString('base64')};
+  if(Array.isArray(value))return value.map(item=>recoveryPortable(item,depth+1));
+  if(value&&typeof value==='object'){
+    if(Object.getPrototypeOf(value)!==Object.prototype&&Object.getPrototypeOf(value)!==null)throw invalid();
+    return Object.fromEntries(Object.keys(value).sort().map(key=>{
+      if(['$annexBytes','__proto__','constructor','prototype'].includes(key))throw invalid();
+      return [key,recoveryPortable(value[key],depth+1)];
+    }));
+  }
+  if(value===null||typeof value==='string'||typeof value==='boolean'||typeof value==='number'&&Number.isFinite(value))return value;
+  throw invalid();
+}
+function recoveryRecords(identity) {
+  if(pendingDevices.has(identity)||deviceWork.has(identity))throw new Error('Complete device publication before exporting its recovery custody');
+  const records=[],active=devices.get(identity),all=[...(retainedDevices.get(identity)??[]),...(active?[active]:[])],seen=new Set();
+  for(const device of all){
+    const certificate=device.certificate;
+    if(device.closed||!certificate||certificate.pseudonym_id!==identity.pseudonym
+      ||certificate.server_identity!==identity.server_identity||seen.has(certificate.device_id))throw invalid();
+    seen.add(certificate.device_id);
+    const key=[identity.server_identity,identity.pseudonym,certificate.device_id];
+    records.push({store:'device_keys_v3',key,value:device.hybrid});
+    records.push({store:'device_certificates_v2',key,value:certificate});
+    // Retired signing material was intentionally erased at replacement. Its
+    // encryption seed and original issued certificate remain recoverable.
+    if(!device.retired){
+      if(device!==active||Buffer.from(ed25519.getPublicKey(device.ed)).toString('hex')!==certificate.ed25519_pub_hex)throw invalid();
+      records.push({store:'device_signing_keys_v3',key,value:{secret:device.ed,mlDsaSecret:device.ml,
+        mlDsaPublic:strictHex(certificate.ml_dsa87_pub_hex,2592),previousCertificate:device.previous}});
+    }
+  }
+  if(active)records.push({store:'active_devices_v3',key:[identity.server_identity,identity.pseudonym],value:active.certificate.device_id});
+  for(const record of retainedChannelKeys.get(identity)?.values()??[])records.push(record);
+  if(records.length>10000)throw invalid();
+  records.sort((left,right)=>JSON.stringify([left.store,left.key]).localeCompare(JSON.stringify([right.store,right.key]),'en'));
+  return records;
+}
+function recoveryMetadata(h) {
+  return canonical(['annex-recovery-archive-v3',h.version,h.suite,h.purpose,h.archiveId,h.createdAt,
+    h.identityId,h.pseudonymId,h.serverSlug,h.recipientSha256]);
+}
+function recoverySeal(key,plaintext,aad) {
+  const nonce=randomBytes(12),cipher=createCipheriv('chacha20-poly1305',key,nonce,{authTagLength:16});
+  cipher.setAAD(aad,{plaintextLength:plaintext.length});
+  return Buffer.concat([nonce,cipher.update(plaintext),cipher.final(),cipher.getAuthTag()]);
+}
+function recoveryOpen(key,wire,aad) {
+  if(wire.length<28)throw invalid();
+  const decipher=createDecipheriv('chacha20-poly1305',key,wire.subarray(0,12),{authTagLength:16});
+  decipher.setAAD(aad,{plaintextLength:wire.length-28});decipher.setAuthTag(wire.subarray(-16));
+  let provisional,final;
+  try{provisional=decipher.update(wire.subarray(12,-16));final=decipher.final();return Buffer.concat([provisional,final]);}
+  finally{provisional?.fill(0);final?.fill(0);}
+}
+function createRecoveryArchive(plaintext,scope) {
+  if(plaintext.length<1||plaintext.length>RECOVERY_MAX)throw new Error('Complete custody exceeds the 16 MiB recovery limit');
+  const seed=randomBytes(32),dek=randomBytes(32);
+  let pair,kem,kek,restoredShared,restoredKek,restoredDek,restored,restoredPair;
+  try{
+    pair=ml_kem768_x25519.keygen(seed);
+    if(pair.publicKey.length!==1216||pair.secretKey.length!==32)throw invalid();
+    const header={format:'annex.recovery-archive',version:3,suite:RECOVERY_SUITE,purpose:'identity-and-channel-custody',
+      archiveId:randomUUID(),createdAt:new Date().toISOString(),...scope,recipientSha256:sha256(pair.publicKey)};
+    kem=ml_kem768_x25519.encapsulate(pair.publicKey);
+    if(kem.cipherText.length!==1120)throw invalid();
+    const aad=Buffer.concat([recoveryMetadata(header),kem.cipherText]);
+    kek=Buffer.from(hkdfSync('sha256',kem.sharedSecret,strictHex(sha256(aad)),Buffer.from('annex-recovery-dek-v3/'+RECOVERY_SUITE),32));
+    const wrapped=recoverySeal(kek,dek,aad),ciphertext=recoverySeal(dek,plaintext,Buffer.concat([aad,wrapped]));
+    const archive=JSON.stringify({...header,kemCiphertext:Buffer.from(kem.cipherText).toString('base64'),
+      wrappedKey:wrapped.toString('base64'),ciphertext:ciphertext.toString('base64')});
+    const keyBytes=canonical({format:'annex.recovery-key',version:3,suite:RECOVERY_SUITE,archiveId:header.archiveId,
+      recipientSha256:header.recipientSha256,seed:Buffer.from(pair.secretKey).toString('base64')});
+    try{
+      // Restore from the exact serialized artifacts before releasing either.
+      const serialized=JSON.parse(archive),recovery=JSON.parse(keyBytes.toString('utf8'));
+      const restoredSeed=Buffer.from(recovery.seed,'base64');
+      try{
+        restoredPair=ml_kem768_x25519.keygen(restoredSeed);
+        if(sha256(restoredPair.publicKey)!==serialized.recipientSha256||recovery.archiveId!==serialized.archiveId)throw invalid();
+        const restoredKem=Buffer.from(serialized.kemCiphertext,'base64'),restoredWrapped=Buffer.from(serialized.wrappedKey,'base64');
+        const restoredAad=Buffer.concat([recoveryMetadata(serialized),restoredKem]);
+        restoredShared=ml_kem768_x25519.decapsulate(restoredKem,restoredSeed);
+        restoredKek=Buffer.from(hkdfSync('sha256',restoredShared,strictHex(sha256(restoredAad)),
+          Buffer.from('annex-recovery-dek-v3/'+RECOVERY_SUITE),32));
+        restoredDek=recoveryOpen(restoredKek,restoredWrapped,restoredAad);
+        if(restoredDek.length!==32)throw invalid();
+        restored=recoveryOpen(restoredDek,Buffer.from(serialized.ciphertext,'base64'),Buffer.concat([restoredAad,restoredWrapped]));
+        if(!restored.equals(plaintext))throw invalid();
+      }finally{restoredSeed.fill(0);}
+      return {archive,keyBytes,archiveId:header.archiveId};
+    }catch(error){keyBytes.fill(0);throw error;}
+  }finally{
+    seed.fill(0);dek.fill(0);pair?.secretKey.fill(0);kem?.sharedSecret.fill(0);kek?.fill(0);
+    restoredPair?.secretKey.fill(0);restoredShared?.fill(0);restoredKek?.fill(0);restoredDek?.fill(0);restored?.fill(0);
+  }
+}
+function recoveryPath(file) {
+  if(typeof file!=='string'||!path.isAbsolute(file)||path.normalize(file)!==file||/[\0\r\n]/.test(file))throw invalid();
+  const directory=path.dirname(file);
+  for(let at=directory;;at=path.dirname(at)){
+    const stat=fs.lstatSync(at);
+    if(!stat.isDirectory()||stat.isSymbolicLink())throw invalid();
+    if(path.dirname(at)===at)break;
+  }
+  assertPrivateSdkRuntimePath(directory,true);
+  return directory;
+}
+function syncRecoveryDirectory(directory) {
+  if(process.platform==='win32')return;
+  const fd=fs.openSync(directory,fs.constants.O_RDONLY|(fs.constants.O_DIRECTORY||0));
+  try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+}
+function publishedRecoveryKey(file,expectedSha256,current) {
+  recoveryPath(file);assertPrivateSdkRuntimePath(file);
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.size<1||stat.size>4096)throw invalid();
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));
+  let bytes;
+  try{
+    current();const opened=fs.fstatSync(fd);
+    if(opened.dev!==stat.dev||opened.ino!==stat.ino||opened.size!==stat.size)throw invalid();
+    bytes=Buffer.alloc(stat.size);let offset=0;
+    while(offset<bytes.length){current();const count=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);if(!count)throw invalid();offset+=count;}
+    const named=fs.lstatSync(file),after=fs.fstatSync(fd);
+    if(named.dev!==opened.dev||named.ino!==opened.ino||after.size!==opened.size
+      ||after.mtimeMs!==opened.mtimeMs||after.ctimeMs!==opened.ctimeMs||sha256(bytes)!==expectedSha256)throw invalid();
+    assertPrivateSdkRuntimePath(file);current();
+  }finally{bytes?.fill(0);fs.closeSync(fd);}
+}
+function publishRecoveryKey(file,entry,current) {
+  const directory=recoveryPath(file);
+  if(!entry.keyBytes){publishedRecoveryKey(file,entry.keySha256,current);return;}
+  const temporary=path.join(directory,'.annex-recovery-'+randomBytes(16).toString('hex'));
+  let fd,linked=false;
+  try{
+    current();fd=fs.openSync(temporary,fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_WRONLY|(fs.constants.O_NOFOLLOW||0),0o600);
+    protectCreatedSdkRuntimePath(temporary);assertPrivateSdkRuntimePath(temporary);
+    let offset=0;
+    while(offset<entry.keyBytes.length){current();const count=fs.writeSync(fd,entry.keyBytes,offset,entry.keyBytes.length-offset);if(!count)throw invalid();offset+=count;}
+    fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;current();recoveryPath(file);
+    try{fs.linkSync(temporary,file);linked=true;}catch(error){if(error.code!=='EEXIST')throw error;}
+    fs.unlinkSync(temporary);syncRecoveryDirectory(directory);
+    publishedRecoveryKey(file,entry.keySha256,current);
+    entry.keyBytes.fill(0);entry.keyBytes=undefined;
+  }finally{
+    if(fd!==undefined)fs.closeSync(fd);
+    try{fs.unlinkSync(temporary);}catch(error){if(error.code!=='ENOENT')throw error;}
+    if(linked)syncRecoveryDirectory(directory);
+  }
+}
+/** Publish the separate key to protected owner custody; return encrypted archive only. */
+export async function encryptBackup(identity,{recoveryKeyFile,serverSlug}={}) {
+  const state=privateState(identity),context=contextFor(identity);
+  textValue(serverSlug,256);
+  if(identity.topic!=='annex:server:'+serverSlug+':v2')throw new Error('The recovery identity must match the selected server membership scope');
+  recoveryPath(recoveryKeyFile);
+  const authority=await verifiedAuthority(identity,'annex-device-ownership');
+  const current=()=>{assertHybridRuntime();checkContext(identity,context);assertAuthorityCurrent(authority);};
+  current();
+  const records=recoveryRecords(identity);
+  const snapshot={version:3,purpose:'identity-and-channel-custody',identity:{
+    sk:state.secret.toString('hex'),roleCode:identity.roleCode,nodeId:identity.nodeId,commitmentHex:identity.commitment,
+    pseudonymId:identity.pseudonym,serverSlug,createdAt:state.createdAt},records};
+  const plaintext=canonical(recoveryPortable(snapshot));let entry;
+  try{
+    if(plaintext.length>RECOVERY_MAX)throw new Error('Complete custody exceeds the 16 MiB recovery limit');
+    const snapshotSha256=sha256(plaintext);
+    let archives=recoveryArchives.get(identity);if(!archives){archives=new Map();recoveryArchives.set(identity,archives);}
+    entry=archives.get(recoveryKeyFile);
+    if(entry&&entry.snapshotSha256!==snapshotSha256)throw new Error('Changed custody requires a new separate recovery-key destination');
+    if(!entry){
+      if(archives.size>=8)throw new Error('Recovery custody publication limit exceeded');
+      const sealed=createRecoveryArchive(plaintext,{identityId:state.identityId,pseudonymId:identity.pseudonym,serverSlug});
+      entry={...sealed,keySha256:sha256(sealed.keyBytes),snapshotSha256,records:records.length};archives.set(recoveryKeyFile,entry);
+    }
+    current();publishRecoveryKey(recoveryKeyFile,entry,current);current();
+    return Object.freeze({archive:entry.archive,archiveId:entry.archiveId,records:entry.records});
+  }finally{plaintext.fill(0);}
 }

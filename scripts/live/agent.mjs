@@ -4,11 +4,17 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { register, authenticate, request, handshake, socket, createChannel, joinChannel, digest, until } from './protocol.mjs';
+import { register, authenticate, request, handshake, socket, createChannel, joinChannel, digest, until, closeIdentity } from './protocol.mjs';
+import { createRtxAuthor } from '../rtx-author.mjs';
 
 const args = process.argv.slice(2);
 const arg = (name, fallback) => args.includes(name) ? args[args.indexOf(name) + 1] : fallback;
-const url = arg('--url', 'http://127.0.0.1:3000');
+const url = arg('--url', undefined);
+assert(typeof url === 'string' && url.length <= 8192, '--url must select the independently admitted HTTPS server');
+const selectedServer = new URL(url);
+assert(selectedServer.protocol === 'https:' && !selectedServer.username && !selectedServer.password
+  && !selectedServer.search && !selectedServer.hash && (selectedServer.pathname === '/' || selectedServer.pathname === ''),
+  '--url must select the independently admitted HTTPS server origin');
 const model = arg('--model', 'gpt-oss:20b');
 const modelUrl = arg('--model-url', 'http://127.0.0.1:11434');
 const evidencePath = arg('--evidence', undefined);
@@ -26,10 +32,8 @@ function emit(record) {
   if (evidencePath) writeFileSync(evidencePath, JSON.stringify(receipts, null, 2));
 }
 async function connect(agent) {
-  const report = await request(url, '/api/vrp/agent-handshake', {
-    method: 'POST', token: agent.identity.token,
-    body: { pseudonymId: agent.identity.pseudonym, handshake: handshake(policy) },
-  });
+  agent.author ??= await createRtxAuthor(agent.identity);
+  const report = await agent.author.register(handshake(policy));
   assert.equal(report.alignment_status, 'Aligned');
   if (requestedVoiceProfiles) {
     const profileId = requestedVoiceProfiles[agent.index];
@@ -115,6 +119,9 @@ async function control(command) {
       await until(() => agent.connection.ws.readyState === WebSocket.CLOSED, 'prior agent socket shutdown');
     }
     await authenticate(agent.identity);
+    // Explicitly rebind the retained author custody to this current session.
+    // A retired/revoked floor requires its existing owner recovery operation.
+    await agent.author.resume();
     await connect(agent);
   } else if (command.action === 'revoke-voice' || command.action === 'restore-voice') {
     const canVoice = command.action === 'restore-voice';
@@ -128,6 +135,7 @@ async function control(command) {
     // server stops active media itself while retaining authorized text access.
   } else {
     await request(url, `/api/admin/members/${agent.identity.pseudonym}/revoke-sessions`, { method: 'POST', token: founder.token, body: {} });
+    agent.author?.close();
     await request(url, '/api/channels', { token: agent.identity.token, expected: 401 });
     await until(() => agent.connection.ws.readyState === WebSocket.CLOSED, 'revoked agent socket shutdown');
   }
@@ -148,7 +156,7 @@ async function main() {
       method: 'PATCH', token: founder.token,
       body: { can_voice: true, can_moderate: false, can_invite: false, can_federate: false, can_bridge: false },
     });
-    const agent = { identity, index, mention: `@annex-agent-${index + 1}`, connection: null };
+    const agent = { identity, index, mention: `@annex-agent-${index + 1}`, connection: null, author: null };
     agents.push(agent);
     await connect(agent);
   }
@@ -160,6 +168,10 @@ async function main() {
     queue = queue.then(() => control(JSON.parse(line))).catch(error => emit({ type: 'error', message: error.message }));
   });
 }
-function stop() { for (const agent of agents) agent.connection?.ws.close(); process.exit(0); }
+function retire() {
+  for (const agent of agents) { agent.connection?.ws.close(); agent.author?.close(); closeIdentity(agent.identity); }
+  if (founder) closeIdentity(founder);
+}
+function stop() { retire(); process.exit(0); }
 process.on('SIGTERM', stop); process.on('SIGINT', stop);
-try { await main(); } catch (error) { emit({ type: 'fatal', message: error.message }); process.exit(1); }
+try { await main(); } catch (error) { retire(); emit({ type: 'fatal', message: error.message }); process.exit(1); }

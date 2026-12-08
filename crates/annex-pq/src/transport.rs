@@ -26,6 +26,9 @@ async fn guarded<T>(guard: Option<&dyn TransportEffectGuard>, future: impl Futur
 }
 
 pub fn hybrid_client_config() -> Result<Arc<ClientConfig>> {
+    hybrid_client_config_for(b"http/1.1")
+}
+fn hybrid_client_config_for(alpn: &'static [u8]) -> Result<Arc<ClientConfig>> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     provider.cipher_suites.retain(|suite| matches!(suite.suite(),
@@ -43,11 +46,11 @@ pub fn hybrid_client_config() -> Result<Arc<ClientConfig>> {
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     config.enable_sni = true;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
 }
 
-fn admit(connection: &ClientConnection) -> io::Result<()> {
+fn admit(connection: &ClientConnection, expected_alpn: &[u8]) -> io::Result<()> {
     if connection.is_handshaking()
         || connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
         || connection.negotiated_key_exchange_group().map(|group| group.name()) != Some(rustls::NamedGroup::X25519MLKEM768)
@@ -56,7 +59,7 @@ fn admit(connection: &ClientConnection) -> io::Result<()> {
         || !matches!(connection.handshake_kind(),
             Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest))
         || !connection.peer_certificates().is_some_and(|chain| !chain.is_empty())
-        || connection.alpn_protocol().is_some_and(|protocol| protocol != b"http/1.1")
+        || connection.alpn_protocol().is_some_and(|protocol| protocol != expected_alpn)
     {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hybrid TLS socket admission refused"));
     }
@@ -67,13 +70,16 @@ pub struct HybridTlsStream {
     inner: TlsStream<TcpStream>,
     guard: Option<Arc<dyn TransportEffectGuard>>,
     retired: bool,
+    expected_alpn: &'static [u8],
 }
 impl HybridTlsStream {
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> { self.inner.get_ref().0.local_addr() }
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> { self.inner.get_ref().0.peer_addr() }
     fn poll_effect<T>(&mut self, effect: impl FnOnce(&mut TlsStream<TcpStream>) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if self.retired { return Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "transport retired"))); }
         let guard = self.guard.clone();
         let result = under_guard(guard.as_deref(), || {
-            admit(self.inner.get_ref().1)?;
+            admit(self.inner.get_ref().1, self.expected_alpn)?;
             Ok(effect(&mut self.inner))
         });
         match result {
@@ -84,7 +90,14 @@ impl HybridTlsStream {
 }
 impl AsyncRead for HybridTlsStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_read(cx, buffer))
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let had_capacity = buffer.remaining() != 0;
+        let poll = this.poll_effect(|stream| Pin::new(stream).poll_read(cx, buffer));
+        if had_capacity && matches!(&poll, Poll::Ready(Ok(()))) && buffer.filled().len() == before {
+            this.retired = true;
+        }
+        poll
     }
 }
 impl AsyncWrite for HybridTlsStream {
@@ -129,10 +142,43 @@ async fn connect_wss_with_guard(url: &str, guard: Option<Arc<dyn TransportEffect
         stream.set_nodelay(true).map_err(|_| Error::new("wss_socket"))?;
         let stream = guarded(guard.as_deref(), TlsConnector::from(configuration).connect(name, stream)).await
             .map_err(|_| Error::new("tls_handshake"))?;
-        under_guard(guard.as_deref(), || admit(stream.get_ref().1))
+        under_guard(guard.as_deref(), || admit(stream.get_ref().1, b"http/1.1"))
             .map_err(|_| Error::new("tls_authority"))?.map_err(|_| Error::new("tls_admission"))?;
-        let stream = HybridTlsStream { inner: stream, guard, retired: false };
+        let stream = HybridTlsStream { inner: stream, guard, retired: false, expected_alpn: b"http/1.1" };
         // HTTP Upgrade headers are produced only after this same stream passed admission.
         tokio_tungstenite::client_async(url, stream).await.map_err(|_| Error::new("wss_upgrade"))
     }).await.map_err(|_| Error::new("wss_deadline"))?
+}
+
+
+/// Establish the actual TURNS/TCP connection before any TURN credential is used.
+/// Its caller supplies the current ICE allocation/agent generation effect gate.
+pub async fn connect_turn_tls_guarded(
+    host: &str,
+    port: u16,
+    guard: Arc<dyn TransportEffectGuard>,
+) -> Result<HybridTlsStream> {
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() || port == 0
+        || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()
+            || matches!(b, b'/' | b'\\' | b'@' | b'#' | b'?' | b'[' | b']'))
+    {
+        return Err(Error::new("turn_tls_endpoint"));
+    }
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| Error::new("tls_hostname"))?;
+    // RFC 7443's TURN ALPN label. Certificate and hostname verification retain
+    // the same maintained platform roots and hybrid provider as other clients.
+    let configuration = hybrid_client_config_for(b"stun.turn")?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let stream = guarded(Some(guard.as_ref()), TcpStream::connect((host, port))).await
+            .map_err(|_| Error::new("turn_tls_connect"))?;
+        stream.set_nodelay(true).map_err(|_| Error::new("turn_tls_socket"))?;
+        let stream = guarded(Some(guard.as_ref()), TlsConnector::from(configuration).connect(name, stream)).await
+            .map_err(|_| Error::new("turn_tls_handshake"))?;
+        under_guard(Some(guard.as_ref()), || admit(stream.get_ref().1, b"stun.turn"))
+            .map_err(|_| Error::new("turn_tls_authority"))?
+            .map_err(|_| Error::new("turn_tls_admission"))?;
+        Ok(HybridTlsStream {
+            inner: stream, guard: Some(guard), retired: false, expected_alpn: b"stun.turn",
+        })
+    }).await.map_err(|_| Error::new("turn_tls_deadline"))?
 }

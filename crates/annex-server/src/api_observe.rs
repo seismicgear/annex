@@ -1,325 +1,319 @@
-//! Public event and summary API handlers for the observability layer.
-//!
-//! Provides:
-//! - `GET /api/public/events` — paginated event retrieval with filtering
-//! - `GET /events/stream` — SSE real-time stream of observe events
-//! - `GET /api/public/server/summary` — server metadata and aggregate counts
-//! - `GET /api/public/federation/peers` — federation peer list with alignment
-//! - `GET /api/public/agents` — active agent list with alignment and capabilities
-
-use crate::AppState;
-use annex_observe::{query_events, EventDomain, EventFilter, PublicEvent};
+//! Public observe feeds carry independently rooted dual signatures over both
+//! retained event rows and fresh, request-bound pages.
+use crate::{device_authority, federation_authority, AppState};
+use annex_observe::{query_events_authorized, EventDomain, EventFilter, PublicEvent};
+use annex_pq::signatures::DualPublic;
+use anyhow::{bail, Context};
 use axum::{
     extract::{Extension, Query},
     http::StatusCode,
-    response::{
-        sse::{Event, KeepAlive},
-        IntoResponse, Response, Sse,
-    },
+    response::{sse::{Event, KeepAlive}, IntoResponse, Response, Sse},
     Json,
 };
 use futures_util::Stream;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, sync::Arc};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
+use sha2::{Digest, Sha256, Sha512};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
-/// Query parameters for `GET /api/public/events`.
+const OBSERVE_PURPOSE: &str = "annex-observe";
+const MAX_PAGE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 pub struct EventsQuery {
-    /// Filter by event domain (e.g., `IDENTITY`, `PRESENCE`).
     pub domain: Option<String>,
-    /// Filter by event type (e.g., `IDENTITY_REGISTERED`).
     pub event_type: Option<String>,
-    /// Filter by entity type (e.g., `identity`, `node`).
     pub entity_type: Option<String>,
-    /// Filter by entity ID.
     pub entity_id: Option<String>,
-    /// Return events that occurred at or after this ISO 8601 timestamp.
     pub since: Option<String>,
-    /// Maximum number of events to return (default: 100, max: 1000).
     pub limit: Option<i64>,
+    pub nonce: Option<String>,
 }
-
-/// Response wrapper for paginated event retrieval.
+#[derive(Debug, Serialize)]
+pub struct EventPageAuthority {
+    pub version: u8,
+    pub server_identity: String,
+    pub scope: serde_json::Value,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    /// Earlier rows remain legacy material; they are never silently promoted.
+    pub history_start_seq: Option<i64>,
+    pub next_from_seq: Option<i64>,
+    pub attestation: String,
+}
 #[derive(Debug, Serialize)]
 pub struct EventsResponse {
-    /// The matching events in chronological order.
+    #[serde(flatten)]
+    pub authority: EventPageAuthority,
     pub events: Vec<PublicEvent>,
-    /// The number of events returned.
     pub count: usize,
 }
-
-/// Handler for `GET /api/public/events`.
-///
-/// Returns paginated, filterable events from the public event log.
-/// This is an unauthenticated endpoint — the event log is public by design.
-pub async fn get_events_handler(
-    Extension(state): Extension<Arc<AppState>>,
-    Query(params): Query<EventsQuery>,
-) -> Result<Json<EventsResponse>, Response> {
-    let pool = state.pool.clone();
-    let server_id = state.server_id;
-
-    let domain = match &params.domain {
-        Some(d) => {
-            let parsed: EventDomain = d.parse().map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("invalid domain: {}. Expected one of: IDENTITY, PRESENCE, FEDERATION, AGENT, MODERATION", d)
-                    })),
-                )
-                    .into_response()
-            })?;
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-
-    let filter = EventFilter {
-        domain,
-        event_type: params.event_type,
-        entity_type: params.entity_type,
-        entity_id: params.entity_id,
-        since: params.since,
-        limit: Some(limit),
-    };
-
-    let events = tokio::task::spawn_blocking(move || {
-        let conn = pool.get().map_err(|e| e.to_string())?;
-        query_events(&conn, server_id, &filter).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| {
-        tracing::error!("task join error in events handler: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "internal server error" })),
-        )
-            .into_response()
-    })?
-    .map_err(|e| {
-        tracing::error!("database error in events handler: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "internal server error" })),
-        )
-            .into_response()
-    })?;
-
-    let count = events.len();
-    Ok(Json(EventsResponse { events, count }))
-}
-
-/// Query parameters for `GET /api/public/events/chain`.
 #[derive(Debug, Deserialize)]
 pub struct ChainQuery {
-    /// First sequence number to include (default: 1).
     pub from_seq: Option<i64>,
-    /// Maximum number of rows to return (default: 100, max: 1000).
     pub limit: Option<i64>,
+    pub nonce: Option<String>,
 }
-
-/// One exported row of the tamper-evident event chain. Unlike
-/// [`PublicEvent`], this includes the integrity columns so an auditor
-/// can verify the chain offline.
-#[derive(Debug, Serialize)]
-pub struct ChainRow {
-    pub seq: i64,
-    pub domain: String,
-    pub event_type: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub payload_json: String,
-    pub occurred_at: String,
-    /// `event_hash` of the previous row on this server, or `"GENESIS"`.
-    pub prev_hash: String,
-    /// Canonical SHA-256 over the row's fields (ADR-0013).
-    pub event_hash: String,
-    /// Hex Ed25519 signature over `annex-event-v1\n<event_hash>`, or
-    /// null for rows that predate signing / were chain-backfilled.
-    pub event_signature: Option<String>,
-}
-
-/// Response shape for `GET /api/public/events/chain`.
 #[derive(Debug, Serialize)]
 pub struct ChainResponse {
-    /// Hex-encoded Ed25519 verifying key the signatures verify under.
-    pub server_verifying_key: String,
-    /// Domain-separation prefix for the signing input
-    /// (`annex-event-v1`); the signed message is
-    /// `{signing_domain}\n{event_hash}`.
+    #[serde(flatten)]
+    pub authority: EventPageAuthority,
     pub signing_domain: String,
-    /// Rows in ascending `seq` order starting at `from_seq`.
-    pub rows: Vec<ChainRow>,
-    /// Number of rows returned.
+    pub rows: Vec<PublicEvent>,
     pub count: usize,
-    /// `from_seq` to pass for the next page, when more rows exist.
-    pub next_from_seq: Option<i64>,
 }
-
-/// Handler for `GET /api/public/events/chain`.
-///
-/// Exports the event log with its integrity columns (`prev_hash`,
-/// `event_hash`, `event_signature`) plus the server's verifying key so
-/// an external auditor can verify the hash chain and the per-event
-/// signatures offline (ADR-0013):
-///
-/// 1. Recompute each row's canonical hash and compare with
-///    `event_hash`; check `prev_hash` linkage from `"GENESIS"`.
-/// 2. Verify `event_signature` over `{signing_domain}\n{event_hash}`
-///    with `server_verifying_key`.
-///
-/// This is an unauthenticated endpoint — the event log is public by
-/// design, and the verifying key is already public via federation
-/// handshakes.
-pub async fn get_events_chain_handler(
-    Extension(state): Extension<Arc<AppState>>,
-    Query(params): Query<ChainQuery>,
-) -> Result<Json<ChainResponse>, Response> {
-    let pool = state.pool.clone();
-    let server_id = state.server_id;
-    let from_seq = params.from_seq.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-
-    let mut rows = tokio::task::spawn_blocking(move || -> Result<Vec<ChainRow>, String> {
-        let conn = pool.get().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, domain, event_type, entity_type, entity_id, \
-                        payload_json, occurred_at, prev_hash, event_hash, event_signature \
-                 FROM public_event_log \
-                 WHERE server_id = ?1 AND seq >= ?2 \
-                 ORDER BY seq ASC LIMIT ?3",
-            )
-            .map_err(|e| e.to_string())?;
-        // Fetch one extra row to detect whether another page exists.
-        let mapped = stmt
-            .query_map(params![server_id, from_seq, limit + 1], |row| {
-                Ok(ChainRow {
-                    seq: row.get(0)?,
-                    domain: row.get(1)?,
-                    event_type: row.get(2)?,
-                    entity_type: row.get(3)?,
-                    entity_id: row.get(4)?,
-                    payload_json: row.get(5)?,
-                    occurred_at: row.get(6)?,
-                    prev_hash: row.get(7)?,
-                    event_hash: row.get(8)?,
-                    event_signature: row.get(9)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| {
-        tracing::error!("task join error in events chain handler: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "internal server error" })),
-        )
-            .into_response()
-    })?
-    .map_err(|e| {
-        tracing::error!("database error in events chain handler: {}", e);
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "internal server error" })),
-        )
-            .into_response()
-    })?;
-
-    let next_from_seq = if rows.len() as i64 > limit {
-        rows.pop().map(|r| r.seq)
-    } else {
-        None
-    };
-    let count = rows.len();
-
-    Ok(Json(ChainResponse {
-        server_verifying_key: hex::encode(state.signing_key.verifying_key().as_bytes()),
-        signing_domain: annex_observe::EVENT_SIGNING_DOMAIN.to_string(),
-        rows,
-        count,
-        next_from_seq,
-    }))
-}
-
-/// Query parameters for `GET /events/stream`.
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {
-    /// Filter by event domain (e.g., `IDENTITY`, `PRESENCE`).
     pub domain: Option<String>,
+    pub nonce: Option<String>,
 }
 
-/// Handler for `GET /events/stream`.
-///
-/// Streams real-time observe events via SSE. Optionally filtered by domain.
-/// This is an unauthenticated endpoint — the event log is public by design.
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":message}))).into_response()
+}
+fn unavailable(error: impl std::fmt::Display) -> Response {
+    tracing::warn!("public event authority unavailable: {}", error);
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"Public event authority is unavailable."}))).into_response()
+}
+fn request_nonce(value: Option<String>) -> Result<String, Response> {
+    let value = value.ok_or_else(|| bad_request("A fresh 32-byte lowercase-hex nonce is required."))?;
+    device_authority::decode_hex(&value, 32).map_err(|_| bad_request("Invalid public-event nonce."))?;
+    Ok(value)
+}
+fn filter_text(value: &Option<String>, maximum: usize) -> Result<(), Response> {
+    if value.as_ref().is_some_and(|value| value.is_empty() || value.len() > maximum || value.chars().any(char::is_control)) {
+        return Err(bad_request("Public-event filter exceeds its bound."));
+    }
+    Ok(())
+}
+fn parse_domain(value: &Option<String>) -> Result<Option<EventDomain>, Response> {
+    value.as_ref().map(|value| value.parse().map_err(|_| bad_request("Invalid public-event domain."))).transpose()
+}
+fn history_start(conn: &rusqlite::Connection, server_id: i64) -> anyhow::Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MIN(seq) FROM public_event_log WHERE server_id = ?1 AND substr(event_signature, 1, 1) = '{'",
+        params![server_id], |row| row.get(0))?)
+}
+fn read_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<PublicEvent> {
+    Ok(PublicEvent {
+        id: row.get(0)?, server_id: row.get(1)?, domain: row.get(2)?,
+        event_type: row.get(3)?, entity_type: row.get(4)?, entity_id: row.get(5)?,
+        seq: row.get(6)?, payload_json: row.get(7)?, occurred_at: row.get(8)?,
+        prev_hash: row.get(9)?, event_hash: row.get(10)?, event_signature: row.get(11)?,
+    })
+}
+
+/// Historical signatures prove the immutable row's original issuance. Only this
+/// fresh, current-purpose page admission makes the exact retained rows public.
+/// Retired issuer keys cannot issue a page or authorize a live operation.
+fn retained_row(
+    lease: &device_authority::DeviceAuthorityLease<'_>,
+    server_id: i64,
+    event: &PublicEvent,
+) -> anyhow::Result<serde_json::Value> {
+    lease.require_purpose(OBSERVE_PURPOSE)?;
+    if event.server_id != server_id || event.id < 1 || event.id > 9_007_199_254_740_991 {
+        bail!("public event belongs to another server");
+    }
+    let bytes = annex_observe::event_authority_input(event)?;
+    let signature = event.event_signature.as_deref().context("legacy event is migration-only")?;
+    let token = federation_authority::parse_token(signature)?;
+    let checkpoint = lease.chain().checkpoints.iter()
+        .find(|checkpoint| checkpoint.trust_epoch == token.trust_epoch)
+        .context("original event issuer checkpoint is not retained")?;
+    if token.issuer != lease.server_identity() || token.tenant != lease.checkpoint().tenant
+        || token.audience != OBSERVE_PURPOSE || token.purpose != OBSERVE_PURPOSE
+        || token.key_id != checkpoint.issuer_key_id
+        || token.checkpoint_sha256 != device_authority::checkpoint_digest(checkpoint)
+        || !checkpoint.authorized_purposes.iter().any(|purpose| purpose == OBSERVE_PURPOSE)
+        || token.payload_bytes != bytes.len() || token.payload_sha512 != hex::encode(Sha512::digest(&bytes))
+        || lease.checkpoint().revoked_certificates.contains(&hex::encode(Sha256::digest(serde_json::to_vec(
+            &serde_json::json!(["annex-public-event-authority-id-v3", hex::encode(token.canonical()), token.signature_hex]))?))) {
+        bail!("retained event authority binding is invalid");
+    }
+    DualPublic::from_bytes(&device_authority::decode_hex(&checkpoint.issuer_public_hex, 2624)?)?
+        .verify(&token.canonical(), &device_authority::decode_hex(&token.signature_hex, 4691)?)?;
+    lease.check()?;
+    Ok(serde_json::json!([event.id, serde_json::from_slice::<serde_json::Value>(&bytes)?, signature]))
+}
+fn attest_page(
+    state: &AppState, scope: serde_json::Value, start: Option<i64>,
+    next: Option<i64>, events: &[PublicEvent],
+) -> anyhow::Result<EventPageAuthority> {
+    device_authority::current(state)?.with_current(|lease| {
+        lease.require_purpose(OBSERVE_PURPOSE)?;
+        let rows = events.iter().map(|event| retained_row(lease, state.server_id, event))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let issued_at = device_authority::now()?;
+        let expires_at = issued_at.saturating_add(30).min(lease.checkpoint().expires_at);
+        let server_identity = lease.server_identity().to_owned();
+        let bytes = serde_json::to_vec(&serde_json::json!([
+            "annex-public-event-page-v3", 3, server_identity, scope, issued_at, expires_at, start, next, rows
+        ]))?;
+        if bytes.len() > MAX_PAGE_BYTES + 64 * 1024 || expires_at <= issued_at {
+            bail!("public event page exceeds its authority bound");
+        }
+        let attestation = federation_authority::sign(state, OBSERVE_PURPOSE, &bytes)?;
+        lease.check()?;
+        Ok(EventPageAuthority { version: 3, server_identity, scope, issued_at, expires_at,
+            history_start_seq: start, next_from_seq: next, attestation })
+    })
+}
+
+pub async fn get_events_handler(
+    Extension(state): Extension<Arc<AppState>>, Query(query): Query<EventsQuery>,
+) -> Result<Json<EventsResponse>, Response> {
+    let nonce = request_nonce(query.nonce)?;
+    let domain = parse_domain(&query.domain)?;
+    filter_text(&query.event_type, 128)?; filter_text(&query.entity_type, 128)?;
+    filter_text(&query.entity_id, 4096)?; filter_text(&query.since, 64)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let scope = serde_json::json!(["events", query.domain, query.event_type, query.entity_type,
+        query.entity_id, query.since, limit, nonce]);
+    let filter = EventFilter { domain, event_type: query.event_type, entity_type: query.entity_type,
+        entity_id: query.entity_id, since: query.since, limit: Some(limit) };
+    let value = tokio::task::spawn_blocking(move || -> anyhow::Result<EventsResponse> {
+        let conn = state.pool.get_timeout(Duration::from_secs(2))?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let events = query_events_authorized(&tx, state.server_id, &filter)?;
+        let start = history_start(&tx, state.server_id)?;
+        let authority = attest_page(&state, scope, start, None, &events)?;
+        tx.commit()?;
+        Ok(EventsResponse { count: events.len(), events, authority })
+    }).await.map_err(unavailable)?.map_err(unavailable)?;
+    Ok(Json(value))
+}
+
+pub async fn get_events_chain_handler(
+    Extension(state): Extension<Arc<AppState>>, Query(query): Query<ChainQuery>,
+) -> Result<Json<ChainResponse>, Response> {
+    let nonce = request_nonce(query.nonce)?;
+    let from = query.from_seq.unwrap_or(1);
+    if !(1..=9_007_199_254_740_991).contains(&from) { return Err(bad_request("Invalid event-chain cursor.")); }
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let scope = serde_json::json!(["chain", from, limit, nonce]);
+    let value = tokio::task::spawn_blocking(move || -> anyhow::Result<ChainResponse> {
+        let conn = state.pool.get_timeout(Duration::from_secs(2))?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let start = history_start(&tx, state.server_id)?;
+        let (rows, next) = {
+            let mut statement = tx.prepare(
+                "SELECT id, server_id, domain, event_type, entity_type, entity_id, seq,
+                        payload_json, occurred_at, prev_hash, event_hash, event_signature
+                 FROM public_event_log WHERE server_id = ?1 AND seq >= ?2 AND seq >= ?3
+                 ORDER BY seq ASC LIMIT ?4")?;
+            let mapped = statement.query_map(params![state.server_id, from,
+                start.unwrap_or(9_007_199_254_740_991), limit + 1], read_event)?;
+            let mut rows: Vec<PublicEvent> = Vec::new();
+            let mut bytes = 0usize;
+            let mut next = None;
+            for row in mapped {
+                let event = row?;
+                let size = serde_json::to_vec(&event)?.len();
+                if size > 2 * 1024 * 1024 { bail!("event exceeds its storage bound"); }
+                if rows.len() as i64 == limit || bytes + size > MAX_PAGE_BYTES {
+                    next = Some(event.seq); break;
+                }
+                if rows.last().is_some_and(|prior| event.seq != prior.seq + 1 || event.prev_hash != prior.event_hash) {
+                    bail!("event-chain page has a missing or modified predecessor");
+                }
+                bytes += size; rows.push(event);
+            }
+            (rows, next)
+        };
+        let authority = attest_page(&state, scope, start, next, &rows)?;
+        tx.commit()?;
+        Ok(ChainResponse { authority, signing_domain: annex_observe::EVENT_AUTHORITY_DOMAIN.into(),
+            count: rows.len(), rows })
+    }).await.map_err(unavailable)?.map_err(unavailable)?;
+    Ok(Json(value))
+}
+
+async fn committed_stream_page(
+    state: Arc<AppState>, hint: Option<PublicEvent>, scope: serde_json::Value,
+) -> anyhow::Result<Option<EventsResponse>> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Option<EventsResponse>> {
+        let conn = state.pool.get_timeout(Duration::from_secs(2))?;
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let events = if let Some(hint) = hint {
+            let row = tx.query_row(
+                "SELECT id, server_id, domain, event_type, entity_type, entity_id, seq,
+                        payload_json, occurred_at, prev_hash, event_hash, event_signature
+                 FROM public_event_log WHERE server_id = ?1 AND id = ?2",
+                params![state.server_id, hint.id], read_event).optional()?;
+            let Some(event) = row else { return Ok(None); };
+            if event.seq != hint.seq || event.event_hash != hint.event_hash || event.event_signature != hint.event_signature {
+                return Ok(None);
+            }
+            vec![event]
+        } else { Vec::new() };
+        let authority = attest_page(&state, scope, history_start(&tx, state.server_id)?, None, &events)?;
+        tx.commit()?;
+        Ok(Some(EventsResponse { count: events.len(), events, authority }))
+    }).await?
+}
+
 pub async fn get_event_stream_handler(
-    Extension(state): Extension<Arc<AppState>>,
-    Query(params): Query<StreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let domain_filter: Option<EventDomain> =
-        params.domain.as_deref().and_then(|d| match d.parse() {
-            Ok(domain) => Some(domain),
-            Err(_) => {
-                tracing::warn!(
-                    domain = %d,
-                    "ignoring unrecognized domain filter on SSE stream; \
-                     expected one of: IDENTITY, PRESENCE, FEDERATION, AGENT, MODERATION"
-                );
-                None
-            }
-        });
-
-    let rx = state.observe_tx.subscribe();
-    let stream = BroadcastStream::new(rx);
-
-    let mapped_stream = stream.filter_map(move |result| match result {
-        Ok(event) => {
-            // Apply domain filter if specified
-            if let Some(ref filter_domain) = domain_filter {
-                if event.domain != filter_domain.as_str() {
-                    return None;
+    Extension(state): Extension<Arc<AppState>>, Query(query): Query<StreamQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let nonce = request_nonce(query.nonce)?;
+    let domain = parse_domain(&query.domain)?.map(|domain| domain.as_str().to_owned());
+    let initial_state = state.clone();
+    tokio::task::spawn_blocking(move || device_authority::current(&initial_state)?
+        .with_current(|lease| lease.require_purpose(OBSERVE_PURPOSE)))
+        .await.map_err(unavailable)?.map_err(unavailable)?;
+    let receiver = state.observe_tx.subscribe();
+    let stream = futures_util::stream::unfold(
+        (receiver, state, domain, nonce, false),
+        |(mut receiver, state, domain, nonce, closed)| async move {
+            if closed { return None; }
+            loop {
+                let result = receiver.recv().await;
+                let (hint, missed) = match result {
+                    Ok(event) => {
+                        if domain.as_ref().is_some_and(|domain| *domain != event.domain) { continue; }
+                        (Some(event), 0u64)
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => (None, count),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                };
+                let scope = serde_json::json!(["stream", domain, nonce, missed]);
+                let mut page = None;
+                let mut failure = None;
+                // Hints can arrive before a caller's guarded COMMIT. Read a new
+                // committed snapshot each time; a rollback never becomes data.
+                for attempt in 0..5u32 {
+                    match committed_stream_page(state.clone(), hint.clone(), scope.clone()).await {
+                        Ok(Some(value)) => { page = Some(value); break; }
+                        Ok(None) => tokio::time::sleep(Duration::from_millis(10u64 << attempt)).await,
+                        Err(error) => { failure = Some(error); break; }
+                    }
                 }
-            }
-
-            match serde_json::to_string(&event) {
-                Ok(data) => Some(Ok(Event::default().data(data))),
-                Err(e) => {
-                    tracing::error!("failed to serialize observe event: {}", e);
-                    None
+                if page.is_none() && failure.is_none() {
+                    match committed_stream_page(state.clone(), None,
+                        serde_json::json!(["stream", domain, nonce, 1])).await {
+                        Ok(value) => page = value,
+                        Err(error) => failure = Some(error),
+                    }
                 }
+                let event = if let Some(page) = page {
+                    match serde_json::to_string(&page) {
+                        Ok(data) => Event::default().event(if page.events.is_empty() { "lagged" } else { "message" }).data(data),
+                        Err(error) => {
+                            failure = Some(error.into());
+                            Event::default().event("authority-unavailable").data("{\"error\":\"Public event authority is unavailable.\"}")
+                        }
+                    }
+                } else {
+                    Event::default().event("authority-unavailable").data("{\"error\":\"Public event authority is unavailable.\"}")
+                };
+                let closed = failure.is_some();
+                if let Some(error) = failure { tracing::warn!("observe stream ended: {}", error); }
+                return Some((Ok(event), (receiver, state, domain, nonce, closed)));
             }
-        }
-        Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(count)) => {
-            tracing::warn!(
-                missed_events = count,
-                "observe SSE stream lagged; {} events were dropped for this subscriber",
-                count
-            );
-            // Send a sentinel event so the client knows it missed events
-            // and can take corrective action (e.g., re-fetch from cursor).
-            let sentinel = serde_json::json!({
-                "type": "lagged",
-                "missed_events": count
-            });
-            match serde_json::to_string(&sentinel) {
-                Ok(data) => Some(Ok(Event::default().event("lagged").data(data))),
-                Err(_) => None,
-            }
-        }
-    });
-
-    Sse::new(mapped_stream).keep_alive(KeepAlive::default())
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 // ── Server Summary ──────────────────────────────────────────────────

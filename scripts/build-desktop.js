@@ -17,33 +17,24 @@
 // assets/whisper directory and assets/models/ggml-base.en.bin, or set
 // ANNEX_STT_BINARY_PATH and ANNEX_STT_MODEL_PATH to stage existing local files.
 //
-// Profiles:
-//   dev (default)  — prepares the tracked pinned prover and client copies.
-//                    The verifier must match the independently shipped device
-//                    certificate trust anchor. Does not run the release-only
-//                    ceremony-chain and full asset gates.
-//
-//   production     — runs `node zk/scripts/verify-artifacts.js` against the
-//                    pinned manifest for EVERY enabled circuit (membership,
-//                    membership_v2, channel_eligibility, link_pseudonyms,
-//                    federation_attestation). NEVER generates new keys.
-//                    Hard-fails if any circuit's manifest is missing or its
-//                    artifacts don't match the pinned hash — so a release can't
-//                    bundle unverified v2/capability keys for the default
-//                    identity path. Use for bundle / release builds.
-//
-// See docs/refactor/zk-merkle-production.md.
+// Mutable assets, frontend dependencies and generated providers are staged outside
+// the independently admitted source tree.
 
-const { execSync, execFileSync } = require("child_process");
+const { execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
 const isWindows = process.platform === "win32";
 
-const ROOT_DIR = execSync("git rev-parse --show-toplevel", { encoding: "utf-8" }).trim();
-const CLIENT_DIR = path.join(ROOT_DIR, "client");
+async function main() {
+const { buildEnvironment, buildPaths, admitBuildSource } = await import('./native-build-environment.mjs');
+const ROOT_DIR = path.resolve(process.env.ANNEX_ADMITTED_SOURCE_ROOT || path.join(__dirname, '..'));
+const environment = buildEnvironment(ROOT_DIR);
+Object.assign(process.env, environment);
+const selected = buildPaths(ROOT_DIR, environment);
+const admission = await admitBuildSource(ROOT_DIR, environment);
 
-const ASSETS_DIR = path.join(ROOT_DIR, "assets");
+const ASSETS_DIR = selected.desktopAssets;
 const PIPER_DIR = path.join(ASSETS_DIR, "piper");
 const VOICES_DIR = path.join(ASSETS_DIR, "voices");
 const PIPER_BIN = path.join(PIPER_DIR, isWindows ? "piper.exe" : "piper");
@@ -61,10 +52,6 @@ if (PROFILE !== "dev" && PROFILE !== "production" && PROFILE !== "release") {
 }
 const IS_PRODUCTION = PROFILE === "production" || PROFILE === "release";
 
-function run(cmd, cwd) {
-  console.log(`[build-desktop]   $ ${cmd}`);
-  execSync(cmd, { cwd, stdio: "inherit" });
-}
 
 function log(msg) {
   console.log(`[build-desktop] ${msg}`);
@@ -148,7 +135,7 @@ if (process.platform === "darwin") {
 if (isWindows) {
   log("Verifying the pinned WebView2 installer prerequisite probe...");
   execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-    path.join(ROOT_DIR, "scripts", "prepare-webview2-probe.ps1"), "-VerifyOnly"],
+    path.join(ROOT_DIR, "scripts", "prepare-webview2-probe.ps1"), "-AssetsDir", ASSETS_DIR, "-VerifyOnly"],
   { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
 }
 
@@ -157,11 +144,11 @@ if (isWindows) {
 // Verification never downloads, replaces runtime files, or weakens ZK gates.
 if (IS_PRODUCTION) {
   log("Verifying pinned desktop speech and embedding resources...");
-  run("node scripts/prepare-desktop-assets.mjs --verify", ROOT_DIR);
+  execFileSync(process.execPath, [path.join(ROOT_DIR, "scripts/prepare-desktop-assets.mjs"), "--assets-dir", ASSETS_DIR, "--verify"], { cwd: ROOT_DIR, stdio: "inherit" });
   if (isWindows) {
     log("Verifying authenticated app-local Windows C++ runtime resources...");
     execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-      path.join(ROOT_DIR, "scripts", "prepare-windows-runtime.ps1"), "-VerifyOnly"],
+      path.join(ROOT_DIR, "scripts", "prepare-windows-runtime.ps1"), "-AssetsDir", ASSETS_DIR, "-VerifyOnly"],
     { cwd: ROOT_DIR, stdio: "inherit", windowsHide: true });
   }
 }
@@ -182,17 +169,7 @@ if (process.env.SKIP_PIPER === "1") {
   log("Piper binary and voice model already exist — skipping setup");
 } else {
   log("Setting up Piper TTS...");
-  if (isWindows) {
-    run(
-      `powershell -ExecutionPolicy Bypass -File "${path.join(ROOT_DIR, "scripts", "setup-piper.ps1")}"`,
-      ROOT_DIR
-    );
-  } else {
-    run(
-      `bash "${path.join(ROOT_DIR, "scripts", "setup-piper.sh")}"`,
-      ROOT_DIR
-    );
-  }
+  execFileSync(process.execPath, [path.join(ROOT_DIR, "scripts/prepare-desktop-assets.mjs"), "--assets-dir", ASSETS_DIR], { cwd: ROOT_DIR, stdio: "inherit" });
   // Verify the setup actually produced the expected files
   if (!fs.existsSync(PIPER_BIN)) {
     console.error(
@@ -215,45 +192,11 @@ ensureWhisperAssets();
 
 // ── Step 5: Build the client ──
 
-log("Building client...");
-
-if (!fs.existsSync(path.join(CLIENT_DIR, "node_modules"))) {
-  log("  Installing client dependencies...");
-  run("npm ci", CLIENT_DIR);
+log("Building the client in the external output directory...");
+const { buildClient } = await import('./build-client.mjs');
+await buildClient(ROOT_DIR, environment);
+const current = await admitBuildSource(ROOT_DIR, environment);
+if (current.manifestSha256 !== admission.manifestSha256) fatal("The admitted source changed during packaging.");
+log("Client and desktop resources are ready.");
 }
-
-run("npm run build", CLIENT_DIR);
-log("Client build complete.");
-
-// Copy client dist into the Tauri project directory.
-//
-// Tauri on Windows uses \\?\ extended-length paths which don't follow NTFS
-// reparse points (junctions/symlinks). Copying the dist here ensures Tauri
-// finds it at ./dist without traversing any junctions. We also use plain
-// path.join (no shell quoting) and fs.* primitives throughout so paths with
-// spaces — e.g. `C:\Users\My Name\…` — round-trip correctly.
-const CLIENT_DIST = path.join(CLIENT_DIR, "dist");
-const TAURI_DIST = path.join(ROOT_DIR, "crates", "annex-desktop", "dist");
-
-if (!fs.existsSync(path.join(CLIENT_DIST, "index.html"))) {
-  fatal(`client dist not found at ${CLIENT_DIST} — vite build did not produce index.html`);
-}
-
-// Replace the Tauri dist atomically-ish: remove the old tree, then copy.
-// rmSync({force:true}) so a partial copy from a previous interrupted run
-// can't leave us deadlocked. maxRetries handles transient AV/indexer
-// locks on Windows that briefly hold files open after the build finishes.
-if (fs.existsSync(TAURI_DIST)) {
-  fs.rmSync(TAURI_DIST, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-}
-fs.cpSync(CLIENT_DIST, TAURI_DIST, { recursive: true });
-
-// Verify the copy actually produced the entrypoint Tauri will load.
-if (!fs.existsSync(path.join(TAURI_DIST, "index.html"))) {
-  fatal(
-    `failed to copy client dist into ${TAURI_DIST} — index.html is missing after cpSync`
-  );
-}
-log(`Copied client dist to ${TAURI_DIST}.`);
-
-log("All done.");
+main().catch(() => { console.error("[build-desktop] Source or packaging admission failed."); process.exitCode = 1; });

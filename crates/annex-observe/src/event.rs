@@ -273,4 +273,12 @@ pub struct PublicEvent {
     pub payload_json: String,
     /// ISO 8601 timestamp of when the event occurred.
     pub occurred_at: String,
+    /// Retained chain fields. Missing fields belong only to explicit historical migration.
+    #[serde(default)]
+    pub prev_hash: String,
+    #[serde(default)]
+    pub event_hash: String,
+    /// Current native authority token, resolved against an independent root store.
+    #[serde(default)]
+    pub event_signature: Option<String>,
 }

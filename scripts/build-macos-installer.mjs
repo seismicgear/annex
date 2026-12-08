@@ -8,8 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildPaths, buildEnvironment, admitBuildSource } from './native-build-environment.mjs';
+import { prepareRuntimeCrypto } from './prepare-runtime-crypto.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const selected = buildPaths(root);
+const admission = await admitBuildSource(root);
 if (process.platform !== 'darwin') throw Error('The bundled installer must be built on macOS');
 const target = process.env.TAURI_ENV_TARGET_TRIPLE ||
   (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin');
@@ -23,17 +27,18 @@ if (process.env.ANNEX_BUILD_PROFILE === 'production' &&
 }
 // Neither the compiler nor a service binary ever receives the private updater
 // signing key. The release CLI still receives it in its own parent process.
-const compilerEnv = { ...process.env };
+const compilerEnv = buildEnvironment(root);
 delete compilerEnv.TAURI_SIGNING_PRIVATE_KEY;
 delete compilerEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+const provider = await prepareRuntimeCrypto({ environment: { ...compilerEnv, ANNEX_RUNTIME_TARGET: target }, allowBootstrap: true, offline: true });
 execFileSync('cargo', ['build', '--locked', '--release', '--target', target,
-  '-p', 'annex-macos-updater'], { cwd: root, stdio: 'inherit', env: compilerEnv });
+  '-p', 'annex-macos-updater'], { cwd: root, stdio: 'inherit', env: provider.env });
 
-const destination = path.join(root, 'assets/macos-installer/com.annex.desktop.installer.xpc');
+const destination = path.join(selected.desktopAssets, 'macos-installer/com.annex.desktop.installer.xpc');
 const contents = path.join(destination, 'Contents');
 fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
 fs.copyFileSync(path.join(root, 'crates/annex-macos-updater/Info.plist'), path.join(contents, 'Info.plist'));
-fs.copyFileSync(path.join(root, 'target', target, 'release/annex-macos-updater'),
+fs.copyFileSync(path.join(selected.cargoTarget, target, 'release/annex-macos-updater'),
   path.join(contents, 'MacOS/annex-macos-updater'));
 fs.chmodSync(path.join(contents, 'MacOS/annex-macos-updater'), 0o755);
 
@@ -78,4 +83,5 @@ try {
   if (created) security(['delete-keychain', keychain]);
   if (scratch) fs.rmSync(scratch, { recursive: true });
 }
+if ((await admitBuildSource(root)).manifestSha256 !== admission.manifestSha256) throw Error('The admitted installer source changed');
 console.log(`Built sealed macOS installation service (${target}, ${signed ? 'Developer ID' : 'ad-hoc'}).`);

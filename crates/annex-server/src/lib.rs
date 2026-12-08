@@ -76,52 +76,33 @@ pub use state::AppState;
 
 use tokio::sync::broadcast;
 
-/// Emits an observe event to the database and broadcasts it to the SSE stream.
-///
-/// This is a convenience wrapper that calls
-/// [`annex_observe::emit_event_signed`] — every production event row
-/// carries an Ed25519 signature from the server's signing key
-/// (ADR-0013) — and, on success, sends the resulting
-/// [`annex_observe::PublicEvent`] through the broadcast channel.
-/// Failures are logged as warnings but never block the caller.
+/// Persist an event using the independently enrolled dual-signature issuer.
+/// The caller retains its transaction authority guard through COMMIT; autocommit
+/// callers are committed inside emit_event_authorized. Broadcasts are hints only.
 pub fn emit_and_broadcast(
     conn: &rusqlite::Connection,
     server_id: i64,
     entity_id: &str,
     payload: &annex_observe::EventPayload,
     observe_tx: &broadcast::Sender<annex_observe::PublicEvent>,
-    signing_key: &ed25519_dalek::SigningKey,
-) {
-    let domain = payload.domain();
-    match annex_observe::emit_event_signed(
-        conn,
-        server_id,
-        domain,
-        payload.event_type(),
-        payload.entity_type(),
-        entity_id,
-        payload,
-        signing_key,
-    ) {
-        Ok(event) => {
-            if let Err(e) = observe_tx.send(event) {
-                tracing::warn!(
-                    domain = domain.as_str(),
-                    event_type = payload.event_type(),
-                    "observe broadcast channel send failed (no receivers or lagged): {}",
-                    e
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                domain = domain.as_str(),
-                event_type = payload.event_type(),
-                "failed to emit observe event: {}",
-                e
-            );
-        }
-    }
+    authority_state: &AppState,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(server_id == authority_state.server_id, "observe event belongs to another server");
+    let authority = device_authority::current(authority_state)?;
+    let event = authority.with_current(|lease| {
+        lease.require_purpose("annex-observe")?;
+        let event = annex_observe::emit_event_authorized(
+            conn, server_id, payload.domain(), payload.event_type(), payload.entity_type(), entity_id, payload,
+            &|bytes| federation_authority::sign(authority_state, "annex-observe", bytes)
+                .map_err(|error| annex_observe::ObserveError::Authority(error.to_string())),
+        )?;
+        lease.check()?;
+        Ok(event)
+    })?;
+    // A broadcast is only a wake-up hint. Readers fetch the committed row and
+    // verify its original dual signature under the independently retained issuer.
+    let _ = observe_tx.send(event);
+    Ok(())
 }
 
 /// Parses a transfer scope string from the database into a [`VrpTransferScope`].

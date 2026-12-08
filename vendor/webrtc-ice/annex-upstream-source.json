@@ -1,0 +1,310 @@
+{
+  "schema": "annex-upstream-source-v1",
+  "repository": "webrtc-rs/webrtc",
+  "commit": "8a074005f5833539c54e991fb69fc2963046dbbb",
+  "package": "webrtc-ice",
+  "version": "0.11.0",
+  "directory": "ice",
+  "source_intake": "Each of the 57 source/example/license files was read from this immutable upstream commit, uploaded as a Git blob to seismicgear/annex, and its returned blob ID compared with the upstream blob ID. No registry archive equivalence is claimed.",
+  "files": [
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_config.rs",
+      "upstream_path": "ice/src/agent/agent_config.rs",
+      "upstream_blob_sha": "9c1c6cd4dc8b592cddcc5a175536a40722fdddec"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_gather.rs",
+      "upstream_path": "ice/src/agent/agent_gather.rs",
+      "upstream_blob_sha": "311d1cf14e587019f19a788dd72a0c49ef942188"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_gather_test.rs",
+      "upstream_path": "ice/src/agent/agent_gather_test.rs",
+      "upstream_blob_sha": "ed90f097a5ba33dd907346180f811c5b77a90307"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_internal.rs",
+      "upstream_path": "ice/src/agent/agent_internal.rs",
+      "upstream_blob_sha": "850de5101ba3739f7a56cf8d6bc1635481e585f3"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_selector.rs",
+      "upstream_path": "ice/src/agent/agent_selector.rs",
+      "upstream_blob_sha": "b7e05fc401e7d33d6bbfb3aac6acd14bfd97c21f"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_stats.rs",
+      "upstream_path": "ice/src/agent/agent_stats.rs",
+      "upstream_blob_sha": "27ad3cc31d2de269ca91a8fc7362da1324fd03c9"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_test.rs",
+      "upstream_path": "ice/src/agent/agent_test.rs",
+      "upstream_blob_sha": "339b741455806ceb225cf60c4740a453317214a9"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_transport.rs",
+      "upstream_path": "ice/src/agent/agent_transport.rs",
+      "upstream_blob_sha": "6b213554d846708c1fc27b82202ffd5728b5e53b"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_transport_test.rs",
+      "upstream_path": "ice/src/agent/agent_transport_test.rs",
+      "upstream_blob_sha": "8d4a8016fc11cd2320d0845c2a989a70b29d59c3"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/agent_vnet_test.rs",
+      "upstream_path": "ice/src/agent/agent_vnet_test.rs",
+      "upstream_blob_sha": "5974a63e04fe9e539cd8d5186ccdc81aeb845c46"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/agent/mod.rs",
+      "upstream_path": "ice/src/agent/mod.rs",
+      "upstream_blob_sha": "389b861c9db072ababbcce9eb19ea3cb279aff71"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_base.rs",
+      "upstream_path": "ice/src/candidate/candidate_base.rs",
+      "upstream_blob_sha": "2703c6efceb09f96480ab1b2d28cadb60d036ff7"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_host.rs",
+      "upstream_path": "ice/src/candidate/candidate_host.rs",
+      "upstream_blob_sha": "6cc2441ba4948886f2bd1d4d5cfa1ff78413b022"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_pair_test.rs",
+      "upstream_path": "ice/src/candidate/candidate_pair_test.rs",
+      "upstream_blob_sha": "7b2765a82b5bd2aee2d2ac548442d98ee2975930"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_peer_reflexive.rs",
+      "upstream_path": "ice/src/candidate/candidate_peer_reflexive.rs",
+      "upstream_blob_sha": "dbb0b7d277c732a306fb391acd3721d5ced33629"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_relay.rs",
+      "upstream_path": "ice/src/candidate/candidate_relay.rs",
+      "upstream_blob_sha": "5a454841245f91ec355dccefc767273c4ca9ddae"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_relay_test.rs",
+      "upstream_path": "ice/src/candidate/candidate_relay_test.rs",
+      "upstream_blob_sha": "c1fd4bfd062c57abff9f026004a8a4f4ff4c6f78"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_server_reflexive.rs",
+      "upstream_path": "ice/src/candidate/candidate_server_reflexive.rs",
+      "upstream_blob_sha": "c8e9133bba383f65a3a830dbcd717e975a2a587d"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_server_reflexive_test.rs",
+      "upstream_path": "ice/src/candidate/candidate_server_reflexive_test.rs",
+      "upstream_blob_sha": "ca40de1a7e2d9b6a2a024430b35a5b2eda37f3d2"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/candidate_test.rs",
+      "upstream_path": "ice/src/candidate/candidate_test.rs",
+      "upstream_blob_sha": "b9f2928c7e0e3d0cc7a04afee0f89362a22e8e0d"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/candidate/mod.rs",
+      "upstream_path": "ice/src/candidate/mod.rs",
+      "upstream_blob_sha": "d764d44c766a0f129e34bda280127ed92ff919db"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/control/control_test.rs",
+      "upstream_path": "ice/src/control/control_test.rs",
+      "upstream_blob_sha": "480c045554b331824b2a2ecc56e8522b123a082e"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/control/mod.rs",
+      "upstream_path": "ice/src/control/mod.rs",
+      "upstream_blob_sha": "a79e170c30052f4c001c5d5a22eeed7c9c2a4f19"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/error.rs",
+      "upstream_path": "ice/src/error.rs",
+      "upstream_blob_sha": "a3f6ff84ea6e72803658e0643af858faf43950fb"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/external_ip_mapper/external_ip_mapper_test.rs",
+      "upstream_path": "ice/src/external_ip_mapper/external_ip_mapper_test.rs",
+      "upstream_blob_sha": "d9f9e5d60f5efaba8e2b9d5281a61632d8f0b76d"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/external_ip_mapper/mod.rs",
+      "upstream_path": "ice/src/external_ip_mapper/mod.rs",
+      "upstream_blob_sha": "0d968b83ffbc01a00fa1f19f96735116d4f0e70e"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/lib.rs",
+      "upstream_path": "ice/src/lib.rs",
+      "upstream_blob_sha": "b2e0af1a2e435eb8a6ec6995cd24ce01154cb369"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/mdns/mdns_test.rs",
+      "upstream_path": "ice/src/mdns/mdns_test.rs",
+      "upstream_blob_sha": "604010390ad04e0c3ed71434259daf68578d0fd7"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/mdns/mod.rs",
+      "upstream_path": "ice/src/mdns/mod.rs",
+      "upstream_blob_sha": "981d58fb42f06ee900a2d7dfd785757528cb0fe5"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/network_type/mod.rs",
+      "upstream_path": "ice/src/network_type/mod.rs",
+      "upstream_blob_sha": "fcd50f9a276210d986e1ed2c2d06cc291da707ff"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/network_type/network_type_test.rs",
+      "upstream_path": "ice/src/network_type/network_type_test.rs",
+      "upstream_blob_sha": "fa2a91daa7977e96cfa79fe3012c961faf88a343"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/priority/mod.rs",
+      "upstream_path": "ice/src/priority/mod.rs",
+      "upstream_blob_sha": "8a00c81e995092c7e5da3aa9077a457a64ba5d9a"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/priority/priority_test.rs",
+      "upstream_path": "ice/src/priority/priority_test.rs",
+      "upstream_blob_sha": "231ca7c43ff1033f47048cdc1d1d44f4e9648df1"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/rand/mod.rs",
+      "upstream_path": "ice/src/rand/mod.rs",
+      "upstream_blob_sha": "db041ef0b63102b0bd8c988aba361e43689e05bc"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/rand/rand_test.rs",
+      "upstream_path": "ice/src/rand/rand_test.rs",
+      "upstream_blob_sha": "bf2fdcaa19ffc6b46605f21fc39d0fb0b44308c1"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/state/mod.rs",
+      "upstream_path": "ice/src/state/mod.rs",
+      "upstream_blob_sha": "bf21877c9ea31fb5ba8eda931d2f5e4ca7f7a680"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/state/state_test.rs",
+      "upstream_path": "ice/src/state/state_test.rs",
+      "upstream_blob_sha": "9e9382039e9d549422574c07710ab2d59f8c1ed9"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/stats/mod.rs",
+      "upstream_path": "ice/src/stats/mod.rs",
+      "upstream_blob_sha": "e3fc40676991d755b540305083c2f7a72ed51fa9"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/tcp_type/mod.rs",
+      "upstream_path": "ice/src/tcp_type/mod.rs",
+      "upstream_blob_sha": "11f7bdbcbfd5f11163a8e07d8f194378c810f451"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/tcp_type/tcp_type_test.rs",
+      "upstream_path": "ice/src/tcp_type/tcp_type_test.rs",
+      "upstream_blob_sha": "26a189e009a1f506edae4856bb405ae49a8766a1"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/udp_mux/mod.rs",
+      "upstream_path": "ice/src/udp_mux/mod.rs",
+      "upstream_blob_sha": "59560ca4337dac5606dd21dfac11fec657e07643"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/udp_mux/socket_addr_ext.rs",
+      "upstream_path": "ice/src/udp_mux/socket_addr_ext.rs",
+      "upstream_blob_sha": "7290b1b0081fd59c6fe11d40d191efd8be3bf123"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/udp_mux/udp_mux_conn.rs",
+      "upstream_path": "ice/src/udp_mux/udp_mux_conn.rs",
+      "upstream_blob_sha": "b97183abf0155db0ba68329f5f762bf399f361a1"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/udp_mux/udp_mux_test.rs",
+      "upstream_path": "ice/src/udp_mux/udp_mux_test.rs",
+      "upstream_blob_sha": "10e7701b73487f9d96ce17334aa0f05ef220dcee"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/udp_network.rs",
+      "upstream_path": "ice/src/udp_network.rs",
+      "upstream_blob_sha": "e2077bdf780df50d3d2900e99b09ff26e75a41cd"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/url/mod.rs",
+      "upstream_path": "ice/src/url/mod.rs",
+      "upstream_blob_sha": "d55fd48f1c35d80832f8680191a55ed4baae736d"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/url/url_test.rs",
+      "upstream_path": "ice/src/url/url_test.rs",
+      "upstream_blob_sha": "acbf7278951a599eaec326bb8d120c2c658a3c3c"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/use_candidate/mod.rs",
+      "upstream_path": "ice/src/use_candidate/mod.rs",
+      "upstream_blob_sha": "8bb0d47caac2f0d58d799f9d34c4fe653deb18ec"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/use_candidate/use_candidate_test.rs",
+      "upstream_path": "ice/src/use_candidate/use_candidate_test.rs",
+      "upstream_blob_sha": "671a7544c5e7b03c7f7ba7917ad0e47331bbd83a"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/util/mod.rs",
+      "upstream_path": "ice/src/util/mod.rs",
+      "upstream_blob_sha": "a44cb09f2f1bb341578223e32ee34718d1169f48"
+    },
+    {
+      "path": "vendor/webrtc-ice/src/util/util_test.rs",
+      "upstream_path": "ice/src/util/util_test.rs",
+      "upstream_blob_sha": "ab0faf94f682f7279f0ffa369f097f65378ebcdc"
+    },
+    {
+      "path": "vendor/webrtc-ice/examples/ping_pong.rs",
+      "upstream_path": "ice/examples/ping_pong.rs",
+      "upstream_blob_sha": "9620383b169486e750b2580ac57ce4f41646385f"
+    },
+    {
+      "path": "vendor/webrtc-ice/CHANGELOG.md",
+      "upstream_path": "ice/CHANGELOG.md",
+      "upstream_blob_sha": "d42dfb896a61825773e28a6d1dd7ab93c63531cd"
+    },
+    {
+      "path": "vendor/webrtc-ice/Cargo.toml",
+      "upstream_path": "ice/Cargo.toml",
+      "upstream_blob_sha": "056b187bb16626eeab59b289061f06ddd7bc2e89"
+    },
+    {
+      "path": "vendor/webrtc-ice/LICENSE-APACHE",
+      "upstream_path": "ice/LICENSE-APACHE",
+      "upstream_blob_sha": "16fe87b06e802f094b3fbb0894b137bca2b16ef1"
+    },
+    {
+      "path": "vendor/webrtc-ice/LICENSE-MIT",
+      "upstream_path": "ice/LICENSE-MIT",
+      "upstream_blob_sha": "e11d93befe8321ba69c2c96f7aa501c07ade27de"
+    },
+    {
+      "path": "vendor/webrtc-ice/README.md",
+      "upstream_path": "ice/README.md",
+      "upstream_blob_sha": "73786a11bc1340fdd9837aa192d01dc234db7f5c"
+    }
+  ],
+  "modified_paths": [
+    "vendor/webrtc-ice/src/lib.rs",
+    "vendor/webrtc-ice/Cargo.toml",
+    "vendor/webrtc-ice/src/agent/agent_internal.rs",
+    "vendor/webrtc-ice/src/agent/mod.rs",
+    "vendor/webrtc-ice/src/url/mod.rs",
+    "vendor/webrtc-ice/src/agent/agent_gather.rs",
+    "vendor/webrtc-ice/src/turn_tls.rs"
+  ],
+  "preserved_licenses": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
+  "execution": "Source intake and editing only; no package build, compiler, test, socket or application execution."
+}

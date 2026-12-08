@@ -1576,6 +1576,17 @@ pub async fn notify_transfer_status(state: Arc<AppState>) -> Result<(), Transfer
 /// current-member request, never administrator impersonation.
 pub fn retry_transfer(conn: &Connection, server_id: i64, id: i64) -> Result<(), TransferError> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    retry_transfer_in_transaction(&tx, server_id, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The caller commits the retry and its signed administrative event together.
+pub(crate) fn retry_transfer_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    server_id: i64,
+    id: i64,
+) -> Result<(), TransferError> {
     let row:Option<(String,bool)>=tx.query_row("SELECT upload_id,cleanup_pending FROM federated_upload_transfers WHERE server_id=?1 AND id=?2 AND status='failed' AND EXISTS(SELECT 1 FROM message_uploads mu JOIN messages m ON m.server_id=mu.server_id AND m.message_id=mu.message_id WHERE mu.server_id=federated_upload_transfers.server_id AND mu.upload_id=federated_upload_transfers.upload_id AND mu.message_id=federated_upload_transfers.message_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')))",params![server_id,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((upload_id, reset_paths)) = row else {
         return Err(TransferError::Conflict(
@@ -1593,7 +1604,6 @@ pub fn retry_transfer(conn: &Connection, server_id: i64, id: i64) -> Result<(), 
         tx.execute("UPDATE federated_upload_transfers SET staging_path=?3,storage_path=?4 WHERE server_id=?1 AND id=?2",params![server_id,id,stage,storage])?;
         tx.execute("UPDATE uploads SET staging_path=?3,storage_path=?4,lifecycle='staging' WHERE server_id=?1 AND upload_id=?2 AND purpose='federated_chat'",params![server_id,upload_id,stage,storage])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
