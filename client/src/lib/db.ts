@@ -105,11 +105,15 @@ export async function cloneIdentityForServer(sourceId: string): Promise<StoredId
 
 /** Export an identity for backup (JSON string). */
 export function exportIdentity(identity: StoredIdentity): string {
-  return JSON.stringify(identity, null, 2);
+  return JSON.stringify({ sk: identity.sk, roleCode: identity.roleCode, nodeId: identity.nodeId,
+    commitmentHex: identity.commitmentHex, pseudonymId: identity.pseudonymId,
+    serverSlug: identity.serverSlug, createdAt: identity.createdAt });
 }
 
 /** Import an identity from a backup JSON string. */
-export async function importIdentity(json: string): Promise<StoredIdentity> {
+export async function importIdentity(json: string, purpose: 'legacy-migration' | 'array-wallet' | 'social-recovery'): Promise<StoredIdentity> {
+  if (!['legacy-migration', 'array-wallet', 'social-recovery'].includes(purpose) || json.length > 65536)
+    throw new Error('Plain identity records require an explicit migration or recovery operation');
   const parsed: StoredIdentity = JSON.parse(json);
   // Valid key material requires sk and roleCode. commitmentHex is required
   // for registered identities, but locally recovered-but-unregistered

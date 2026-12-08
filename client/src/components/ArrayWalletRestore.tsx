@@ -48,7 +48,7 @@ export function ArrayWalletRestore() {
       if (backup.format !== 'annex.identity.v1' || backup.managedBy !== 'array') throw new Error('This is not a usable Annex identity backup.');
       const identity = await verifiedArrayIdentity(backup.value);
       if (!alive.current || current !== generation.current) return;
-      await useIdentityStore.getState().importBackup(JSON.stringify(identity));
+      await useIdentityStore.getState().importBackup(JSON.stringify(identity), 'array-wallet');
     } catch (cause) {
       if (alive.current && current === generation.current) setError(arrayWalletMessage(cause, 'Could not restore the identity from Array. Your current identities have been kept.'));
     } finally { if (alive.current) setBusy(false); }

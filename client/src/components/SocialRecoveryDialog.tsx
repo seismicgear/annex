@@ -313,7 +313,7 @@ export function SocialRecoveryDialog({ onClose, initialMode = 'choose' }: Props)
         createdAt: new Date().toISOString(),
       });
 
-      await importBackup(backup);
+      await importBackup(backup, 'social-recovery');
       setImportSuccess(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to import recovered key');

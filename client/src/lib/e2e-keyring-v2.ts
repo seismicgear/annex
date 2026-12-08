@@ -1,5 +1,6 @@
 /** Worker-owned hybrid device custody; legacy stores remain separate and unchanged. */
 import { openDB, type IDBPDatabase } from 'idb';
+import { E2E_CUSTODY_VERSION, E2E_CUSTODY_STORES } from './e2e-custody-schema';
 import { E2eError, generateDeviceSecret } from './e2e';
 import { generateMlDsaSigningKey, mlDsaPublicKey, xwingKeyPair, ML_DSA87_PUBLIC_BYTES, ML_DSA87_SECRET_BYTES } from './post-quantum';
 import { channelKeyId, deviceIdForPublicKey, requireSafeInteger } from './e2e-v2';
@@ -9,8 +10,6 @@ import { certificateDigest, parseDeviceCertificate, type DeviceCertificate } fro
 import { toHex } from './e2e';
 import { assertManifestCurrent, requireManifestMigrationPin, checkManifestPin, type ManifestPin, type VerifiedManifest } from './e2e-manifest';
 
-const LEGACY_DEVICES = 'device_secrets';
-const LEGACY_CHANNELS = 'channel_keys';
 const DEVICES = 'device_keys_v3';
 const ACTIVE_DEVICES = 'active_devices_v3';
 const KEYS = 'channel_keyring_v3';
@@ -23,9 +22,9 @@ let database: Promise<IDBPDatabase> | null = null;
 
 function getDatabase(): Promise<IDBPDatabase> {
   if (!database) {
-    database = openDB('annex-e2e', 6, {
+    database = openDB('annex-e2e', E2E_CUSTODY_VERSION, {
       upgrade(db) {
-        for (const store of [LEGACY_DEVICES, LEGACY_CHANNELS, DEVICES, ACTIVE_DEVICES, KEYS, SIGNING, CERTIFICATES, SERVER_PINS, MANIFEST_PINS, MANIFEST_MIGRATIONS]) {
+        for (const store of E2E_CUSTODY_STORES) {
           if (!db.objectStoreNames.contains(store)) db.createObjectStore(store);
         }
       },

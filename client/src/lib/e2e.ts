@@ -96,12 +96,16 @@ function sealToWith(
  * Safe to hand to the (untrusted, content-blind) server. Byte-compatible with
  * Rust `seal::seal_x25519`.
  */
-export function sealTo(plaintext: Uint8Array, recipientPub: Uint8Array): Uint8Array {
-  return sealToWith(plaintext, recipientPub, generateDeviceSecret(), randomBytes(NONCE_LEN));
+export function sealTo(plaintext: Uint8Array, recipientPub: Uint8Array, purpose?: 'legacy-fixture'): Uint8Array {
+  if (purpose !== 'legacy-fixture') throw new E2eError('Classical key issuance is available only to explicit legacy fixtures');
+  const ephemeral = generateDeviceSecret();
+  try { return sealToWith(plaintext, recipientPub, ephemeral, randomBytes(NONCE_LEN)); }
+  finally { ephemeral.fill(0); }
 }
 
 /** Open a blob produced by `sealTo` (or Rust `seal_x25519`). */
-export function openFrom(blob: Uint8Array, recipientSecret: Uint8Array): Uint8Array {
+export function openFrom(blob: Uint8Array, recipientSecret: Uint8Array, purpose?: 'post-quantum-migration'): Uint8Array {
+  if (purpose !== 'post-quantum-migration') throw new E2eError('Classical key capsules require explicit post-quantum migration');
   if (blob.length < EPK_LEN + NONCE_LEN) throw new E2eError('sealed blob too short');
   const epk = blob.subarray(0, EPK_LEN);
   const nonce = blob.subarray(EPK_LEN, EPK_LEN + NONCE_LEN);
@@ -113,7 +117,7 @@ export function openFrom(blob: Uint8Array, recipientSecret: Uint8Array): Uint8Ar
     return chacha20poly1305(key, nonce, epk).decrypt(ct);
   } catch {
     throw new E2eError('decryption failed (wrong key or tampered ciphertext)');
-  }
+  } finally { shared.fill(0); key.fill(0); }
 }
 
 /**

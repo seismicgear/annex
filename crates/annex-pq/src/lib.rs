@@ -1,6 +1,6 @@
 //! Shared maintained primitives and protected owner custody for Annex.
 pub mod custody;
-mod custody_path;
+pub mod custody_path;
 pub mod signatures;
 pub mod transport;
 

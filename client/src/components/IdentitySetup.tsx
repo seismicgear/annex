@@ -11,6 +11,9 @@ import { useIdentityStore, type IdentityPhase } from '@/stores/identity';
 import { ArrayWalletRestore } from '@/components/ArrayWalletRestore';
 import { DeviceLinkDialog } from '@/components/DeviceLinkDialog';
 import { SocialRecoveryDialog } from '@/components/SocialRecoveryDialog';
+import { restoreIdentityRecoveryBackup } from '@/lib/identity-recovery';
+import { isRecoveryEnvelope, RECOVERY_MAX_WIRE } from '@/lib/recovery-envelope';
+import { resetE2eDbHandle } from '@/lib/e2e-store';
 
 const PHASE_LABELS: Partial<Record<IdentityPhase, string>> = {
   uninitialized: 'Ready to create identity',
@@ -30,7 +33,12 @@ export function IdentitySetup() {
   } = useIdentityStore();
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const isWorking = phase === 'generating';
+  const recoveryInputRef = useRef<HTMLInputElement>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [recoveryName, setRecoveryName] = useState<string | null>(null);
+  const [legacyMigration, setLegacyMigration] = useState(false);
+  const isWorking = phase === 'generating' || importBusy;
   const [showDeviceLink, setShowDeviceLink] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   /**
@@ -51,11 +59,25 @@ export function IdentitySetup() {
   const handleImport = async () => {
     const file = fileInputRef.current?.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    // Reset input so the same file can be re-selected
-    if (fileInputRef.current) fileInputRef.current.value = '';
-    setBackupName(null);
-    await importBackup(text);
+    setImportBusy(true); setImportError(null);
+    try {
+      if (file.size > RECOVERY_MAX_WIRE) throw new Error('The backup exceeds its size limit');
+      const text = await file.text();
+      if (isRecoveryEnvelope(text)) {
+        const recovery = recoveryInputRef.current?.files?.[0];
+        if (!recovery || recovery.size > 4096) throw new Error('Choose the matching separate recovery-key file');
+        await resetE2eDbHandle();
+        const restored = await restoreIdentityRecoveryBackup(text, await recovery.text());
+        await selectIdentity(restored.identityId);
+      } else {
+        if (!legacyMigration) throw new Error('Plain legacy backups require the explicit legacy migration option');
+        await importBackup(text, 'legacy-migration');
+      }
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (recoveryInputRef.current) recoveryInputRef.current.value = '';
+      setBackupName(null); setRecoveryName(null); setLegacyMigration(false);
+    } catch (reason) { setImportError(reason instanceof Error ? reason.message : 'The backup could not be restored'); }
+    finally { setImportBusy(false); }
   };
 
   // Show identities that have keys (regardless of registration status).
@@ -70,6 +92,8 @@ export function IdentitySetup() {
         {PHASE_LABELS[phase] ?? ''}
       </div>
       {error && <div className="error-message" role="alert">{error}</div>}
+      {importError && <div className="error-message" role="alert">{importError}</div>}
+      {importBusy && <p role="status">Restoring encrypted identity and channel custody…</p>}
 
       {/* Create new identity */}
       {!isWorking && (
@@ -133,7 +157,7 @@ export function IdentitySetup() {
         <div className="import-section">
           <h3 id="import-backup-heading">Import Backup</h3>
           <p className="identity-description">
-            Restore an identity from a backup file you exported earlier.
+            Restore your identity and saved channel keys using the encrypted archive and its separate recovery key.
           </p>
           {/*
             Hidden and driven by the button below, matching the server-image
@@ -151,6 +175,8 @@ export function IdentitySetup() {
             style={{ display: 'none' }}
             onChange={(e) => setBackupName(e.target.files?.[0]?.name ?? null)}
           />
+          <input type="file" ref={recoveryInputRef} accept=".json" aria-label="Choose the separate Annex recovery key"
+            style={{ display: 'none' }} onChange={event => setRecoveryName(event.target.files?.[0]?.name ?? null)} />
           <div className="import-actions">
             <button
               type="button"
@@ -159,6 +185,7 @@ export function IdentitySetup() {
             >
               Choose backup file
             </button>
+            <button type="button" className="secondary-btn" onClick={() => recoveryInputRef.current?.click()}>Choose recovery key</button>
             {/*
               Disabled until there is something to import. It used to `return`
               silently when no file was chosen, so pressing it did nothing and
@@ -176,6 +203,9 @@ export function IdentitySetup() {
           <p className="identity-description import-filename">
             {backupName ?? 'No file chosen.'}
           </p>
+          <p className="identity-description import-filename">{recoveryName ?? 'No recovery key chosen.'}</p>
+          <label><input type="checkbox" checked={legacyMigration} onChange={event => setLegacyMigration(event.target.checked)} />
+            Migrate an older unencrypted identity file. It will need a new encrypted backup after import.</label>
         </div>
       )}
 

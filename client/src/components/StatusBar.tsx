@@ -14,11 +14,12 @@ import { useChannelsStore } from '@/stores/channels';
 import { useVoiceStore } from '@/stores/voice';
 import { DeviceLinkDialog } from '@/components/DeviceLinkDialog';
 import { DeviceAuthorityImport } from '@/components/DeviceAuthorityImport';
+import { IdentityBackupDialog } from '@/components/IdentityBackupDialog';
 import { IdentitySettings } from '@/components/IdentitySettings';
 import { SocialRecoveryDialog } from '@/components/SocialRecoveryDialog';
 import { AudioSettings } from '@/components/AudioSettings';
 import { getPersonasForIdentity } from '@/lib/personas';
-import { exportIdentityJson, isTauri, saveArrayIdentityBackup } from '@/lib/tauri';
+import { isTauri, saveArrayIdentityBackup } from '@/lib/tauri';
 import { portableArrayIdentity, arrayWalletMessage } from '@/lib/array-wallet';
 import { useArrayWallet } from '@/lib/use-array-wallet';
 import type { Persona } from '@/types';
@@ -56,6 +57,7 @@ export function StatusBar() {
 
   const [showDeviceLink, setShowDeviceLink] = useState(false);
   const [showEncryptionAuthority, setShowEncryptionAuthority] = useState(false);
+  const [showBackup, setShowBackup] = useState(false);
   const [showIdentity, setShowIdentity] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
@@ -94,41 +96,19 @@ export function StatusBar() {
     setExportStatus(null);
     setOfferFileExport(false);
     try {
-      const json = exportCurrent();
-      if (!json) {
-        updateStatus({ kind: 'error', text: 'No identity is available to export.' });
-        return;
-      }
-
-      if (isTauri()) {
-        if (!fileOnly) {
+      if (isTauri() && !fileOnly) {
           const status = await wallet.refresh();
           if (status.managedBy === 'array') {
             if (!status.paired || !status.available) throw new Error(status.message ?? 'Array is unavailable. Reopen Annex from Array, or export a backup file.');
+            const json = exportCurrent();
+            if (!json) throw new Error('No identity is available to export.');
             const receipt = await saveArrayIdentityBackup(portableArrayIdentity(JSON.parse(json)));
             if (receipt.managedBy !== 'array' || !receipt.credentialId || !receipt.savedAt) throw new Error('Invalid Array save receipt');
             updateStatus({ kind: 'success', text: 'Identity backup saved in Array.' });
             return;
           }
-        }
-        const savedPath = await exportIdentityJson(json);
-        if (!savedPath) {
-          updateStatus({ kind: 'error', text: 'Export canceled.' });
-          return;
-        }
-
-        updateStatus({ kind: 'success', text: `Identity exported to ${savedPath}` });
-        return;
       }
-
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `annex-identity-${identity?.pseudonymId?.slice(0, 8)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      updateStatus({ kind: 'success', text: 'Identity backup downloaded.' });
+      if (activeIdentity.current === identityId) setShowBackup(true);
     } catch (err) {
       const canExportFile = isTauri() && !fileOnly;
       if (activeIdentity.current === identityId) setOfferFileExport(canExportFile);
@@ -168,6 +148,7 @@ export function StatusBar() {
 
   return (
     <>
+      {showBackup && <IdentityBackupDialog key={identity.id} identityId={identity.id} onClose={() => setShowBackup(false)} />}
       {wsSessionState === 'taken_over' && (
         <section className="session-takeover-notice" role="status" aria-label="Session active elsewhere">
           <span>{TAKEOVER_MESSAGE}</span>

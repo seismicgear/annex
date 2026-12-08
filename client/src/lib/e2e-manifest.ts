@@ -439,7 +439,7 @@ export function verifyWrapAuthorization(receipt: WrapAuthorizationReceipt, state
     || receipt.manifest_seq !== state.head?.seq || receipt.manifest_hash !== state.head.hash
     || receipt.epoch !== epoch || receipt.key_id !== keyId) fail('Key authorization is bound to another channel, epoch or manifest');
   number(receipt.expected_revision); number(receipt.epoch, 1); hash(receipt.key_id); signature(receipt.signature_hex);
-  if (!['commit_epoch', 'admit_devices', 'admit_history_devices', 'admit_legacy_devices'].includes(receipt.operation)) fail('Unknown key authorization operation');
+  if (!['commit_epoch', 'commit_migration_epoch', 'admit_devices', 'admit_history_devices', 'admit_legacy_devices'].includes(receipt.operation)) fail('Unknown key authorization operation');
   const signer = state.members.get(receipt.sender_pseudonym_id)?.devices.get(receipt.sender_device_id);
   if (!signer || signer.trust_epoch !== receipt.sender_trust_epoch || certificateDigest(signer) !== receipt.sender_certificate_sha256) fail('Key authorization signer was not admitted at this manifest');
   if (!Array.isArray(receipt.wrap_digests) || !receipt.wrap_digests.length || receipt.wrap_digests.length > 10000) fail('Invalid key authorization recipients');

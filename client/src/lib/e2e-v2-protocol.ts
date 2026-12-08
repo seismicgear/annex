@@ -80,7 +80,8 @@ export interface ChannelWrapUpload {
 
 export interface ChannelWrapCommit {
   version: 2;
-  operation: 'commit_epoch' | 'admit_devices' | 'admit_history_devices' | 'admit_legacy_devices';
+  operation: 'commit_epoch' | 'commit_migration_epoch' | 'admit_devices' | 'admit_history_devices' | 'admit_legacy_devices';
+  migration?: 'post-quantum-migration';
   expected_revision: number;
   epoch: number;
   key_id: string;

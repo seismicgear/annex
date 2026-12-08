@@ -131,7 +131,7 @@ interface IdentityState {
   /** Export current identity for backup. */
   exportCurrent: () => string | null;
   /** Import an identity from backup JSON. */
-  importBackup: (json: string) => Promise<void>;
+  importBackup: (json: string, purpose: 'legacy-migration' | 'array-wallet' | 'social-recovery') => Promise<void>;
   /** Clone the current identity for use on a different server. */
   cloneForServer: () => Promise<string | null>;
   /** Clear the current identity selection (logout). */
@@ -450,6 +450,7 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
   selectIdentity: async (id: string) => {
     const identity = await db.getIdentity(id);
     if (!identity) return;
+    set({ storedIdentities: await db.listIdentities() });
     // Clear permissions from the previous identity/server so stale
     // capability flags are never reused across contexts.
     if (identity.pseudonymId && (await cachedProofIsUsable(identity))) {
@@ -540,7 +541,7 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
     return identity ? db.exportIdentity(identity) : null;
   },
 
-  importBackup: async (json: string) => {
+  importBackup: async (json: string, purpose: 'legacy-migration' | 'array-wallet' | 'social-recovery') => {
     // A backup that will not parse, or is not an Annex backup, threw out of
     // here with nothing catching it. The screen that calls this renders
     // `{error && ...}` from the store, and no failure path ever set it — so
@@ -548,7 +549,7 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
     // reach when something has already gone wrong for them.
     let identity: StoredIdentity;
     try {
-      identity = await db.importIdentity(json);
+      identity = await db.importIdentity(json, purpose);
     } catch (err) {
       set({
         error: 'That file is not a usable Annex backup.',

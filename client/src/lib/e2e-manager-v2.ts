@@ -12,12 +12,11 @@ import {
 } from './e2e-v2';
 import type {
   ChannelKeyDirectory, ChannelKeyState, ChannelWrapCommit, DeviceKeyWrap, E2eApiV2,
-  E2eKeyringV2, KeyPage, LegacyCursor, LocalEncryptionDevice, MemberDeviceKey,
+  E2eKeyringV2, KeyPage, LocalEncryptionDevice, MemberDeviceKey,
   MissingEpochDevices, RetainedChannelKey,
 } from './e2e-v2-protocol';
 
 const LAST_EPOCH = Number.MAX_SAFE_INTEGER;
-const LAST_HASH = 'f'.repeat(64);
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 1000;
 const MAX_ATTEMPTS = 4;
@@ -58,20 +57,6 @@ function nextEpoch(previous: number, entries: { epoch: number }[], next: number 
   }
   if (next !== null && (next <= previous || next !== last)) throw new E2eError('Invalid key-history cursor');
   return next ?? LAST_EPOCH;
-}
-function compareLegacy(a: LegacyCursor, b: LegacyCursor): number {
-  return a.epoch - b.epoch || (a.key_id === b.key_id ? 0 : a.key_id < b.key_id ? -1 : 1);
-}
-function nextLegacy(previous: LegacyCursor, entries: LegacyCursor[], next: LegacyCursor | null): LegacyCursor {
-  let last = previous;
-  for (const entry of entries) {
-    if (compareLegacy(entry, last) <= 0) throw new E2eError('Legacy key history is not strictly ordered');
-    last = entry;
-  }
-  if (next !== null && (compareLegacy(next, previous) <= 0 || compareLegacy(next, last) !== 0)) {
-    throw new E2eError('Invalid legacy key-history cursor');
-  }
-  return next ?? { epoch: LAST_EPOCH, key_id: LAST_HASH };
 }
 
 export class E2eChannelManagerV2 {
@@ -251,23 +236,19 @@ export class E2eChannelManagerV2 {
 
   private async directory(channelId: string, op: Operation): Promise<ChannelKeyDirectory> {
     let history = 0;
-    let legacy: LegacyCursor = { epoch: 0, key_id: '' };
     let directory: ChannelKeyDirectory | null = null;
     const historical: MissingEpochDevices[] = [];
-    const candidates: MissingEpochDevices[] = [];
     for (let pageNumber = 0; pageNumber < MAX_PAGES; pageNumber++) {
-      const page: KeyPage = { limit: PAGE_LIMIT, history_after_epoch: history, legacy_after_epoch: legacy.epoch,
-        ...(legacy.key_id ? { legacy_after_key_id: legacy.key_id } : {}) };
+      const page: KeyPage = { limit: PAGE_LIMIT, history_after_epoch: history };
       const value = await op.wait(this.api.getDirectory(channelId, page));
       this.observe(channelId, value).manifest = value.manifest;
       if (directory && directory.revision !== value.revision) throw new SnapshotChanged();
       directory ??= value;
       history = nextEpoch(history, value.historical_epochs, value.next_history_after_epoch);
-      legacy = nextLegacy(legacy, value.legacy_candidates, value.next_legacy_cursor);
       historical.push(...value.historical_epochs);
-      candidates.push(...value.legacy_candidates);
-      if (value.next_history_after_epoch === null && value.next_legacy_cursor === null) {
-        return { ...directory, historical_epochs: historical, legacy_candidates: candidates };
+      if (value.legacy_candidates.length || value.next_legacy_cursor !== null) throw new E2eError('Legacy keys appeared outside the explicit migration path');
+      if (value.next_history_after_epoch === null) {
+        return { ...directory, historical_epochs: historical, legacy_candidates: [] };
       }
     }
     throw new E2eError('Device history exceeds the synchronization limit');
@@ -307,6 +288,7 @@ export class E2eChannelManagerV2 {
     const response = await op.wait(this.api.postWraps(channelId, {
       version: 2, operation, expected_revision: revision, epoch: key.epoch, key_id: key.keyId,
       sender_device_id: device.deviceId, wraps: await this.sealRecipients(channelId, context, device, key, recipients, op),
+      ...(operation === 'commit_migration_epoch' ? { migration: 'post-quantum-migration' as const } : {}),
     }));
     this.observe(channelId, response.state);
     return context.state.revision;
@@ -323,7 +305,7 @@ export class E2eChannelManagerV2 {
     return pending;
   }
 
-  private async synchronizeNow(channelId: string, op: Operation): Promise<ResolvedChannelKey | null> {
+  private async synchronizeNow(channelId: string, op: Operation, migration = false): Promise<ResolvedChannelKey | null> {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       try {
         const context = await this.readState(channelId, op);
@@ -334,10 +316,10 @@ export class E2eChannelManagerV2 {
         if (!directory.member_keys.some(member => member.pseudonym_id === this.pseudonym && member.device_id === device.deviceId)) {
           throw new E2eError('This device is absent from the authorized channel membership');
         }
-        if (directory.e2e_enabled && directory.rotation_required) {
+        if ((directory.e2e_enabled || migration) && directory.rotation_required) {
           const cek = generateChannelKey();
           try {
-            await this.distribute(channelId, context, device, 'commit_epoch', directory.revision, {
+            await this.distribute(channelId, context, device, migration ? 'commit_migration_epoch' : 'commit_epoch', directory.revision, {
               authorityServer: directory.authority_identity, epoch: directory.required_epoch,
               keyId: channelKeyId(cek), cek, purpose: 'current',
             }, directory.member_keys, op);
@@ -382,6 +364,14 @@ export class E2eChannelManagerV2 {
   async resolveChannelKey(channelId: string): Promise<ResolvedChannelKey> {
     const key = await this.synchronize(channelId);
     if (!this.channels.get(channelId)?.state.e2e_enabled) throw new E2eError('Channel encryption is disabled');
+    if (!key) throw new E2eKeyPendingError(channelId);
+    return key;
+  }
+
+  /** Only the dedicated migration actor can call this; disabled channel policy is preserved. */
+  async resolveMigrationKey(channelId: string, purpose: 'post-quantum-migration'): Promise<ResolvedChannelKey> {
+    if (purpose !== 'post-quantum-migration') throw new E2eError('Explicit content migration is required');
+    const key = await this.synchronizeNow(channelId, this.operation(), true);
     if (!key) throw new E2eKeyPendingError(channelId);
     return key;
   }
