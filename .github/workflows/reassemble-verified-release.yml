@@ -16,6 +16,8 @@ on:
         required: true
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
         required: false
+      ANNEX_CI_PUBLISHER_UNLOCKS_JSON:
+        required: true
   workflow_dispatch:
     inputs:
       build_run:
@@ -25,9 +27,8 @@ on:
         description: Exact source commit of those unchanged native artifacts
         required: true
 
-# Reassembly cannot publish or modify native payloads. It can add a missing DEB
-# updater signature through the existing release authority after the original
-# package matches its source-bound inventory. Upload remains a separate action.
+# The original native payloads are retained byte-for-byte. The selected current
+# harness verifies their original source and adds only authorized release metadata.
 permissions:
   contents: read
   actions: read
@@ -40,96 +41,125 @@ jobs:
       SUBJECT_COMMIT: ${{ inputs.subject_commit }}
       BUILD_RUN: ${{ inputs.build_run }}
       ANNEX_BUILD_PROFILE: production
+      ANNEX_RELEASE_ROOT_SHA256: ${{ vars.ANNEX_RELEASE_ROOT_SHA256 }}
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+      - name: Install independently approved harness inputs
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.subject_commit }}
           path: subject
           persist-credentials: false
-      - name: Verify successful native gates and original artifact bytes
-        id: candidate
+      - name: Admit exact original source separately
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/retrieve-verified-release-build.py
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea
-      - name: Authenticate the pinned official signer
-        if: steps.candidate.outputs.release_scope == 'all'
-        working-directory: tools/tauri-cli
+          ANNEX_BUILD_INPUTS_FILE: ''
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_SUBJECT_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_SUBJECT_BUILD_INPUTS_LINUX_X64_SHA256 }}
         run: |
           set -euo pipefail
-          npm ci --ignore-scripts
-          npm audit signatures
+          test "$(git -C "$GITHUB_WORKSPACE/subject" rev-parse HEAD)" = "$SUBJECT_COMMIT"
+          python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE/subject" \
+            --directory "$RUNNER_TEMP/annex-original-subject" --no-export
+          echo "ANNEX_RELEASE_SUBJECT_ENVIRONMENT_FILE=$RUNNER_TEMP/annex-original-subject/release-environment.json" >> "$GITHUB_ENV"
+          echo "ANNEX_RELEASE_SUBJECT_CHECKOUT=$GITHUB_WORKSPACE/subject" >> "$GITHUB_ENV"
+      - name: Verify successful native gates and original artifact bytes
+        id: candidate
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/retrieve-verified-release-build.py"
+      - uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
+      - name: Authenticate the pinned official signer
+        if: steps.candidate.outputs.release_scope == 'all'
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/tauri-release.mjs --prepare-tools
       - name: Complete DEB updater signature without rebuilding the package
         if: steps.candidate.outputs.release_scope == 'all'
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         env:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          version=$(node -p "require('./subject/crates/annex-desktop/tauri.conf.json').version")
-          node scripts/sign-deb-updater.mjs --bundle subject/artifacts/annex-linux-x86_64 \
+          version=$(node --input-type=module -e 'import fs from "node:fs"; const env=JSON.parse(fs.readFileSync(process.env.ANNEX_RELEASE_SUBJECT_ENVIRONMENT_FILE)); const c=JSON.parse(fs.readFileSync(env.ANNEX_ADMITTED_SOURCE_ROOT+"/crates/annex-desktop/tauri.conf.json")); process.stdout.write(c.version);')
+          node "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/sign-deb-updater.mjs" --bundle "$ANNEX_RELEASE_WORK_ROOT/artifacts/annex-linux-x86_64" \
             --version "$version" --commit "$SUBJECT_COMMIT"
-      # No subject-selected scripts run before the narrowly scoped signing
-      # step. Private signing authority is absent from these later steps.
+      # The original source is independently admitted. Its retained version and
+      # negative-fixture gates execute only after the scoped signer has exited.
       - name: Recheck source version and production ZK provenance
-        working-directory: subject
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
-          bash scripts/tests/version-sync.test.sh
-          sh scripts/verify-production-rejects-dev-fixtures.sh
+          set -euo pipefail
+          subject=$(node --input-type=module -e 'import fs from "node:fs"; process.stdout.write(JSON.parse(fs.readFileSync(process.env.ANNEX_RELEASE_SUBJECT_ENVIRONMENT_FILE)).ANNEX_ADMITTED_SOURCE_ROOT);')
+          git_directory=$(git -C "$ANNEX_RELEASE_SUBJECT_CHECKOUT" rev-parse --absolute-git-dir)
+          ( cd "$subject"; GIT_DIR="$git_directory" GIT_WORK_TREE="$subject" bash scripts/tests/version-sync.test.sh; sh scripts/verify-production-rejects-dev-fixtures.sh )
       - name: Generate source-bound dependency inventories
-        working-directory: subject
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: GITHUB_SHA="$SUBJECT_COMMIT" bash scripts/generate-release-sboms.sh
+      - name: Stage original native provider provenance
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/stage-proof-provenance.mjs --artifacts "$ANNEX_RELEASE_WORK_ROOT/artifacts" --output "$ANNEX_RELEASE_WORK_ROOT/provenance/providers" --windows-only "${{ steps.candidate.outputs.windows_only }}"
+      - name: Install approved original-source release publisher custody
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        env:
+          ANNEX_CI_CUSTODY_URL: ${{ vars.ANNEX_CI_PUBLISHER_CUSTODY_URL }}
+          ANNEX_CI_CUSTODY_SHA256: ${{ vars.ANNEX_CI_PUBLISHER_CUSTODY_SHA256 }}
+          ANNEX_CI_UNLOCKS_JSON: ${{ secrets.ANNEX_CI_PUBLISHER_UNLOCKS_JSON }}
+        run: node scripts/release-custody.mjs install --kind publisher --directory "$ANNEX_CRYPTO_BUILD_ROOT/publisher-custody"
       - name: Verify production updater signatures and assemble exact inventory
-        working-directory: subject
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         env:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p provenance
-          cp zk/artifacts/ceremony/transcript.json provenance/
-          for manifest in zk/artifacts/*/manifest.json; do
-            cp "$manifest" "provenance/$(basename "$(dirname "$manifest")").manifest.json"
-          done
-          version=$(node -p "JSON.parse(require('fs').readFileSync('crates/annex-desktop/tauri.conf.json', 'utf8')).version")
-          node ../scripts/stage-desktop-release.mjs --artifacts artifacts --output release-assets \
+          subject=$(node --input-type=module -e 'import fs from "node:fs"; process.stdout.write(JSON.parse(fs.readFileSync(process.env.ANNEX_RELEASE_SUBJECT_ENVIRONMENT_FILE)).ANNEX_ADMITTED_SOURCE_ROOT);')
+          version=$(node --input-type=module -e 'import fs from "node:fs"; process.stdout.write(JSON.parse(fs.readFileSync(process.argv[1]+"/crates/annex-desktop/tauri.conf.json")).version);' "$subject")
+          node "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/stage-desktop-release.mjs" --artifacts "$ANNEX_RELEASE_WORK_ROOT/artifacts" --output "$ANNEX_RELEASE_WORK_ROOT/release-assets" \
             --version "$version" --tag "dry-run-$SUBJECT_COMMIT" --repository "$GITHUB_REPOSITORY" \
-            --commit "$SUBJECT_COMMIT" --unsigned-dry-run false --provenance provenance --require-array-metadata true \
+            --commit "$SUBJECT_COMMIT" --unsigned-dry-run false --provenance "$ANNEX_RELEASE_WORK_ROOT/provenance" --require-array-metadata true \
             --windows-only "${{ steps.candidate.outputs.windows_only }}"
-          python3 scripts/changelog-section.py CHANGELOG.md "$version" > ../RELEASE_NOTES.md
+          python3 -B "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/changelog-section.py" "$subject/CHANGELOG.md" "$version" > RELEASE_NOTES.md
           if [ "${{ steps.candidate.outputs.release_scope }}" = "windows" ]; then
-            printf '\nThis Windows x64 release does not replace the shared updater feed; publish with make_latest=false.\n' >> ../RELEASE_NOTES.md
+            printf '\nThis Windows x64 release does not replace the shared updater feed; publish with make_latest=false.\n' >> RELEASE_NOTES.md
             if [ "${{ steps.candidate.outputs.windows_unsigned }}" = "true" ]; then
-              printf '\nWindows installers are unsigned (no Authenticode publisher signature). Tauri updater signatures remain separate from OS publisher trust.\n' >> ../RELEASE_NOTES.md
+              printf '\nWindows installers are unsigned (no Authenticode publisher signature). Tauri updater signatures remain separate from OS publisher trust.\n' >> RELEASE_NOTES.md
             fi
           fi
       - name: Preserve authenticated updater variant metadata separately
         if: steps.candidate.outputs.release_scope == 'all'
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         run: |
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import pathlib, shutil
           metadata = pathlib.Path('updater-variant-metadata')
           release = metadata / 'release-assets'
           release.mkdir(parents=True)
-          for source in pathlib.Path('subject/release-assets').iterdir():
+          for source in pathlib.Path('release-assets').iterdir():
               if source.suffix in ('.exe', '.msi', '.dmg', '.AppImage', '.deb', '.gz'):
                   continue
               assert source.is_file() and source.stat().st_size < 16 * 1024**2
               shutil.copyfile(source, release / source.name)
-          shutil.copyfile('subject/artifacts/annex-linux-x86_64/updater-variants.json', metadata / 'updater-variants.json')
+          shutil.copyfile('artifacts/annex-linux-x86_64/updater-variants.json', metadata / 'updater-variants.json')
           shutil.copyfile('assembly-provenance.json', metadata / 'assembly-provenance.json')
           PY
       - uses: actions/upload-artifact@v7
         if: steps.candidate.outputs.release_scope == 'all'
         with:
           name: updater-variant-metadata
-          path: updater-variant-metadata/
+          path: ${{ env.ANNEX_RELEASE_WORK_ROOT }}/updater-variant-metadata/
           if-no-files-found: error
           retention-days: 14
       - name: Preserve verified release assembly without publication
@@ -137,8 +167,8 @@ jobs:
         with:
           name: verified-release-assembly
           path: |
-            subject/release-assets/
-            assembly-provenance.json
-            RELEASE_NOTES.md
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/release-assets/
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/assembly-provenance.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/RELEASE_NOTES.md
           if-no-files-found: error
           retention-days: 14

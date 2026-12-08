@@ -39,30 +39,38 @@ jobs:
       SUBJECT_COMMIT: ${{ inputs.subject_commit }}
       EXISTING_RELEASE_ID: ${{ inputs.release_id }}
       ANNEX_RELEASE_TAG: dry-run-${{ inputs.subject_commit }}
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
-      # The dispatch revision supplies trusted code. Input-selected content is
-      # authenticated inert release data, never checked out or executed.
+      # The dispatch revision supplies admitted code. The original subject is
+      # authenticated inert release data and is not checked out or executed.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: '24.23.0'
           package-manager-cache: false
+      - name: Install independently approved public build inputs
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
       - name: Authenticate exact assembly and existing unpublished draft
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/retrieve-verified-release-assembly.py
+        run: python3 -B "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/retrieve-verified-release-assembly.py"
       - name: Resume only missing matching draft assets
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: GITHUB_SHA="$SUBJECT_COMMIT" node scripts/upload-release-draft.mjs
+        run: GITHUB_SHA="$SUBJECT_COMMIT" node "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/upload-release-draft.mjs"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: verified-draft-upload-receipt
           path: |
-            assembly-acquisition.json
-            release-draft-upload.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/assembly-acquisition.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/release-draft-upload.json
           if-no-files-found: error
           retention-days: 14

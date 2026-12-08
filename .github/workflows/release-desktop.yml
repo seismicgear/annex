@@ -78,8 +78,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # `production` makes scripts/build-desktop.js call zk/scripts/verify-artifacts.js
-  # against the pinned manifest. Refusing to skip is the whole point of release.
+  PYTHONDONTWRITEBYTECODE: '1'
+  ANNEX_RELEASE_ROOT_SHA256: ${{ vars.ANNEX_RELEASE_ROOT_SHA256 }}
+  # Production compiles the admitted fixed proof and native DTLS/media providers.
   ANNEX_BUILD_PROFILE: production
   ANNEX_UNSIGNED_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.unsigned_dry_run || 'false' }}
   ANNEX_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
@@ -112,13 +113,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: '24.23.0'
           package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
+
       - name: Verify finalizer boundaries
         env:
           CONFLICTING_OPERATION: ${{ inputs.reassemble_run != '' || inputs.upload_assembly_run != '' }}
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           test "$CONFLICTING_OPERATION" = false
           python3 scripts/tests/verified-release-build.test.py
@@ -127,27 +138,30 @@ jobs:
       - name: Acquire exact completed Windows candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/retrieve-windows-release.py
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
+        run: python3 -B "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/retrieve-windows-release.py"
       - name: Finalize verified Windows release
         env:
           # Use only this workflow token: tag creation must not recursively
           # trigger the full platform release workflow.
           GH_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
-        run: node scripts/finalize-windows-release.mjs
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
+        run: node "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/finalize-windows-release.mjs"
       - name: Preserve finalization evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: windows-release-finalization
           path: |
-            windows-release-acquisition.json
-            windows-release-finalization.json
-            final-release-assets/downloads.json
-            final-release-assets/SHA256SUMS
-            FINAL_RELEASE_NOTES.md
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/windows-release-acquisition.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/windows-release-finalization.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/final-release-assets/downloads.json
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/final-release-assets/SHA256SUMS
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/FINAL_RELEASE_NOTES.md
           if-no-files-found: error
           retention-days: 30
+
   resume-draft:
     if: ${{ inputs.upload_assembly_run != '' && inputs.finalize_run == '' }}
     permissions:
@@ -158,6 +172,7 @@ jobs:
       assembly_run: ${{ inputs.upload_assembly_run }}
       subject_commit: ${{ inputs.reassemble_source }}
       release_id: ${{ inputs.existing_draft_id }}
+
   reassemble:
     if: ${{ inputs.reassemble_run != '' && inputs.upload_assembly_run == '' && inputs.finalize_run == '' }}
     permissions:
@@ -171,6 +186,7 @@ jobs:
       TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      ANNEX_CI_PUBLISHER_UNLOCKS_JSON: ${{ secrets.ANNEX_CI_PUBLISHER_UNLOCKS_JSON }}
   # ── Cheap gates, before 30-60 minutes of Tauri builds ─────────────────────
   #
   # Both of these were written, both pass, and both ran in no release path.
@@ -181,6 +197,7 @@ jobs:
   # Deliberately NOT `if: startsWith(github.ref, 'refs/tags/')`. The comment in
   # the `release` job records that the dry-run path once enforced LESS than the
   # tag path; a conditional gate is how that asymmetry comes back somewhere new.
+
   preflight:
     name: Pre-flight gates
     if: ${{ !inputs.reassemble_run && !inputs.upload_assembly_run && !inputs.finalize_run }}
@@ -193,24 +210,28 @@ jobs:
         run: |
           test "$EXPECTED_SOURCE" = "$GITHUB_SHA" || { echo '::error::Requested build source differs from dispatched revision.'; exit 1; }
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          persist-credentials: false
 
-      # Ties the tag to the version. Nothing did: a `v0.2.0` tag pushed against
-      # a tree at `0.1.0` produced a release named v0.2.0 whose `latest.json`
-      # advertised 0.1.0 to every updater that polled it. Also fails a missing
-      # CHANGELOG section for the version being shipped.
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
+
       - name: Version, tag and CHANGELOG agree
-        run: bash scripts/tests/version-sync.test.sh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: GIT_DIR="$ANNEX_SOURCE_GIT_DIRECTORY" GIT_WORK_TREE="$ANNEX_ADMITTED_SOURCE_ROOT" bash scripts/tests/version-sync.test.sh
 
-      # Decides whether a release can ship dev-fixture proving keys.
-      # `release-gates.md` claimed this ran in ci.yml's globbed harness step;
-      # that step matches `scripts/tests/*.test.sh` and this is `scripts/*.sh`,
-      # so it matched nothing. Needs `node` for verify-artifacts.js, hence the
-      # setup-node above.
       - name: Production ZK provenance gate
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sh scripts/verify-production-rejects-dev-fixtures.sh
 
       - name: Install Rust toolchain for dependency security gate
@@ -218,19 +239,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }} -> ${{ env.CARGO_TARGET_DIR }}
           key: dependency-security
-          workspaces: scripts/security-regressions -> target
 
       - name: Verify dependency source, runtime regressions, and audit
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libglib2.0-dev pkg-config dbus-daemon
           bash scripts/check-dependency-security.sh
 
       - name: Desktop resource safety checks
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node --test scripts/tests/desktop-assets.test.mjs scripts/tests/desktop-download.test.mjs scripts/tests/pinned-git-source.test.mjs scripts/tests/desktop-release.test.mjs scripts/tests/macos-piper.test.mjs scripts/tests/windows-runtime.test.mjs scripts/tests/release-write-eligibility.test.mjs scripts/tests/release-draft-upload.test.mjs scripts/tests/beacon-fetch.test.mjs scripts/tests/linux-bundler.test.mjs
 
       - name: Annex Array distribution contract
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           node --test scripts/tests/array-release.test.mjs scripts/tests/desktop-release.test.mjs
           python3 scripts/tests/packaged-executable.test.py
@@ -238,6 +262,7 @@ jobs:
           python3 scripts/tests/verified-release-build.test.py
 
       - name: Native publisher release gate
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           node --test scripts/tests/native-release-signing.test.mjs
           node scripts/native-release-signing.mjs --preflight ${{ inputs.windows_only == 'true' && '--platform win32' || '' }}
@@ -257,6 +282,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
           if [ "${ANNEX_UNSIGNED_DRY_RUN}" = "true" ]; then
@@ -266,26 +292,7 @@ jobs:
             [ -n "${TAURI_SIGNING_PRIVATE_KEY}" ] && [ -n "${TAURI_SIGNING_PUBLIC_KEY}" ] || { echo "::error::Production updater signing credentials are missing."; exit 1; }
           fi
 
-  # ── The server, which had no release artifact at all ──────────────────────
-  #
-  # The only release pipeline in this repository built the DESKTOP app. An
-  # operator who wanted to run a server had `docker build` from source and
-  # nothing else: no binary, no tarball, no published image. This produces the
-  # tarball; the image is a separate concern and is not attempted here (see
-  # CHANGELOG).
-  #
-  # The contents are not just the binary, and the reason is a consequence of two
-  # of this session's own changes:
-  #
-  #   * `zk/keys/` is gitignored — the production vkeys are installed from
-  #     `zk/artifacts/` by `install-ceremony.js`, which re-hashes each file after
-  #     it lands. With the default `enabled_zk_versions = ["v2"]` a missing
-  #     `membership_v2_vkey.json` is a hard startup error, not a degraded mode.
-  #   * `assets/embedding/` is gitignored too, and a production-profile server
-  #     REFUSES TO START without the alignment model. A tarball without it is a
-  #     tarball that cannot boot under the profile it is built for.
-  #
-  # Migrations need no packaging: they are `include_str!`-ed into the binary.
+
   build-server:
     if: inputs.windows_only != 'true'
     name: Build (server tarball)
@@ -293,101 +300,89 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
 
       - name: Install native speech codec build tools
         timeout-minutes: 10
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y cmake build-essential libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
 
       - name: Verify native codec build tools
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: cmake --version
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/verify-libclang.mjs
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
+          workspaces: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }} -> ${{ env.CARGO_TARGET_DIR }}
           key: server-release
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      # Hash-checked on the way in and re-hashed on the way out.
-      - name: Install ceremony-produced ZK artifacts
-        run: node zk/scripts/install-ceremony.js
-
       - name: Fetch the pinned VRP alignment model
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: bash scripts/setup-embedding-model.sh
 
       - name: Build the server
-        run: cargo build --release -p annex-server
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/prepare-runtime-crypto.mjs --bootstrap --offline --cargo build --release --locked -p annex-server
+
+      - name: Install approved runtime check custody
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        env:
+          ANNEX_CI_CUSTODY_URL: ${{ vars.ANNEX_CI_RUNTIME_CUSTODY_URL }}
+          ANNEX_CI_CUSTODY_SHA256: ${{ vars.ANNEX_CI_RUNTIME_CUSTODY_SHA256 }}
+          ANNEX_CI_UNLOCKS_JSON: ${{ secrets.ANNEX_CI_RUNTIME_UNLOCKS_JSON }}
+        run: node scripts/release-custody.mjs install --kind runtime --directory "$ANNEX_CRYPTO_BUILD_ROOT/runtime-custody"
 
       - name: Assemble the tarball
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
-          version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           stage="annex-server-${version}-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/${stage}"/{zk/keys,assets/embedding}
-          cp target/release/annex-server "dist/${stage}/"
-          cp zk/keys/*_vkey.json "dist/${stage}/zk/keys/"
-          cp assets/embedding/* "dist/${stage}/assets/embedding/"
-          cp README.md LICENSE.md THIRD_PARTY_NOTICES.md "dist/${stage}/"
-          cp docs/deployment.md "dist/${stage}/DEPLOYMENT.md"
-
-          # A tarball that cannot start is not a release artifact, and "it
-          # compiled" does not answer that. `--check` runs the whole of
-          # `prepare_server` and exits, so this fails if the vkeys or the
-          # alignment model did not make it in. Verified locally both ways:
-          # removing `assets/embedding/model.safetensors` gives
-          # `UnusableAlignmentModel`, removing `zk/keys/membership_v2_vkey.json`
-          # gives `MissingVerificationKey`, each naming the file.
-          #
-          # A REAL random key. A production profile rejects a single-byte fill as
-          # a weak key, so `'ab' * 32` — the obvious placeholder, and the one I
-          # wrote first — fails this step for a reason that has nothing to do
-          # with the tarball.
-          (
-            cd "dist/${stage}"
-            ANNEX_BUILD_PROFILE=production \
-            ANNEX_CORS_ORIGINS=https://example.invalid \
-            ANNEX_SIGNING_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))") \
-            ANNEX_DB_PATH=./smoke.db \
-            ANNEX_PORT=0 \
-            ./annex-server --check
-          )
-          rm -f "dist/${stage}/smoke.db"*
-
-          tar -C dist -czf "annex-server-${version}-x86_64-unknown-linux-gnu.tar.gz" "${stage}"
-          sha256sum "annex-server-${version}-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir -p "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/assets/embedding"
+          cp "$CARGO_TARGET_DIR/release/annex-server" "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/"
+          cp "$ANNEX_DESKTOP_ASSETS_DIR"/embedding/* "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/assets/embedding/"
+          cp README.md LICENSE.md THIRD_PARTY_NOTICES.md "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/"
+          cp docs/deployment.md "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/DEPLOYMENT.md"
+          node scripts/check-release-runtime.mjs --binary "$ANNEX_RELEASE_WORK_ROOT/dist/${stage}/annex-server"
+          tar -C "$ANNEX_RELEASE_WORK_ROOT/dist" -czf "$ANNEX_RELEASE_WORK_ROOT/${stage}.tar.gz" "${stage}"
+          sha256sum "$ANNEX_RELEASE_WORK_ROOT/${stage}.tar.gz"
 
       - name: Upload the server tarball
         uses: actions/upload-artifact@v7
         with:
           name: server-linux-x86_64
-          path: annex-server-*.tar.gz
+          path: ${{ env.ANNEX_RELEASE_WORK_ROOT }}/annex-server-*.tar.gz
           if-no-files-found: error
 
-  # ── The server container image ───────────────────────────────────────────
-  #
-  # `docs/RELEASING.md` said "there is no published container image yet" and
-  # `docker-compose.prod.yml` named a locally-built tag, so the documented
-  # production deployment path ended at "build it yourself" while the desktop
-  # app had a signed, checksummed, SBOM'd release pipeline. The Dockerfile was
-  # already the strict half of that story — it verifies all five ZK manifests,
-  # runs the ceremony verifier, installs the VERIFIED bytes rather than whatever
-  # is in `zk/keys`, and pins every download by digest — and none of it was ever
-  # built by CI.
-  #
-  # Build always, push only on a tag. A dispatch proves the Dockerfile still
-  # builds and that the image STARTS, without publishing anything: publishing is
-  # not reversible, and a dry run that pushes is not a dry run.
+
   build-image:
     if: inputs.windows_only != 'true'
     name: Build (server container image)
@@ -398,12 +393,28 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # This build compiles the Rust workspace in release mode, builds
       # whisper.cpp from source and bundles the client, in one context. A
       # standard runner has ~14 GB free and the toolcaches nothing here uses
       # account for several of them.
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
+
       - name: Reclaim runner disk
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -413,6 +424,7 @@ jobs:
 
       - name: Resolve the image reference
         id: img
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
@@ -426,36 +438,34 @@ jobs:
       - name: Build the image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: .
+          context: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+          file: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}/Dockerfile
+          secret-files: |
+            annex_build_inputs=${{ env.ANNEX_BUILD_INPUTS_FILE }}
           load: true
           push: false
           tags: ${{ steps.img.outputs.ref }}
           build-args: |
             ANNEX_BUILD_PROFILE=production
+            ANNEX_BUILD_INPUTS_SHA256=${{ env.ANNEX_BUILD_INPUTS_SHA256 }}
+            ANNEX_SOURCE_COMMIT=${{ env.ANNEX_SOURCE_COMMIT }}
+            ANNEX_SOURCE_TREE=${{ env.ANNEX_SOURCE_TREE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # The same question the tarball answers, asked of the image: does it
-      # START? `--check` runs the whole of `prepare_server` — config validation,
-      # the production-profile gates, the signing key, the v2 vkeys, the pinned
-      # alignment model, the migrations — and exits without serving. An image
-      # that built but omitted a vkey or the model passes every other check in
-      # this workflow and fails on an operator's machine.
-      #
-      # A real random signing key: a production profile rejects a single-byte
-      # fill as weak, so a placeholder fails this step for a reason that has
-      # nothing to do with the image.
+      - name: Install approved runtime check custody
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        env:
+          ANNEX_CI_CUSTODY_URL: ${{ vars.ANNEX_CI_RUNTIME_CUSTODY_URL }}
+          ANNEX_CI_CUSTODY_SHA256: ${{ vars.ANNEX_CI_RUNTIME_CUSTODY_SHA256 }}
+          ANNEX_CI_UNLOCKS_JSON: ${{ secrets.ANNEX_CI_RUNTIME_UNLOCKS_JSON }}
+        run: node scripts/release-custody.mjs install --kind runtime --directory "$ANNEX_CRYPTO_BUILD_ROOT/runtime-custody"
+
       - name: Prove the image starts
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            --entrypoint /app/annex-server \
-            -e ANNEX_BUILD_PROFILE=production \
-            -e ANNEX_CORS_ORIGINS=https://example.invalid \
-            -e ANNEX_SIGNING_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
-            -e ANNEX_DB_PATH=/tmp/check.db \
-            -e ANNEX_PORT=0 \
-            "${{ steps.img.outputs.ref }}" --check
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/check-release-runtime.mjs --image "${{ steps.img.outputs.ref }}"
 
       - name: Log in to GHCR
         if: startsWith(github.ref, 'refs/tags/')
@@ -471,12 +481,14 @@ jobs:
       # `docs/RELEASING.md` records moving it as a step after publishing.
       - name: Push the image
         if: startsWith(github.ref, 'refs/tags/')
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
           docker push "${{ steps.img.outputs.ref }}"
           echo "pushed ${{ steps.img.outputs.ref }}"
 
   # Required platforms: Linux, Windows and both macOS architectures.
+
   build-linux:
     if: inputs.windows_only != 'true'
     name: Build (Linux x86_64, required)
@@ -484,6 +496,21 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
@@ -491,17 +518,21 @@ jobs:
           targets: x86_64-unknown-linux-gnu
 
       - name: Verify native codec build tools
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: cmake --version
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/verify-libclang.mjs
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
+          workspaces: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }} -> ${{ env.CARGO_TARGET_DIR }}
           key: x86_64-unknown-linux-gnu
 
       # Tauri 2 ships against webkit2gtk-4.1, NOT 4.0. The package for the
@@ -511,6 +542,7 @@ jobs:
       # do NOT install it here (and `libxdg-desktop-portal-dev` doesn't exist).
       - name: Install Linux dependencies
         timeout-minutes: 15
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update
@@ -525,6 +557,7 @@ jobs:
             patchelf desktop-file-utils
 
       - name: Verify WebKitGTK version (>= 2.40 required for WebRTC)
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           version=$(pkg-config --modversion webkit2gtk-4.1)
           echo "WebKitGTK version: $version"
@@ -535,82 +568,45 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            client/package-lock.json
-            zk/package-lock.json
+      - name: Acquire exact offline binding tool sources
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/acquire-wasm-bindgen-sources.mjs --source-root "$ANNEX_ADMITTED_SOURCE_ROOT" --cache "$ANNEX_WASM_BINDGEN_CRATE_CACHE"
 
-      # Production builds REQUIRE pinned ZK artifacts that match the manifest
-      # SHA-256 hashes. We do NOT regenerate keys here — the manifest +
-      # tracked-in-git artifacts are the source of truth.
-      #
-      # `--all` rather than a bare invocation: the bare form defaults to the
-      # `membership` manifest alone, and the DEFAULT identity path is
-      # membership_v2. Gating one circuit of six let the other five reach a
-      # bundle unverified.
-      #
-      # The dev-fixture bypass env var is deliberately absent from this
-      # workflow; scripts/verify-production-rejects-dev-fixtures.sh asserts
-      # that it stays absent, and that this step still says `--all`.
-      # `verify-ceremony.js` needs zk/node_modules.
-      #
-      # It shells out to `zk/node_modules/snarkjs/build/cli.cjs` for
-      # `zkey verify`, and requires `@noble/curves` to check the drand beacon's
-      # BLS signature. Neither exists on a clean runner. Configuring an npm
-      # CACHE — which the Setup Node step above does — does not create the
-      # directory; it only makes populating it faster. So the verification step
-      # that the release contract rests on could not run at all.
-      #
-      # `verify-artifacts.js` needs none of this (it only hashes files), which
-      # is why the gap survived: the cheap gate passed and the expensive one
-      # was never reached.
-      - name: Install ZK dependencies
-        run: npm ci
-        working-directory: zk
-
-      - name: Verify pinned ZK artifacts
-        run: node scripts/verify-artifacts.js --all
-        working-directory: zk
-
-      # Hashes prove the files have not changed since the ceremony. They do
-      # not prove a ceremony happened. `zkey verify` walks r1cs → ptau →
-      # every contribution → beacon, and the beacon is checked against the
-      # drand round the transcript committed to before that round existed.
-      - name: Verify the ZK ceremony
-        run: node scripts/verify-ceremony.js
-        working-directory: zk
+      - name: Prepare maintained proof and native browser providers
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: |
+          rustup target add wasm32-unknown-unknown
+          node scripts/verify-client-verifier.mjs
 
       - name: Prepare pinned desktop speech and embedding resources
         # Resource source checkouts must not inherit mutable build leftovers
         # restored from the Cargo target cache. Each runner gets a fresh area.
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-desktop-assets.mjs --target x86_64-unknown-linux-gnu --work-dir "${{ runner.temp }}/annex-desktop-assets"
 
       - name: Exercise native Linux instance forwarding and failures
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: dbus-run-session -- cargo test --locked --manifest-path scripts/single-instance-regressions/Cargo.toml --features native-adapter --test dbus_errors -- --ignored --exact dbus_setup_errors
 
       - name: Verify complete desktop resource inventory
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-desktop-assets.mjs --verify --target x86_64-unknown-linux-gnu
 
       - name: Install and authenticate pinned official Tauri CLI
-        working-directory: tools/tauri-cli
         shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts
-          npm audit signatures
-          node node_modules/@tauri-apps/cli/tauri.js --version
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/tauri-release.mjs --prepare-tools
 
       - name: Prepare verified Linux bundler tools
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-linux-bundler.mjs
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/annex-linux-bundler
 
       - name: Build Tauri app (Linux)
-        working-directory: crates/annex-desktop
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}/crates/annex-desktop
         run: |
           set -euo pipefail
           # Updater artifacts exist only when there is a key to sign them with.
@@ -631,7 +627,7 @@ jobs:
             echo "The release job refuses this unless unsigned_dry_run was set."
             CONFIG='{}'
           fi
-          node ../../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js build --verbose --target x86_64-unknown-linux-gnu --config "${CONFIG}"
+          node ../../scripts/tauri-release.mjs build --verbose --target x86_64-unknown-linux-gnu --config "${CONFIG}"
         env:
           # linuxdeploy's bundled strip predates modern ELF RELR sections in
           # WebKitGTK's dependencies. Preserve them instead of rewriting them
@@ -641,27 +637,29 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/annex-linux-bundler
           # linuxdeploy scans every bundled ELF, including eSpeak; resolve the
           # shared libraries from the same pinned Piper archive.
-          LD_LIBRARY_PATH: ${{ github.workspace }}/assets/piper
+          LD_LIBRARY_PATH: ${{ env.ANNEX_DESKTOP_ASSETS_DIR }}/piper
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           ANNEX_UPDATER_ENDPOINT: ${{ vars.ANNEX_UPDATER_ENDPOINT || 'https://github.com/seismicgear/annex/releases/latest/download/latest.json' }}
 
       - name: Verify actual Linux bundle URL handlers
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y squashfs-tools
           python3 scripts/tests/linux-protocol.test.py
           rustc --test --edition 2021 crates/annex-desktop/src/appimage_protocol.rs -o "$RUNNER_TEMP/annex-appimage-protocol-tests"
           "$RUNNER_TEMP/annex-appimage-protocol-tests"
-          python3 scripts/verify-linux-protocol.py --deb target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb --appimage target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+          python3 scripts/verify-linux-protocol.py --deb ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb --appimage ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
 
       - name: Bind Array installation identity to actual Linux packages
         shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           node scripts/array-release.mjs --mode capture --platform linux --arch x64 \
             --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
-            --bundle target/x86_64-unknown-linux-gnu/release/bundle \
-            --out target/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
+            --bundle ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle \
+            --out ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
 
       - name: Sign the exact DEB for its native updater format
         if: env.ANNEX_UNSIGNED_DRY_RUN != 'true'
@@ -669,8 +667,9 @@ jobs:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
-          node scripts/sign-deb-updater.mjs --bundle target/x86_64-unknown-linux-gnu/release/bundle \
+          node scripts/sign-deb-updater.mjs --bundle ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle \
             --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "$GITHUB_SHA"
 
       - name: Upload Linux artifacts
@@ -678,11 +677,20 @@ jobs:
         with:
           name: annex-linux-x86_64
           path: |
-            target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
-            target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb.sig
-            target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
-            target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage.sig
-            target/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb.sig
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage.sig
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/bundle/native-release/
+          if-no-files-found: error
+
+
+      - name: Preserve source-bound native browser provider evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-proof-linux-x86_64
+          path: ${{ env.ANNEX_CRYPTO_BUILD_ROOT }}/browser-generated/
           if-no-files-found: error
 
   build-windows:
@@ -690,7 +698,26 @@ jobs:
     name: Build (Windows x86_64, required)
     runs-on: windows-latest
     steps:
+      - name: Preserve exact Git source bytes
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_WINDOWS_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_WINDOWS_X64_SHA256 }}
+        run: python -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
@@ -698,75 +725,66 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Verify native codec build tools
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: cmake --version
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/verify-libclang.mjs
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
+          workspaces: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }} -> ${{ env.CARGO_TARGET_DIR }}
           key: x86_64-pc-windows-msvc
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            client/package-lock.json
-            zk/package-lock.json
-
       - name: Verify Visual Studio C++ workload
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
             -requires Microsoft.VisualStudio.Workload.NativeDesktop `
             -property installationPath
         shell: pwsh
 
-      # See the Linux job: verify-ceremony.js needs zk/node_modules, and an
-      # npm cache is not the same thing as an install.
-      - name: Install ZK dependencies
+      - name: Acquire exact offline binding tool sources
         shell: bash
-        run: npm ci
-        working-directory: zk
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/acquire-wasm-bindgen-sources.mjs --source-root "$ANNEX_ADMITTED_SOURCE_ROOT" --cache "$ANNEX_WASM_BINDGEN_CRATE_CACHE"
 
-      - name: Verify pinned ZK artifacts
+      - name: Prepare maintained proof and native browser providers
         shell: bash
-        run: node scripts/verify-artifacts.js --all
-        working-directory: zk
-
-      - name: Verify the ZK ceremony
-        shell: bash
-        run: node scripts/verify-ceremony.js
-        working-directory: zk
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: |
+          rustup target add wasm32-unknown-unknown
+          node scripts/verify-client-verifier.mjs
 
       - name: Prepare pinned desktop speech and embedding resources
         shell: pwsh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: ./scripts/prepare-desktop-assets.ps1 -WorkDir (Join-Path $env:RUNNER_TEMP 'annex-desktop-assets')
 
       - name: Verify complete desktop resource inventory
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-desktop-assets.mjs --verify --target x86_64-pc-windows-msvc
 
       - name: Install and authenticate pinned official Tauri CLI
-        working-directory: tools/tauri-cli
         shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts
-          npm audit signatures
-          node node_modules/@tauri-apps/cli/tauri.js --version
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/tauri-release.mjs --prepare-tools
 
       - name: Reject untrusted Windows signing certificates
         shell: pwsh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: ./scripts/tests/windows-release-certificate.test.ps1
 
       - name: Import approved Windows publisher key
         if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: ./scripts/windows-release-certificate.ps1 -Mode Import
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -774,7 +792,7 @@ jobs:
           WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
 
       - name: Build Tauri app (Windows)
-        working-directory: crates/annex-desktop
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}/crates/annex-desktop
         shell: bash
         run: |
           set -euo pipefail
@@ -789,7 +807,7 @@ jobs:
             CONFIG='{}'
           fi
           CONFIG=$(node ../../scripts/native-release-signing.mjs --platform win32 --config "${CONFIG}")
-          node ../../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js build --verbose --target x86_64-pc-windows-msvc --config "${CONFIG}"
+          node ../../scripts/tauri-release.mjs build --verbose --target x86_64-pc-windows-msvc --config "${CONFIG}"
         env:
           CMAKE_ARGS: -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -804,12 +822,14 @@ jobs:
       - name: Remove build-owned Windows publisher key
         if: always() && env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: ./scripts/windows-release-certificate.ps1 -Mode Cleanup
 
       - name: Verify Windows publisher signatures and timestamps
         if: env.ANNEX_NATIVE_SIGNING == 'true' && env.ANNEX_WINDOWS_UNSIGNED_RELEASE != 'true'
         shell: pwsh
-        run: ./scripts/verify-windows-release-signatures.ps1 -ReleaseDirectory target/x86_64-pc-windows-msvc/release -Output target/x86_64-pc-windows-msvc/release/windows-signature-verification.json
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: ./scripts/verify-windows-release-signatures.ps1 -ReleaseDirectory ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release -Output ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/windows-signature-verification.json
         env:
           WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
 
@@ -818,7 +838,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-signature-verification
-          path: target/x86_64-pc-windows-msvc/release/windows-signature-verification.json
+          path: ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/windows-signature-verification.json
           if-no-files-found: error
 
       - name: Preserve Windows installer compilation diagnostics
@@ -827,21 +847,24 @@ jobs:
         with:
           name: windows-installer-compilation
           path: |
-            target/x86_64-pc-windows-msvc/release/wix/**/*.wxs
-            target/x86_64-pc-windows-msvc/release/wix/**/*.wxl
-            target/x86_64-pc-windows-msvc/release/wix/**/*.wixobj
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/wix/**/*.wxs
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/wix/**/*.wxl
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/wix/**/*.wixobj
           if-no-files-found: ignore
           retention-days: 14
 
       - name: Verify Windows native runtime closure
-        run: node scripts/windows-runtime.mjs --directory target/x86_64-pc-windows-msvc/release
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/windows-runtime.mjs --directory ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release
 
       - name: Verify authenticated WebView2 installer prerequisites
         shell: pwsh
-        run: ./scripts/verify-webview2-bundle.ps1 -BuildDir target/x86_64-pc-windows-msvc/release -RequireMsi
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: ./scripts/verify-webview2-bundle.ps1 -BuildDir ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release -RequireMsi
 
       - name: Exercise Windows installer prerequisite failures and repairs
         shell: pwsh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           $resultFile = Join-Path $env:RUNNER_TEMP ('annex-webview2-package-' + [Guid]::NewGuid().ToString('N') + '.txt')
           ./scripts/tests/webview2-installers.test.ps1 -Mode Build -ScratchDir $env:RUNNER_TEMP -ResultFile $resultFile
@@ -859,27 +882,37 @@ jobs:
 
       - name: Bind Array installation identity to actual Windows packages
         shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           node scripts/array-release.mjs --mode capture --platform win32 --arch x64 \
             --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
-            --bundle target/x86_64-pc-windows-msvc/release/bundle \
-            --out target/x86_64-pc-windows-msvc/release/bundle/array-installation.json
+            --bundle ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle \
+            --out ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/array-installation.json
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
         with:
           name: annex-windows-x86_64
           path: |
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
-            target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
-            target/x86_64-pc-windows-msvc/release/windows-native-closure.json
-            target/x86_64-pc-windows-msvc/release/windows-webview2-closure.json
-            target/x86_64-pc-windows-msvc/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/windows-native-closure.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/windows-webview2-closure.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/x86_64-pc-windows-msvc/release/bundle/native-release/
           if-no-files-found: error
 
   # Both Mac architectures are advertised publicly, so both are required.
+
+      - name: Preserve source-bound native browser provider evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-proof-windows-x86_64
+          path: ${{ env.ANNEX_CRYPTO_BUILD_ROOT }}/browser-generated/
+          if-no-files-found: error
+
   build-macos:
     if: inputs.windows_only != 'true'
     needs: preflight
@@ -897,6 +930,21 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ matrix.arch == 'aarch64' && vars.ANNEX_BUILD_INPUTS_MACOS_ARM64_URL || vars.ANNEX_BUILD_INPUTS_MACOS_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ matrix.arch == 'aarch64' && vars.ANNEX_BUILD_INPUTS_MACOS_ARM64_SHA256 || vars.ANNEX_BUILD_INPUTS_MACOS_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3fc1e40d4c4ce3007de028907c886bc3996ce2ea # 1.96.0
@@ -904,70 +952,51 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Verify native codec build tools
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: cmake --version
 
       - name: Install Linux DSP binding compiler
         if: runner.os == 'Linux'
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 .github/prepare-ubuntu-apt.py && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 update && sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=120 install -y libclang-dev
 
       - name: Verify native DSP binding compiler
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/verify-libclang.mjs
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 resolved 2026-10-20
         with:
+          workspaces: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }} -> ${{ env.CARGO_TARGET_DIR }}
           key: ${{ matrix.target }}
           cache-on-failure: true
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            client/package-lock.json
-            zk/package-lock.json
+      - name: Acquire exact offline binding tool sources
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/acquire-wasm-bindgen-sources.mjs --source-root "$ANNEX_ADMITTED_SOURCE_ROOT" --cache "$ANNEX_WASM_BINDGEN_CRATE_CACHE"
 
-      # `verify-ceremony.js` needs zk/node_modules.
-      #
-      # It shells out to `zk/node_modules/snarkjs/build/cli.cjs` for
-      # `zkey verify`, and requires `@noble/curves` to check the drand beacon's
-      # BLS signature. Neither exists on a clean runner. Configuring an npm
-      # CACHE — which the Setup Node step above does — does not create the
-      # directory; it only makes populating it faster. So the verification step
-      # that the release contract rests on could not run at all.
-      #
-      # `verify-artifacts.js` needs none of this (it only hashes files), which
-      # is why the gap survived: the cheap gate passed and the expensive one
-      # was never reached.
-      - name: Install ZK dependencies
-        run: npm ci
-        working-directory: zk
-
-      - name: Verify pinned ZK artifacts
-        run: node scripts/verify-artifacts.js --all
-        working-directory: zk
-
-      - name: Verify the ZK ceremony
-        run: node scripts/verify-ceremony.js
-        working-directory: zk
+      - name: Prepare maintained proof and native browser providers
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: |
+          rustup target add wasm32-unknown-unknown
+          node scripts/verify-client-verifier.mjs
 
       - name: Prepare pinned desktop speech and embedding resources
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-desktop-assets.mjs --target ${{ matrix.target }} --work-dir "${{ runner.temp }}/annex-desktop-assets"
 
       - name: Verify complete desktop resource inventory
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/prepare-desktop-assets.mjs --verify --target ${{ matrix.target }}
 
       - name: Install and authenticate pinned official Tauri CLI
-        working-directory: tools/tauri-cli
         shell: bash
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts
-          npm audit signatures
-          node node_modules/@tauri-apps/cli/tauri.js --version
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/tauri-release.mjs --prepare-tools
 
       - name: Build Tauri app (macOS)
-        working-directory: crates/annex-desktop
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}/crates/annex-desktop
         run: |
           set -euo pipefail
           # See the Linux job for why the pubkey is injected rather than
@@ -985,7 +1014,7 @@ jobs:
             # Tauri distinguishes absent variables from present empty values.
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_TEAM_ID APPLE_ID APPLE_PASSWORD
           fi
-          node ../../tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js build --verbose --target ${{ matrix.target }} --config "${CONFIG}"
+          node ../../scripts/tauri-release.mjs build --verbose --target ${{ matrix.target }} --config "${CONFIG}"
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -999,9 +1028,10 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
 
       - name: Verify sealed macOS application and embedded code
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
-          python3 scripts/verify-macos-bundle.py "target/${{ matrix.target }}/release/bundle/macos/Annex.app" \
-            --output "target/${{ matrix.target }}/release/macos-signature-verification.json"
+          python3 scripts/verify-macos-bundle.py "${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/macos/Annex.app" \
+            --output "${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/macos-signature-verification.json"
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
 
@@ -1009,30 +1039,40 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: macos-signature-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release/macos-signature-verification.json
+          path: ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/macos-signature-verification.json
           if-no-files-found: error
 
       - name: Bind Array installation identity to sealed macOS application
         shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           node scripts/array-release.mjs --mode capture --platform darwin --arch "${{ matrix.arch == 'aarch64' && 'arm64' || 'x64' }}" \
             --version "$(node -p "require('./crates/annex-desktop/tauri.conf.json').version")" --commit "${{ github.sha }}" \
-            --bundle "target/${{ matrix.target }}/release/bundle" \
-            --out "target/${{ matrix.target }}/release/bundle/array-installation.json"
+            --bundle "${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle" \
+            --out "${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/array-installation.json"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v7
         with:
           name: annex-macos-${{ matrix.arch }}
           path: |
-            target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
-            target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            target/${{ matrix.target }}/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/array-installation.json
+            ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/bundle/native-release/
           if-no-files-found: error
 
   # Reuse the actual installer acceptance, including installed executable hashes,
   # founder/message continuity, and native backend/WebSocket operation.
+
+      - name: Preserve source-bound native browser provider evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-proof-macos-${{ matrix.arch }}
+          path: ${{ env.ANNEX_CRYPTO_BUILD_ROOT }}/browser-generated/
+          if-no-files-found: error
+
   accept-windows:
     if: inputs.windows_only == 'true'
     needs: [preflight, build-windows]
@@ -1046,6 +1086,7 @@ jobs:
 
   # Full releases retain the complete advertised platform matrix. An explicitly
   # selected Windows release has its own manifest and does not move latest.json.
+
   release:
     needs: [preflight, build-linux, build-windows, build-macos, build-server, build-image, accept-windows]
     runs-on: ubuntu-latest
@@ -1066,28 +1107,39 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bootstrap npm tooling
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+
+      - name: Install independently approved public build inputs
+        shell: bash
+        env:
+          ANNEX_BUILD_INPUTS_URL: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_URL }}
+          ANNEX_BUILD_INPUTS_SHA256: ${{ vars.ANNEX_BUILD_INPUTS_LINUX_X64_SHA256 }}
+        run: python3 -B -I scripts/prepare-release-inputs.py --source "$GITHUB_WORKSPACE" --directory "$RUNNER_TEMP/annex-release-inputs"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           # BuildKit's .dockerbuild summary is not an archive for this action.
           pattern: '!*.dockerbuild'
-          path: artifacts
+          path: ${{ env.ANNEX_RELEASE_WORK_ROOT }}/artifacts
 
       - name: List artifacts
-        run: find artifacts -type f | sort
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: find "$ANNEX_RELEASE_WORK_ROOT/artifacts" -type f | sort
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      # Again here, and not only in `preflight`. A `workflow_dispatch` dry run
-      # reaches this job, and a gate that can be reached by a path that skips it
-      # is not a gate. Cheap enough to run twice.
       - name: Version, tag and CHANGELOG agree
-        run: bash scripts/tests/version-sync.test.sh
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: GIT_DIR="$ANNEX_SOURCE_GIT_DIRECTORY" GIT_WORK_TREE="$ANNEX_ADMITTED_SOURCE_ROOT" bash scripts/tests/version-sync.test.sh
 
       - name: Production ZK provenance gate
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: sh scripts/verify-production-rejects-dev-fixtures.sh
 
       - name: Install Rust toolchain
@@ -1108,29 +1160,35 @@ jobs:
       # are: an inventory produced by an unknown tool version is not
       # reproducible, and reproducibility is most of what it is for.
       - name: Generate SBOMs
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: bash scripts/generate-release-sboms.sh
 
-      - name: Stage ZK provenance
-        run: |
-          mkdir -p provenance
-          set -euo pipefail
-          cp zk/artifacts/ceremony/transcript.json provenance/
-          for m in zk/artifacts/*/manifest.json; do
-            [ -e "$m" ] || continue
-            cp "$m" "provenance/$(basename "$(dirname "$m")").manifest.json"
-          done
-          ls -la provenance
+      - name: Stage native provider provenance
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        run: node scripts/stage-proof-provenance.mjs --artifacts "$ANNEX_RELEASE_WORK_ROOT/artifacts" --output "$ANNEX_RELEASE_WORK_ROOT/provenance/providers" --windows-only "${{ inputs.windows_only || 'false' }}"
+
+      - name: Install approved release publisher custody
+        if: env.ANNEX_UNSIGNED_DRY_RUN != 'true'
+        shell: bash
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
+        env:
+          ANNEX_CI_CUSTODY_URL: ${{ vars.ANNEX_CI_PUBLISHER_CUSTODY_URL }}
+          ANNEX_CI_CUSTODY_SHA256: ${{ vars.ANNEX_CI_PUBLISHER_CUSTODY_SHA256 }}
+          ANNEX_CI_UNLOCKS_JSON: ${{ secrets.ANNEX_CI_PUBLISHER_UNLOCKS_JSON }}
+        run: node scripts/release-custody.mjs install --kind publisher --directory "$ANNEX_CRYPTO_BUILD_ROOT/publisher-custody"
 
       - name: Verify signatures and assemble canonical release assets
         env:
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
           version=$(node -p "JSON.parse(require('fs').readFileSync('crates/annex-desktop/tauri.conf.json', 'utf8')).version")
           tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dry-run-{0}', github.sha) }}"
-          node scripts/stage-desktop-release.mjs --artifacts artifacts --output release-assets \
+          node scripts/stage-desktop-release.mjs --artifacts "$ANNEX_RELEASE_WORK_ROOT/artifacts" --output "$ANNEX_RELEASE_WORK_ROOT/release-assets" \
             --version "$version" --tag "$tag" --repository "${{ github.repository }}" \
-            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance provenance --require-array-metadata true --windows-only "${{ inputs.windows_only || 'false' }}"
+            --commit "${{ github.sha }}" --unsigned-dry-run "${ANNEX_UNSIGNED_DRY_RUN}" --provenance "$ANNEX_RELEASE_WORK_ROOT/provenance" --require-array-metadata true --windows-only "${{ inputs.windows_only || 'false' }}"
 
       # The release body used to be `generate_release_notes: true` alone — a
       # list of commit subjects — while the hand-written `## [x.y.z]` section of
@@ -1141,23 +1199,25 @@ jobs:
       # Fails the release when the section is absent, which is the same fact
       # `version-sync.test.sh` asserts, enforced at the point of use.
       - name: Release notes from the CHANGELOG
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: |
           set -euo pipefail
           version=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          python3 scripts/changelog-section.py CHANGELOG.md "${version}" > RELEASE_NOTES.md
+          python3 scripts/changelog-section.py CHANGELOG.md "${version}" > "$ANNEX_RELEASE_WORK_ROOT/RELEASE_NOTES.md"
           if [ "${ANNEX_WINDOWS_UNSIGNED_RELEASE}" = "true" ]; then
-            printf '\nWindows installers are unsigned (no Authenticode publisher signature). The owner waived Windows code signing for this release. SHA-256 checksums and Tauri updater signatures authenticate separate release properties; they do not confer OS publisher trust. OS protections remain enabled.\n' >> RELEASE_NOTES.md
+            printf '\nWindows installers are unsigned (no Authenticode publisher signature). The owner waived Windows code signing for this release. SHA-256 checksums and Tauri updater signatures authenticate separate release properties; they do not confer OS publisher trust. OS protections remain enabled.\n' >> "$ANNEX_RELEASE_WORK_ROOT/RELEASE_NOTES.md"
           fi
           if [ "${{ inputs.windows_only || 'false' }}" = "true" ]; then
-            printf '\nThis release contains Windows x64 only. Existing macOS/Linux downloads and the shared updater feed are unchanged. Publish with make_latest=false.\n' >> RELEASE_NOTES.md
+            printf '\nThis release contains Windows x64 only. Existing macOS/Linux downloads and the shared updater feed are unchanged. Publish with make_latest=false.\n' >> "$ANNEX_RELEASE_WORK_ROOT/RELEASE_NOTES.md"
           fi
           echo "--- release body ---"
-          head -30 RELEASE_NOTES.md
+          head -30 "$ANNEX_RELEASE_WORK_ROOT/RELEASE_NOTES.md"
 
       - name: Refuse changes to an already published release
         env:
           GH_TOKEN: ${{ github.token }}
           ANNEX_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dry-run-{0}', github.sha) }}
+        working-directory: ${{ env.ANNEX_ADMITTED_SOURCE_ROOT }}
         run: node scripts/check-release-write-eligibility.mjs
 
       - name: Preserve verified assembly before GitHub upload
@@ -1165,19 +1225,20 @@ jobs:
         with:
           name: verified-release-assembly
           path: |
-            release-assets/
-            RELEASE_NOTES.md
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/release-assets/
+            ${{ env.ANNEX_RELEASE_WORK_ROOT }}/RELEASE_NOTES.md
           if-no-files-found: error
 
       - name: Create GitHub Release
+        working-directory: ${{ env.ANNEX_RELEASE_WORK_ROOT }}
         env:
           GH_TOKEN: ${{ github.token }}
           ANNEX_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dry-run-{0}', github.sha) }}
-        run: node scripts/upload-release-draft.mjs
+        run: node "$ANNEX_ADMITTED_SOURCE_ROOT/scripts/upload-release-draft.mjs"
 
       - name: Preserve exact draft upload receipt
         uses: actions/upload-artifact@v7
         with:
           name: release-draft-upload
-          path: release-draft-upload.json
+          path: ${{ env.ANNEX_RELEASE_WORK_ROOT }}/release-draft-upload.json
           if-no-files-found: error

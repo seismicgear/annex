@@ -32,7 +32,7 @@ PY
 python3 scripts/combine-rust-sboms.py artifacts/sbom/rust artifacts/sbom/rust-workspace.json \
   --metadata "$gate_dir/metadata.json" --backports scripts/dependency-backports.json --revision "$GITHUB_SHA"
 node "$ANNEX_NPM_CLI" exec --yes --package=@cyclonedx/cyclonedx-npm@1.19.3 -- cyclonedx-npm --output-file artifacts/sbom/client.json --package-lock-only client/package.json
-npx --yes @cyclonedx/cyclonedx-npm@1.19.3 --output-file artifacts/sbom/zk.json --package-lock-only zk/package.json
+node "$ANNEX_NPM_CLI" exec --yes --package=@cyclonedx/cyclonedx-npm@1.19.3 -- cyclonedx-npm --output-file artifacts/sbom/zk.json --package-lock-only zk/package.json
 python3 - <<'PY'
 import json, pathlib
 for name in ('rust-workspace', 'client', 'zk'):

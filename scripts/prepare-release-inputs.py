@@ -132,7 +132,9 @@ def main():
     git_directory = Path(git(source, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
     require(git_directory.is_absolute() and git_directory.is_dir())
     selected_npm = npm_cli()
-    script = source / 'scripts/import-build-inputs.py'
+    # The dispatch supplies the importer; an original release subject is data
+    # until the existing source/signature gates explicitly admit execution.
+    script = Path(__file__).resolve().parent / 'import-build-inputs.py'
     ordinary(script)
     spec = importlib.util.spec_from_file_location('annex_public_build_inputs', script)
     importer = importlib.util.module_from_spec(spec)
