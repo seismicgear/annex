@@ -1,73 +1,33 @@
-import * as snarkjs from 'snarkjs';
-
-type StartMessage = {
-  kind: 'start';
-  jobId: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  input: any;
-  wasmPath: string;
-  zkeyPath: string;
-};
-
-function emitStatus(jobId: string, stage: 'loading_assets' | 'computing_witness' | 'generating_proof'): void {
-  self.postMessage({ kind: 'status', jobId, stage });
-}
-
-function isLikelyProofAssetFailure(error: Error, wasmPath: string, zkeyPath: string): boolean {
-  const message = error.message.toLowerCase();
-  const hasAssetPath = message.includes(wasmPath.toLowerCase()) || message.includes(zkeyPath.toLowerCase());
-  const hasAssetHint =
-    message.includes('wasm')
-    || message.includes('zkey')
-    || message.includes('failed to fetch')
-    || message.includes('networkerror')
-    || message.includes('not found')
-    || message.includes('status code 404')
-    || message.includes('enoent');
-
-  return hasAssetPath || hasAssetHint;
-}
-
-function mapProofError(error: unknown, wasmPath: string, zkeyPath: string): Error {
-  const err = error instanceof Error ? error : new Error(String(error));
-  if (err.name === 'ZkProofAssetsError' || isLikelyProofAssetFailure(err, wasmPath, zkeyPath)) {
-    const mappedError = new Error(
-      `Required proof asset could not be loaded. Ensure both assets are available: ${wasmPath} and ${zkeyPath}.`,
-    );
-    mappedError.name = 'ZkProofAssetsError';
-    return mappedError;
-  }
-
-  return err;
-}
-
-self.onmessage = async (event: MessageEvent<StartMessage>) => {
+import * as provider from '@annex-membership-proof/provider';
+import { initializeProofProvider } from '../lib/membership-verification-core';
+import { withProofMemoryLease } from '../lib/proof-memory-lease';
+import { validateProofVerification, type ProofCircuit } from '../lib/membership-verification-input';
+type Start = { kind: 'start'; jobId: string; circuit: ProofCircuit; input: Record<string, string | string[]> };
+let admitted = false;
+self.onmessage = (event: MessageEvent<Start>) => {
   const message = event.data;
-  if (!message || message.kind !== 'start') return;
-
-  try {
-    // Emit loading_assets before fullProve — the function handles
-    // asset loading, witness computation, and proof generation internally.
-    // We emit computing_witness after a short delay to give the user
-    // a more accurate sense of progress through the stages.
-    emitStatus(message.jobId, 'loading_assets');
-
-    const { proof, publicSignals } = await snarkjs.groth16.fullProve(
-      message.input,
-      message.wasmPath,
-      message.zkeyPath,
-    );
-
-    self.postMessage({ kind: 'result', jobId: message.jobId, proof, publicSignals });
-  } catch (error) {
-    const err = mapProofError(error, message.wasmPath, message.zkeyPath);
-    self.postMessage({
-      kind: 'error',
-      jobId: message.jobId,
-      error: {
-        name: err.name,
-        message: err.message,
-      },
-    });
-  }
+  if (admitted || !message || message.kind !== 'start' || typeof message.jobId !== 'string') return;
+  admitted = true;
+  void withProofMemoryLease(async () => {
+    self.postMessage({ kind: 'lease', jobId: message.jobId });
+    let encoded = '';
+    try {
+      self.postMessage({ kind: 'status', jobId: message.jobId, stage: 'loading_assets' });
+      await initializeProofProvider(message.circuit);
+      encoded = JSON.stringify(message.input);
+      if (new TextEncoder().encode(encoded).length > 32768) throw new Error('witness bound');
+      self.postMessage({ kind: 'status', jobId: message.jobId, stage: 'computing_witness' });
+      self.postMessage({ kind: 'status', jobId: message.jobId, stage: 'generating_proof' });
+      const result = JSON.parse(provider.prove(message.circuit, encoded));
+      validateProofVerification(result.publicSignals, result.proof, message.circuit);
+      self.postMessage({ kind: 'result', jobId: message.jobId, proof: result.proof, publicSignals: result.publicSignals });
+    } catch {
+      self.postMessage({ kind: 'error', jobId: message.jobId, error: { name: 'ProofError', message: 'The current membership proof could not be produced.' } });
+    } finally {
+      encoded = '';
+      for (const key of Object.keys(message.input)) message.input[key] = '';
+      // The parent terminates this worker, including retained WASM/JS heaps.
+    }
+  }).catch(() => self.postMessage({ kind: 'error', jobId: message.jobId, error: { name: 'ProofQueueError', message: 'The proof memory lease could not be acquired.' } }));
 };
+

@@ -2,6 +2,10 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
 import path from 'path'
+// The source gate/build recipe emits this provider outside the immutable tree.
+import { buildPaths } from '../scripts/native-build-environment.mjs'
+
+const generated = buildPaths(path.resolve(__dirname, '..'))
 
 export default defineConfig({
   plugins: [
@@ -11,9 +15,11 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      '@annex-membership-proof/provider': path.join(generated.membershipProof, 'provider.ts'),
     },
   },
   server: {
+    fs: { allow: [path.resolve(__dirname, '..'), generated.browserGenerated, generated.membershipProof] },
     port: 5173,
     proxy: {
       '/api': {

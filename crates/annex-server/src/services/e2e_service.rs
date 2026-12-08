@@ -53,6 +53,14 @@ impl From<rusqlite::Error> for E2eError {
         Self::Internal(format!("key database: {error}"))
     }
 }
+impl From<anyhow::Error> for E2eError {
+    fn from(error:anyhow::Error)->Self{
+        match error.downcast::<Self>(){Ok(error)=>error,Err(error)=>Self::Forbidden(error.to_string())}
+    }
+}
+impl From<crate::federation_application::AdmissionError> for E2eError{
+    fn from(error:crate::federation_application::AdmissionError)->Self{Self::Forbidden(error.to_string())}
+}
 impl IntoResponse for E2eError {
     fn into_response(self) -> Response {
         let status = self.status_code();
@@ -102,6 +110,7 @@ pub struct MemberDeviceKey {
     pub pseudonym_id: String,
     pub device_id: String,
     pub x25519_pub_hex: String,
+    pub ml_kem768_pub_hex: String,
     pub device_certificate: Option<Value>,
     pub certificate_sha256: Option<String>,
     pub has_current_wrap: bool,
@@ -124,18 +133,30 @@ pub struct PostWrapsRequest {
     pub sender_device_id: String,
     pub wraps: Vec<KeyWrap>,
     pub authorization: Option<super::channel_manifest::AuthorizationProof>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub migration: Option<String>,
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct PageQuery {
+    pub purpose: Option<String>,
     pub device_id: Option<String>,
     pub after_epoch: Option<i64>,
     pub history_after_epoch: Option<i64>,
     pub legacy_after_epoch: Option<i64>,
     pub legacy_wrap_after_epoch: Option<i64>,
     pub legacy_after_key_id: Option<String>,
+    pub classical_after_epoch: Option<i64>,
+    pub classical_after_device_id: Option<String>,
     pub limit: Option<u32>,
 }
 impl PageQuery {
+    fn migration_requested(&self)->Result<bool,E2eError>{
+        match self.purpose.as_deref(){
+            Some("post-quantum-migration")=>Ok(true),
+            None if self.legacy_after_epoch.is_none()&&self.legacy_wrap_after_epoch.is_none()&&self.legacy_after_key_id.is_none()&&self.classical_after_epoch.is_none()&&self.classical_after_device_id.is_none()=>Ok(false),
+            _=>Err(E2eError::BadRequest("legacy history requires explicit purpose=post-quantum-migration".into())),
+        }
+    }
     fn limit(&self) -> Result<i64, E2eError> {
         let limit = self.limit.unwrap_or(50);
         if limit == 0 || limit > 200 {
@@ -146,6 +167,7 @@ impl PageQuery {
             self.history_after_epoch,
             self.legacy_after_epoch,
             self.legacy_wrap_after_epoch,
+            self.classical_after_epoch,
         ]
         .into_iter()
         .flatten()
@@ -161,6 +183,7 @@ impl PageQuery {
         {
             return Err(E2eError::BadRequest("invalid legacy key cursor".into()));
         }
+        if self.classical_after_device_id.as_ref().is_some_and(|value|!lower_hex(value)){return Err(E2eError::BadRequest("invalid retained device cursor".into()));}
         Ok(limit as i64)
     }
 }
@@ -222,28 +245,11 @@ pub fn require_device(
     if !lower_hex(device) {
         return Err(E2eError::BadRequest("invalid device_id".into()));
     }
-    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND revoked_at IS NULL)",params![server_id,pseudonym,device],|r|r.get(0))?;
+    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND revoked_at IS NULL AND crypto_version=2 AND device_certificate IS NOT NULL AND ml_kem768_pub_hex IS NOT NULL)",params![server_id,pseudonym,device],|r|r.get(0))?;
     if !active {
         return Err(E2eError::Forbidden(
             "device key is missing or revoked".into(),
         ));
-    }
-    Ok(())
-}
-/// Backfill valid legacy advertised keys once, without assigning ambiguous old
-/// wraps to them. INSERT OR IGNORE preserves immutable revocation records.
-pub fn import_legacy_devices(conn: &Connection, server_id: i64) -> Result<(), E2eError> {
-    let mut stmt=conn.prepare("SELECT k.pseudonym_id,k.x25519_pub_hex FROM member_keys k JOIN platform_identities p ON p.server_id=k.server_id AND p.pseudonym_id=k.pseudonym_id WHERE k.server_id=?1 AND NOT EXISTS(SELECT 1 FROM member_device_keys d WHERE d.server_id=k.server_id AND d.pseudonym_id=k.pseudonym_id AND d.x25519_pub_hex=k.x25519_pub_hex)")?;
-    let rows = stmt
-        .query_map([server_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    for (pid, key) in rows {
-        if let Ok(id) = device_id(&key) {
-            conn.execute("INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex) VALUES(?1,?2,?3,?4)",params![server_id,pid,id,key])?;
-        }
     }
     Ok(())
 }
@@ -290,43 +296,34 @@ pub fn eligible_devices(
 ) -> Result<Vec<MemberDeviceKey>, E2eError> {
     let server_id = state.server_id;
     let manifest = super::channel_manifest::projection(conn, state, channel)?;
-    let mut stmt=conn.prepare("SELECT d.pseudonym_id,d.device_id,d.x25519_pub_hex,d.device_certificate,d.certificate_sha256,EXISTS(SELECT 1 FROM channel_device_key_wraps w WHERE w.server_id=d.server_id AND w.channel_id=?2 AND w.recipient_pseudonym_id=d.pseudonym_id AND w.recipient_device_id=d.device_id AND w.epoch=?3) FROM member_device_keys d JOIN channel_members m ON m.server_id=d.server_id AND m.pseudonym_id=d.pseudonym_id JOIN platform_identities p ON p.server_id=d.server_id AND p.pseudonym_id=d.pseudonym_id WHERE d.server_id=?1 AND m.channel_id=?2 AND d.revoked_at IS NULL AND d.device_certificate IS NOT NULL AND d.certificate_sha256 IS NOT NULL AND p.active=1 ORDER BY d.pseudonym_id,d.device_id LIMIT 10001")?;
-    let result = stmt
-        .query_map(params![server_id, channel, epoch], |r| {
-            Ok(MemberDeviceKey {
-                pseudonym_id: r.get(0)?,
-                device_id: r.get(1)?,
-                x25519_pub_hex: r.get(2)?,
-                device_certificate: r
-                    .get::<_, Option<String>>(3)?
-                    .map(|s| {
-                        serde_json::from_str(&s).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                3,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })
-                    })
-                    .transpose()?,
-                certificate_sha256: r.get(4)?,
-                has_current_wrap: r.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if result.len() > MAX_WRAPS {
-        return Err(E2eError::BadRequest("channel device limit exceeded".into()));
+    let mut stmt=conn.prepare("SELECT d.pseudonym_id,d.device_id,d.x25519_pub_hex,d.device_certificate,d.certificate_sha256,EXISTS(SELECT 1 FROM channel_device_key_wraps w WHERE w.server_id=d.server_id AND w.channel_id=?2 AND w.recipient_pseudonym_id=d.pseudonym_id AND w.recipient_device_id=d.device_id AND w.epoch=?3 AND w.crypto_version=3) FROM member_device_keys d JOIN channel_members m ON m.server_id=d.server_id AND m.pseudonym_id=d.pseudonym_id JOIN platform_identities p ON p.server_id=d.server_id AND p.pseudonym_id=d.pseudonym_id WHERE d.server_id=?1 AND m.channel_id=?2 AND d.revoked_at IS NULL AND d.crypto_version=2 AND d.device_certificate IS NOT NULL AND d.certificate_sha256 IS NOT NULL AND p.active=1 ORDER BY d.pseudonym_id,d.device_id LIMIT 10001")?;
+    let rows=stmt.query_map(params![server_id,channel,epoch],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+        r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,bool>(5)?
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    drop(stmt);
+    if rows.len()>MAX_WRAPS{return Err(E2eError::BadRequest("channel device limit exceeded".into()));}
+    let mut result=Vec::new();
+    for(pid,id,x25519,raw,digest,has_current_wrap)in rows{
+        let value:Value=serde_json::from_str(&raw).map_err(|_|E2eError::Forbidden("stored certificate is malformed".into()))?;
+        // Classical rows stay in retained history. Directory reads never enroll
+        // them or infer a PQ key from their former advertised X25519 key.
+        if value.get("version").and_then(Value::as_u64)!=Some(2){continue;}
+        let certificate:crate::device_certificates::DeviceCertificate=serde_json::from_value(value.clone())
+            .map_err(|_|E2eError::Forbidden("stored current certificate is malformed".into()))?;
+        if certificate.device_id!=id||certificate.pseudonym_id!=pid||certificate.x25519_pub_hex!=x25519
+            ||crate::device_certificates::certificate_digest(&certificate)!=digest{
+            return Err(E2eError::Forbidden("stored certificate differs from its device row".into()));
+        }
+        if !manifest.as_ref().is_some_and(|p|p.admitted(&pid,&id).is_some_and(|d|d.certificate_sha256==digest)){continue;}
+        crate::device_certificates::verify_published_certificate(conn,state,&certificate,&pid)?;
+        result.push(MemberDeviceKey{pseudonym_id:pid,device_id:id,x25519_pub_hex:x25519,
+            ml_kem768_pub_hex:certificate.ml_kem768_pub_hex,device_certificate:Some(value),
+            certificate_sha256:Some(digest),has_current_wrap});
     }
-    Ok(result
-        .into_iter()
-        .filter(|d| {
-            manifest.as_ref().is_some_and(|p| {
-                p.admitted(&d.pseudonym_id, &d.device_id)
-                    .is_some_and(|m| Some(&m.certificate_sha256) == d.certificate_sha256.as_ref())
-            })
-        })
-        .collect())
+    Ok(result)
 }
+
 pub fn directory(
     conn: &Connection,
     state: &AppState,
@@ -336,10 +333,14 @@ pub fn directory(
 ) -> Result<Value, E2eError> {
     let limit = q.limit()?;
     require_member(conn, state, channel, pid)?;
-    import_legacy_devices(conn, state.server_id)?;
+    let migration=q.migration_requested()?;
+    if migration{
+        let device=q.device_id.as_deref().ok_or_else(||E2eError::BadRequest("migration requires a current device_id".into()))?;
+        super::channel_manifest::require_certified_device(conn,state,pid,device)?;
+    }
     let current = read_state(conn, state, channel)?;
     let devices = eligible_devices(conn, state, channel, current.current_epoch)?;
-    let mut stmt=conn.prepare("SELECT epoch,key_id,authority_namespace FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch>?3 ORDER BY epoch LIMIT ?4")?;
+    let mut stmt=conn.prepare("SELECT epoch,key_id,authority_namespace FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND crypto_version=3 AND epoch>?3 ORDER BY epoch LIMIT ?4")?;
     let mut epochs = stmt
         .query_map(
             params![
@@ -371,7 +372,7 @@ pub fn directory(
             .collect::<Vec<_>>();
         history.push(json!({"epoch":epoch,"key_id":key_id,"authority_namespace":namespace,"missing_devices":missing}));
     }
-    let (legacy, next_legacy) = legacy_candidates(conn, state, channel, &devices, q)?;
+    let (legacy,next_legacy)=if migration{legacy_candidates(conn,state,channel,&devices,q)?}else{(Vec::new(),Value::Null)};
     let mut result =
         serde_json::to_value(&current).map_err(|e| E2eError::Internal(e.to_string()))?;
     result["missing_current_devices"] = json!(devices
@@ -442,7 +443,11 @@ pub fn store_wraps(
     req: &PostWrapsRequest,
 ) -> Result<Value, E2eError> {
     require_member(conn, state, channel, pid)?;
-    require_device(conn, state.server_id, pid, &req.sender_device_id)?;
+    super::channel_manifest::require_certified_device(conn,state,pid,&req.sender_device_id)?;
+    let migration=matches!(req.operation.as_str(),"commit_migration_epoch"|"admit_legacy_devices");
+    if migration!=(req.migration.as_deref()==Some("post-quantum-migration"))||req.migration.as_deref().is_some_and(|value|value!="post-quantum-migration"){
+        return Err(E2eError::BadRequest("archival key operations require the explicit migration purpose".into()));
+    }
     if req.version != 2
         || !(1..=MAX_SAFE_INTEGER).contains(&req.epoch)
         || !lower_hex(&req.key_id)
@@ -487,14 +492,20 @@ pub fn store_wraps(
         let decoded = STANDARD
             .decode(&w.wrapped_key_b64)
             .map_err(|_| E2eError::BadRequest("wrapped key must be canonical base64".into()))?;
-        if decoded.len() < 60 || STANDARD.encode(&decoded) != w.wrapped_key_b64 {
+        if !hybrid_wrap_header(&decoded)||STANDARD.encode(&decoded)!=w.wrapped_key_b64 {
             return Err(E2eError::BadRequest("invalid sealed key envelope".into()));
         }
+        let recipient=eligible.iter().find(|d|d.pseudonym_id==w.recipient_pseudonym_id&&d.device_id==w.recipient_device_id)
+            .ok_or_else(||E2eError::Forbidden("wrap recipient is no longer admitted".into()))?;
+        let certificate:crate::device_certificates::DeviceCertificate=serde_json::from_value(recipient.device_certificate.clone()
+            .ok_or_else(||E2eError::Forbidden("wrap recipient lacks a current certificate".into()))?)
+            .map_err(|_|E2eError::Forbidden("wrap recipient certificate is malformed".into()))?;
+        verify_public_wrap_binding(&w.wrapped_key_b64,&authorization,&certificate)?;
     }
     let legacy = req.operation == "admit_legacy_devices";
     match req.operation.as_str() {
-        "commit_epoch" => {
-            if !current.e2e_enabled {
+        "commit_epoch" | "commit_migration_epoch" => {
+            if req.operation=="commit_epoch"&&!current.e2e_enabled {
                 return Err(conflict(
                     "enable channel encryption before committing an epoch",
                     &current,
@@ -519,7 +530,7 @@ pub fn store_wraps(
                     "rotation requires fresh key material".into(),
                 ));
             }
-            conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device,manifest_hash,authority_namespace) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![state.server_id,channel,req.epoch,req.key_id,current.revision,pid,req.sender_device_id,authorization.manifest_hash,authorization.authority_identity])?;
+            conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device,manifest_hash,authority_namespace,crypto_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,3)",params![state.server_id,channel,req.epoch,req.key_id,current.revision,pid,req.sender_device_id,authorization.manifest_hash,authorization.authority_identity])?;
         }
         "admit_devices" | "admit_history_devices" => {
             if req.operation == "admit_devices"
@@ -531,11 +542,11 @@ pub fn store_wraps(
                     &current,
                 ));
             }
-            let known:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4)",params![state.server_id,channel,req.epoch,req.key_id],|r|r.get(0))?;
+            let known:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND crypto_version=3)",params![state.server_id,channel,req.epoch,req.key_id],|r|r.get(0))?;
             if !known {
                 return Err(conflict("unknown committed key epoch", &current));
             }
-            let entitled:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND recipient_pseudonym_id=?5 AND recipient_device_id=?6)",params![state.server_id,channel,req.epoch,req.key_id,pid,req.sender_device_id],|r|r.get(0))?;
+            let entitled:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND recipient_pseudonym_id=?5 AND recipient_device_id=?6 AND crypto_version=3)",params![state.server_id,channel,req.epoch,req.key_id,pid,req.sender_device_id],|r|r.get(0))?;
             if !entitled {
                 return Err(E2eError::Forbidden(
                     "sender device has no wrap for this epoch".into(),
@@ -570,9 +581,9 @@ pub fn store_wraps(
             }
             continue;
         }
-        inserted+=conn.execute(&format!("INSERT INTO {table}(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),params![state.server_id,channel,w.recipient_pseudonym_id,w.recipient_device_id,req.epoch,req.key_id,pid,req.sender_device_id,w.wrapped_key_b64,authorization.authorization_sha256])?;
+        inserted+=conn.execute(&format!("INSERT INTO {table}(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256,crypto_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,3)"),params![state.server_id,channel,w.recipient_pseudonym_id,w.recipient_device_id,req.epoch,req.key_id,pid,req.sender_device_id,w.wrapped_key_b64,authorization.authorization_sha256])?;
     }
-    if req.operation == "commit_epoch" {
+    if matches!(req.operation.as_str(),"commit_epoch"|"commit_migration_epoch") {
         conn.execute("UPDATE channel_key_state SET current_epoch=?3,current_key_id=?4,revision=revision+1 WHERE server_id=?1 AND channel_id=?2",params![state.server_id,channel,req.epoch,req.key_id])?;
     } else if inserted > 0 {
         conn.execute(
@@ -598,9 +609,10 @@ pub fn get_wraps(
         .device_id
         .as_deref()
         .ok_or_else(|| E2eError::BadRequest("device_id is required".into()))?;
-    require_device(conn, state.server_id, pid, device)?;
+    super::channel_manifest::require_certified_device(conn,state,pid,device)?;
+    let migration=q.migration_requested()?;
     let current = read_state(conn, state, channel)?;
-    let mut stmt=conn.prepare("SELECT epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256,(SELECT e.authority_namespace FROM channel_key_epochs e WHERE e.server_id=channel_device_key_wraps.server_id AND e.channel_id=channel_device_key_wraps.channel_id AND e.epoch=channel_device_key_wraps.epoch) FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch>?5 ORDER BY epoch LIMIT ?6")?;
+    let mut stmt=conn.prepare("SELECT epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256,(SELECT e.authority_namespace FROM channel_key_epochs e WHERE e.server_id=channel_device_key_wraps.server_id AND e.channel_id=channel_device_key_wraps.channel_id AND e.epoch=channel_device_key_wraps.epoch) FROM channel_device_key_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND epoch>?5 AND crypto_version=3 ORDER BY epoch LIMIT ?6")?;
     let mut wraps=stmt.query_map(params![state.server_id,channel,pid,device,q.after_epoch.unwrap_or(0),limit+1],|r|Ok(json!({"epoch":r.get::<_,i64>(0)?,"key_id":r.get::<_,String>(1)?,"recipient_device_id":device,"sender_pseudonym_id":r.get::<_,String>(2)?,"sender_device_id":r.get::<_,String>(3)?,"wrapped_key_b64":r.get::<_,String>(4)?,"authorization_sha256":r.get::<_,Option<String>>(5)?,"authority_namespace":r.get::<_,String>(6)?})))?.collect::<Result<Vec<_>,_>>()?;
     for wrap in &mut wraps {
         wrap["authorization"] = json!(super::channel_manifest::receipt(
@@ -616,15 +628,22 @@ pub fn get_wraps(
     } else {
         Value::Null
     };
+    if !migration{
+        return Ok(json!({"state":current,"wraps":wraps,"next_after_epoch":next,"legacy_device_wraps":[],
+            "next_legacy_cursor":null,"legacy_wraps":[],"next_legacy_wrap_after_epoch":null,
+            "classical_device_wraps":[],"next_classical_cursor":null}));
+    }
     let mut stmt=conn.prepare("SELECT epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256,(SELECT e.authority_namespace FROM channel_legacy_key_candidates e WHERE e.server_id=channel_legacy_device_wraps.server_id AND e.channel_id=channel_legacy_device_wraps.channel_id AND e.epoch=channel_legacy_device_wraps.epoch AND e.key_id=channel_legacy_device_wraps.key_id) FROM channel_legacy_device_wraps WHERE server_id=?1 AND channel_id=?2 AND recipient_pseudonym_id=?3 AND recipient_device_id=?4 AND (epoch>?5 OR(epoch=?5 AND key_id>?6)) ORDER BY epoch,key_id LIMIT ?7")?;
     let mut legacy_devices=stmt.query_map(params![state.server_id,channel,pid,device,q.legacy_after_epoch.unwrap_or(0),q.legacy_after_key_id.as_deref().unwrap_or(""),limit+1],|r|Ok(json!({"epoch":r.get::<_,i64>(0)?,"key_id":r.get::<_,String>(1)?,"recipient_device_id":device,"sender_pseudonym_id":r.get::<_,String>(2)?,"sender_device_id":r.get::<_,String>(3)?,"wrapped_key_b64":r.get::<_,String>(4)?,"authorization_sha256":r.get::<_,Option<String>>(5)?,"authority_namespace":r.get::<_,String>(6)?})))?.collect::<Result<Vec<_>,_>>()?;
     for wrap in &mut legacy_devices {
-        wrap["authorization"] = json!(super::channel_manifest::receipt(
-            conn,
-            state,
-            channel,
-            wrap["authorization_sha256"].as_str()
-        )?);
+        // These bytes are exposed solely to explicit recovery. A retained
+        // classical receipt is provenance, never a current key authorization.
+        let raw:Option<String>=match wrap["authorization_sha256"].as_str(){
+            Some(digest)=>conn.query_row("SELECT receipt_json FROM channel_key_authorizations WHERE server_id=?1 AND channel_id=?2 AND authorization_sha256=?3",
+                params![state.server_id,channel,digest],|r|r.get(0)).optional()?,None=>None};
+        wrap["authorization"]=match raw{Some(raw)if raw.len()<=1024*1024=>serde_json::from_str(&raw)
+            .map_err(|_|E2eError::Forbidden("retained recovery receipt is malformed".into()))?,
+            Some(_)=>return Err(E2eError::Forbidden("retained recovery receipt exceeds its bound".into())),None=>Value::Null};
     }
     let next_legacy = if legacy_devices.len() > limit as usize {
         legacy_devices.pop();
@@ -643,9 +662,23 @@ pub fn get_wraps(
             next_legacy_wrap = legacy.last().unwrap()["epoch"].clone();
         }
     }
-    Ok(
-        json!({"state":current,"wraps":wraps,"next_after_epoch":next,"legacy_device_wraps":legacy_devices,"next_legacy_cursor":next_legacy,"legacy_wraps":legacy,"next_legacy_wrap_after_epoch":next_legacy_wrap}),
-    )
+    // The current certified requester can recover only its own retained
+    // ciphertext across former device IDs. Old rows never become current.
+    let mut stmt=conn.prepare("SELECT w.epoch,w.key_id,w.recipient_device_id,w.sender_pseudonym_id,w.sender_device_id,w.wrapped_key_b64,w.authorization_sha256,e.authority_namespace,d.x25519_pub_hex,d.device_certificate FROM channel_device_key_wraps w JOIN channel_key_epochs e ON e.server_id=w.server_id AND e.channel_id=w.channel_id AND e.epoch=w.epoch LEFT JOIN member_device_keys d ON d.server_id=w.server_id AND d.pseudonym_id=w.recipient_pseudonym_id AND d.device_id=w.recipient_device_id WHERE w.server_id=?1 AND w.channel_id=?2 AND w.recipient_pseudonym_id=?3 AND w.crypto_version=2 AND (w.epoch>?4 OR(w.epoch=?4 AND w.recipient_device_id>?5)) ORDER BY w.epoch,w.recipient_device_id LIMIT ?6")?;
+    let mut classical=stmt.query_map(params![state.server_id,channel,pid,q.classical_after_epoch.unwrap_or(0),
+        q.classical_after_device_id.as_deref().unwrap_or(""),limit+1],|r|Ok(json!({
+            "epoch":r.get::<_,i64>(0)?,"key_id":r.get::<_,String>(1)?,"recipient_device_id":r.get::<_,String>(2)?,
+            "sender_pseudonym_id":r.get::<_,String>(3)?,"sender_device_id":r.get::<_,String>(4)?,
+            "wrapped_key_b64":r.get::<_,String>(5)?,"authorization_sha256":r.get::<_,Option<String>>(6)?,
+            "authority_namespace":r.get::<_,String>(7)?,"x25519_pub_hex":r.get::<_,Option<String>>(8)?,
+            "device_certificate":r.get::<_,Option<String>>(9)?
+        })))?.collect::<Result<Vec<_>,_>>()?;
+    let next_classical=if classical.len()>limit as usize{classical.pop();let last=classical.last().unwrap();
+        json!({"epoch":last["epoch"],"device_id":last["recipient_device_id"]})}else{Value::Null};
+    Ok(json!({"state":current,"wraps":wraps,"next_after_epoch":next,"legacy_device_wraps":legacy_devices,
+        "next_legacy_cursor":next_legacy,"legacy_wraps":legacy,"next_legacy_wrap_after_epoch":next_legacy_wrap,
+        "classical_device_wraps":classical,"next_classical_cursor":next_classical}))
+
 }
 
 /// Shared upload/send gate; caller owns the IMMEDIATE transaction.
@@ -680,7 +713,7 @@ pub fn require_current_encrypted_epoch(
             "sender has no admitted device in the channel manifest".into(),
         ));
     }
-    let signed_epoch:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND manifest_hash IS NOT NULL)",params![state.server_id,channel,epoch,key_id],|r|r.get(0))?;
+    let signed_epoch:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND manifest_hash IS NOT NULL AND crypto_version=3)",params![state.server_id,channel,epoch,key_id],|r|r.get(0))?;
     if !manifest.e2e_enabled || !signed_epoch {
         return Err(conflict(
             "a signed encryption policy and fresh authorized epoch are required",
@@ -692,19 +725,51 @@ pub fn require_current_encrypted_epoch(
     }
     Ok(())
 }
+pub(crate) fn hybrid_wrap_header(bytes:&[u8])->bool{
+    bytes.len()==1228&&&bytes[..8]==b"ANXWRP3\0"&&bytes[8..10]==[0,1]&&bytes[10]==1&&bytes[11..16].iter().all(|v|*v==0)
+}
+pub(crate) fn verify_public_wrap_binding(encoded:&str,receipt:&super::channel_manifest::WrapReceipt,
+    recipient:&crate::device_certificates::DeviceCertificate)->Result<(),E2eError>{
+    if encoded.len()!=1640{return Err(E2eError::BadRequest("hybrid wrap length differs from the current suite".into()));}
+    let bytes=STANDARD.decode(encoded).map_err(|_|E2eError::BadRequest("invalid hybrid wrap encoding".into()))?;
+    if !hybrid_wrap_header(&bytes)||STANDARD.encode(&bytes)!=encoded{return Err(E2eError::BadRequest("invalid hybrid wrap header".into()));}
+    let composite=crate::device_authority::decode_hex(&(recipient.ml_kem768_pub_hex.clone()+&recipient.x25519_pub_hex),1216)
+        .map_err(|_|E2eError::Forbidden("recipient composite key is malformed".into()))?;
+    let certificate_sha256=crate::device_certificates::certificate_digest(recipient);
+    let metadata=json!(["annex-key-wrap-v3",super::channel_manifest::SUITE,receipt.authority_identity,
+        receipt.channel_id,receipt.epoch,receipt.key_id,recipient.pseudonym_id,recipient.device_id,
+        receipt.manifest_hash,receipt.sender_certificate_sha256,certificate_sha256,hex::encode(Sha256::digest(composite))]);
+    let digest=Sha256::digest(metadata.to_string().as_bytes());
+    if bytes[16..48]!=digest[..]{return Err(E2eError::Forbidden("hybrid wrap public scope differs from its signed authorization".into()));}
+    Ok(())
+}
+/// Explicit archival writes preserve a disabled channel policy while requiring
+/// the same fresh PQ epoch and current signed moderator authority.
+pub fn require_migration_epoch(conn:&Connection,state:&AppState,channel:&str,pid:&str,epoch:i64,key_id:&str)->Result<(),E2eError>{
+    require_member(conn,state,channel,pid)?;
+    let current=read_state(conn,state,channel)?;
+    let manifest=super::channel_manifest::projection(conn,state,channel)?.ok_or_else(||E2eError::Forbidden("migration requires a signed current manifest".into()))?;
+    if !manifest.moderator(pid)||epoch!=current.current_epoch||epoch!=current.required_epoch
+        ||current.current_key_id.as_deref()!=Some(key_id)||current.current_epoch==0{
+        return Err(E2eError::Forbidden("migration requires the current moderator and fresh PQ epoch".into()));
+    }
+    let admitted:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND crypto_version=3 AND manifest_hash IS NOT NULL)",
+        params![state.server_id,channel,epoch,key_id],|r|r.get(0))?;
+    if !admitted{return Err(E2eError::Forbidden("migration key epoch is not PQ-authorized".into()));}Ok(())
+}
 /// Validate canonical wire encoding independently of channel state. Returns the
 /// clear epoch header only; the blind server cannot authenticate the AEAD tag.
 pub fn parse_message_body(body: &str) -> Result<(i64, String), E2eError> {
     let parts: Vec<_> = body.split(':').collect();
     if parts.len() != 4
-        || parts[0] != "e2e2"
+        || parts[0] != "e2e3"
         || parts[1].is_empty()
         || parts[1].starts_with('0')
         || !parts[1].bytes().all(|b| b.is_ascii_digit())
         || !lower_hex(parts[2])
     {
         return Err(E2eError::BadRequest(
-            "encrypted channels require canonical e2e2 message bodies".into(),
+            "encrypted channels require canonical e2e3 message bodies".into(),
         ));
     }
     let epoch = parts[1]
@@ -738,7 +803,11 @@ pub fn validate_message_body(
             ));
         }
     }
+    if body.starts_with("e2e1:")||body.starts_with("e2e2:")||body.starts_with("annex.message.v1:"){
+        return Err(E2eError::BadRequest("retained classical content requires explicit post-quantum migration".into()));
+    }
     if !current.e2e_enabled {
+        if body.starts_with("e2e3:"){return Err(E2eError::BadRequest("disabled channels accept encrypted bodies only through migration".into()));}
         return Ok(None);
     }
     let (epoch, key) = parse_message_body(body)?;

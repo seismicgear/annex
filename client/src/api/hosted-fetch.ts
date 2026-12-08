@@ -1,12 +1,20 @@
 import { HostTunnel, hostedRoute } from '../lib/host-tunnel';
+import { nativeHttpAvailable, nativeHttpFetch } from './native-http';
 
 /** Encrypt every hosted request before it reaches the public router.
- * Direct server requests retain fetch semantics. A disconnected write is never
+ * Direct remote requests use the admitted native provider. A disconnected write is never
  * automatically replayed: its outcome may already have reached the host.
  */
 export function transportFetch(url: string, init?: RequestInit): Promise<Response> {
   const route = hostedRoute(url);
-  if (!route) return fetch(url, init);
+  if (!route) {
+    const target = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.href);
+    const loopback = target.hostname === 'localhost' || target.hostname === '[::1]'
+      || /^127\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}$/.test(target.hostname);
+    if (target.protocol === 'http:' && loopback && !target.username && !target.password) return fetch(url, init);
+    if (target.protocol === 'https:' && nativeHttpAvailable()) return nativeHttpFetch(url, init);
+    return Promise.reject(new Error('This server requires the desktop hybrid TLS transport or its authenticated host invitation.'));
+  }
   return new Promise<Response>((resolve, reject) => {
     let socket: HostTunnel;
     let complete = false, started = false, status = 0, responseSize = 0;

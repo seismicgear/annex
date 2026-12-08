@@ -15,6 +15,7 @@ use annex_rtx::{
     OriginAttestation, ReflectionSummaryBundle, RelayHop,
 };
 use annex_vrp::VrpTransferScope;
+#[cfg(test)]
 use ed25519_dalek::Signer;
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +200,7 @@ pub fn rtx_bundle_content_hash(bundle: &ReflectionSummaryBundle) -> String {
 /// `pubkey_hex` is 64-char hex (32-byte Ed25519 public key); `bundle.signature`
 /// is 128-char hex (64-byte Ed25519 signature). Any decode/length/verify
 /// failure returns `Err`.
+#[cfg(test)]
 pub fn verify_bundle_author_signature(
     bundle: &ReflectionSummaryBundle,
     pubkey_hex: &str,
@@ -233,6 +235,7 @@ pub fn verify_bundle_author_signature(
 /// Produces the hex Ed25519 author signature for a bundle given the agent's
 /// 32-byte signing key. The counterpart to [`verify_bundle_author_signature`] —
 /// exposed so an agent client (and the tests) can sign bundles correctly.
+#[cfg(test)]
 pub fn sign_bundle_author(
     bundle: &ReflectionSummaryBundle,
     signing_key_bytes: &[u8; 32],
@@ -271,6 +274,7 @@ pub fn rtx_relay_signing_payload(
 /// per peer is not an optimisation — a per-peer attestation over a
 /// scope-stripped bundle would commit to the absence of the chain, and the next
 /// hop could then never tell a stripped bundle from one that never had a chain.
+#[cfg(test)]
 pub fn sign_origin_attestation(
     bundle: &ReflectionSummaryBundle,
     origin_server: &str,
@@ -329,7 +333,7 @@ impl RtxService {
         bundle: ReflectionSummaryBundle,
     ) -> Result<PublishResponse, ApiError> {
         // 1. Validate bundle structure
-        validate_bundle_structure(&bundle).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
 
         // 2. Verify sender matches bundle source_pseudonym
         let IdentityContext(ref auth) = *identity;
@@ -351,10 +355,12 @@ impl RtxService {
         let bundle_id = bundle.bundle_id.clone();
         let state = self.state.clone();
 
-        let (delivered_count, deliveries) = tokio::task::spawn_blocking({
+        let (delivered_count, deliveries) = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
             let bundle = bundle.clone();
             move || -> Result<(usize, Vec<(String, String)>), ApiError> {
+                crate::federation_authority::with_transaction(&state, || {
+                let result = (|| -> Result<(usize, Vec<(String, String)>), ApiError> {
                 let mut conn = state.pool.get().map_err(|e| {
                     ApiError::InternalServerError(format!("db connection failed: {e}"))
                 })?;
@@ -381,30 +387,21 @@ impl RtxService {
                     ))
                 })?;
 
-                // 4b. Per-agent author signature (AUDIT P4-FED-1). When the
-                //     agent advertised an Ed25519 signing key at VRP handshake,
-                //     the bundle's `signature` MUST be a valid author signature
-                //     over every content field — proving authorship and that no
-                //     field was altered. Legacy agents with no key on file fall
-                //     back to the structural-only check (the signature is still
-                //     length-validated by `validate_bundle_structure`), so this
-                //     does not break agents that pre-date the handshake field.
-                if let Some(pubkey) = agent.signing_pubkey.as_deref() {
-                    verify_bundle_author_signature(&bundle, pubkey)?;
-                } else {
-                    tracing::warn!(
-                        pseudonym = %bundle.source_pseudonym,
-                        "RTX publish from an agent with no signing_pubkey on file — \
-                         author signature not cryptographically verified (legacy agent)"
-                    );
-                }
-
                 let handshake_id = agent.accepted_handshake_id.ok_or_else(|| {
                     ApiError::Forbidden("RTX publish requires a current accepted VRP handshake; re-handshake and sign the returned handshakeRef".to_string())
                 })?;
                 if bundle.vrp_handshake_ref != crate::api_vrp::accepted_handshake_ref(state.server_id, handshake_id) {
                     return Err(ApiError::Forbidden("RTX handshake reference is stale or does not belong to this author; use the current accepted handshakeRef".to_string()));
                 }
+
+                if let Err(error) = validate_bundle_structure(&bundle) {
+            if annex_rtx::author::AuthorEnvelope::decode(&bundle.signature).is_err() {
+                return Err(ApiError::Unauthorized("invalid current author signature envelope".into()));
+            }
+            return Err(ApiError::BadRequest(error.to_string()));
+        }
+                crate::rtx_authority::verify_local_bundle(&tx, &state, &bundle, handshake_id)
+                    .map_err(|_| ApiError::Unauthorized("current author enrollment or dual signature rejected the bundle".into()))?;
 
                 // 5. Parse and validate transfer scope
                 let sender_scope =
@@ -500,7 +497,8 @@ impl RtxService {
                     // commitment, while only the sender-authorized scoped body
                     // enters the queue. A broader peer may never restore it.
                     super::rtx_contract::retain(&tx, &state, &stored_bundle, &rtx_contract).map_err(ApiError::Forbidden)?;
-                    let provenance = local_origin_provenance_with_contract(&state, &bundle, &rtx_contract);
+                    let provenance = local_origin_provenance_with_contract(&state, &bundle, &rtx_contract)
+                        .map_err(|_| ApiError::Unauthorized("current origin authority refused the bundle".into()))?;
                     enqueue_rtx_bundle_onwards(&tx, &state, &stored_bundle, &provenance)
                         .map_err(ApiError::InternalServerError)?;
                 }
@@ -632,8 +630,13 @@ impl RtxService {
                 }
 
                 let count = deliveries.len();
+                crate::federation_authority::before_commit(&state)
+                    .map_err(|_| ApiError::Unauthorized("author authority retired before publication".into()))?;
                 tx.commit().map_err(|e| ApiError::InternalServerError(format!("failed to commit RTX publication: {e}")))?;
                 Ok((count, deliveries))
+                })();
+                result.map_err(anyhow::Error::new)
+                }).map_err(|error| error.downcast::<ApiError>().unwrap_or_else(|_| ApiError::Unauthorized("native author authority changed".into())))
             }
         })
         .await
@@ -665,7 +668,7 @@ impl RtxService {
         let pseudonym = auth.pseudonym_id.clone();
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking({
+        crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
             let pseudonym = pseudonym.clone();
             let domain_filters = req.domain_filters.clone();
@@ -758,7 +761,7 @@ impl RtxService {
         let pseudonym = auth.pseudonym_id.clone();
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        crate::federation_application::spawn_blocking(state.clone(), move || -> Result<(), ApiError> {
             let conn = state
                 .pool
                 .get()
@@ -788,7 +791,7 @@ impl RtxService {
         let pseudonym = auth.pseudonym_id.clone();
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<Option<SubscriptionInfo>, ApiError> {
+        crate::federation_application::spawn_blocking(state.clone(), move || -> Result<Option<SubscriptionInfo>, ApiError> {
             let conn = state
                 .pool
                 .get()
@@ -845,7 +848,7 @@ impl RtxService {
             offset,
         };
 
-        tokio::task::spawn_blocking(move || -> Result<TransferLogResponse, ApiError> {
+        crate::federation_application::spawn_blocking(state.clone(), move || -> Result<TransferLogResponse, ApiError> {
             let conn = state
                 .pool
                 .get()
@@ -888,7 +891,7 @@ impl RtxService {
     pub async fn governance_summary(&self) -> Result<GovernanceSummaryResponse, ApiError> {
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<GovernanceSummaryResponse, ApiError> {
+        crate::federation_application::spawn_blocking(state.clone(), move || -> Result<GovernanceSummaryResponse, ApiError> {
             let conn = state
                 .pool
                 .get()
@@ -944,50 +947,38 @@ pub(crate) fn rtx_peer_url_is_private_or_reserved(base_url: &str, allow_private:
 /// bundle. Normal publication enqueues within its storage transaction instead.
 /// This function persists relay obligations; the shared outbox worker sends them.
 pub async fn relay_rtx_bundles(state: Arc<AppState>, bundle: ReflectionSummaryBundle) {
-    let provenance = local_origin_provenance(&state, &bundle);
-    relay_rtx_bundle_onwards(state, bundle, provenance).await
+    let contract = match state.pool.get().map_err(|e| e.to_string()).and_then(|conn| {
+        super::rtx_contract::agent_contract(&conn, &state, &bundle.source_pseudonym)
+    }) {
+        Ok(contract) => contract,
+        Err(_) => { tracing::warn!("RTX origin contract is no longer current"); return; }
+    };
+    match local_origin_provenance_with_contract(&state, &bundle, &contract) {
+        Ok(provenance) => relay_rtx_bundle_onwards(state, bundle, provenance).await,
+        Err(_) => tracing::warn!("RTX origin authority rejected relay publication"),
+    }
 }
 
 fn local_origin_provenance_with_contract(
     state: &AppState,
     bundle: &ReflectionSummaryBundle,
     contract: &annex_vrp::NegotiatedRtxContract,
-) -> BundleProvenance {
+) -> Result<BundleProvenance, String> {
     use sha2::{Digest, Sha256};
-    let mut provenance = local_origin_provenance(state, bundle);
-    let attestation = provenance
-        .origin
-        .as_mut()
-        .expect("local origin attestation");
-    attestation.version = 3;
-    attestation.contract = Some(contract.clone());
-    let payload = annex_rtx::origin_attestation_payload_v3(
-        bundle,
-        &provenance.origin_server,
-        &attestation.reasoning_commitment,
-        attestation.max_hops,
-        contract,
-    );
-    attestation.signature = hex::encode(
-        state
-            .signing_key
-            .sign(&Sha256::digest(payload.as_bytes()))
-            .to_bytes(),
-    );
-    provenance
-}
-
-fn local_origin_provenance(state: &AppState, bundle: &ReflectionSummaryBundle) -> BundleProvenance {
     let origin_server = state.get_public_url();
     let max_hops = state.federation_config.rtx_max_hops;
-    let attestation = sign_origin_attestation(bundle, &origin_server, &state.signing_key, max_hops);
-    BundleProvenance {
-        origin_server,
-        relay_path: Vec::new(),
-        bundle_id: bundle.bundle_id.clone(),
-        hops: Vec::new(),
-        origin: Some(attestation),
-    }
+    let reasoning_commitment = annex_rtx::reasoning_commitment(bundle.reasoning_chain.as_deref());
+    let payload = annex_rtx::origin_attestation_payload_v3(
+        bundle, &origin_server, &reasoning_commitment, max_hops, contract,
+    );
+    let signature = crate::federation_authority::sign(state, "annex-federation", &Sha256::digest(payload.as_bytes()))
+        .map_err(|_| "current origin issuer rejected the bundle".to_string())?;
+    Ok(BundleProvenance {
+        origin_server, relay_path: Vec::new(), bundle_id: bundle.bundle_id.clone(), hops: Vec::new(),
+        origin: Some(OriginAttestation {
+            version: 3, signature, reasoning_commitment, max_hops, contract: Some(contract.clone()),
+        }),
+    })
 }
 
 /// Forward a bundle to every eligible peer, extending the provenance chain by
@@ -1007,14 +998,18 @@ pub async fn relay_rtx_bundle_onwards(
     bundle: ReflectionSummaryBundle,
     provenance: BundleProvenance,
 ) {
-    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        let mut conn = state.pool.get().map_err(|e| e.to_string())?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        let count = enqueue_rtx_bundle_onwards(&tx, &state, &bundle, &provenance)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(count)
+    if crate::rtx_authority::refresh_for_delivery(state.clone(), &bundle).await.is_err() {
+        tracing::warn!("RTX origin author is no longer current");
+        return;
+    }
+    let result = crate::federation_application::spawn_blocking(state.clone(), move || -> Result<usize, String> {
+        crate::federation_authority::with_transaction(&state, || {
+            let mut conn = state.pool.get()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let count = enqueue_rtx_bundle_onwards(&tx, &state, &bundle, &provenance).map_err(anyhow::Error::msg)?;
+            crate::federation_authority::before_commit(&state)?;
+            tx.commit()?; Ok(count)
+        }).map_err(|e| e.to_string())
     })
     .await;
     if !matches!(result, Ok(Ok(_))) {
@@ -1030,6 +1025,8 @@ pub(crate) fn enqueue_rtx_bundle_onwards(
     bundle: &ReflectionSummaryBundle,
     provenance: &BundleProvenance,
 ) -> Result<usize, String> {
+    crate::rtx_authority::verify_remote_bundle(conn, state, bundle)
+        .map_err(|_| "current author authority rejected queued RTX".to_string())?;
     let policy = state
         .policy
         .read()
@@ -1230,7 +1227,8 @@ pub(crate) fn enqueue_rtx_bundle_onwards(
         let hop_signature = {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(hop_payload.as_bytes());
-            hex::encode(state.signing_key.sign(&digest).to_bytes())
+            crate::federation_authority::sign(state, "annex-federation", &digest)
+                .map_err(|_| "current relay issuer rejected the hop".to_string())?
         };
 
         let mut hops = provenance.hops.clone();
@@ -1251,10 +1249,8 @@ pub(crate) fn enqueue_rtx_bundle_onwards(
             origin: Some(attestation.clone()),
         };
 
-        // The legacy envelope signature, kept populated for one release so a
-        // peer that only knows how to verify THIS still accepts the envelope.
-        // It covers the mirrored `relay_path`, which is why it cannot be the
-        // thing a multi-hop receiver trusts.
+        // The current relay signature covers the original envelope bytes;
+        // every original and hop token remains independently verified.
         let legacy_payload = rtx_relay_signing_payload(
             &bundle.bundle_id,
             &local_url,
@@ -1262,8 +1258,8 @@ pub(crate) fn enqueue_rtx_bundle_onwards(
             &outbound_provenance.relay_path,
             &content_hash,
         );
-        let signature_hex =
-            hex::encode(state.signing_key.sign(legacy_payload.as_bytes()).to_bytes());
+        let signature_hex = crate::federation_authority::sign(state, "annex-federation", legacy_payload.as_bytes())
+            .map_err(|_| "current relay issuer rejected the envelope".to_string())?;
 
         let envelope = FederatedRtxEnvelope {
             bundle: scoped_bundle,

@@ -1,0 +1,35 @@
+[package]
+name = "annex-pq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.89"
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "getrandom", "pkcs8", "zeroize"] }
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["alloc", "zeroize"] }
+signature = { version = "=3.0.0", features = ["rand_core"] }
+getrandom = { version = "=0.4.1", features = ["sys_rng"] }
+zeroize = "=1.8.2"
+sha2 = "=0.11.1"
+hkdf = "=0.13.0"
+chacha20poly1305 = "=0.10.1"
+fs2 = "=0.4.3"
+tokio = { workspace = true, features = ["net", "time", "io-util"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+rustls-native-certs = "=0.8.4"
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+url = "=2.5.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_Threading"
+] }
+

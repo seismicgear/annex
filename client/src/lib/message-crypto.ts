@@ -165,7 +165,9 @@ export async function encryptForWire(channelId: string, plaintext: string): Prom
 
 export async function encryptEditForWire(channelId: string, plaintext: string, previousWire?: string): Promise<string> {
   if (isChannelE2eUnknown(channelId)) throw new Error('Channel encryption status is unavailable. Retry before editing.');
-  if (!previousWire?.startsWith('e2e2:') || isChannelE2e(channelId)) return encryptForWire(channelId, plaintext);
+  if (previousWire && isE2eBody(previousWire) && !previousWire.startsWith('e2e3:'))
+    throw new Error('Legacy encrypted edits require the explicit migration operation.');
+  if (!previousWire?.startsWith('e2e3:') || isChannelE2e(channelId)) return encryptForWire(channelId, plaintext);
   if (!activePseudonym) throw new Error('No active encryption identity.');
   return getE2eChannelManager(activePseudonym).encryptEdit(channelId, plaintext, previousWire);
 }

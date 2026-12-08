@@ -28,6 +28,8 @@ pub mod authority_directory;
 pub mod authority_reconciliation;
 pub mod channel_authority;
 pub mod channel_manifest;
+pub mod manifest_head;
+pub mod manifest_migration;
 pub mod channel_policy;
 pub mod channel_replication;
 pub mod channel_service;

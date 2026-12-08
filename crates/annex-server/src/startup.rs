@@ -261,60 +261,11 @@ async fn load_voice_profiles(
     count
 }
 
-/// Loads an **optional** capability-circuit verification key.
-///
-/// Unlike the membership key (which is the core authentication primitive and is
-/// hard-required under `enforce_zk_proofs`), the channel-eligibility,
-/// link-pseudonyms, and federation-attestation circuits are opt-in capabilities.
-/// A server that doesn't ship their keys should still boot — the matching
-/// endpoint just returns `503 Service Unavailable`. So a **missing** key is
-/// never a startup error; it disables that one feature.
-///
-/// Path priority: the named env var, otherwise `default_path`. Behaviour:
-///   - file present & parses & (under enforcement) is not the dummy key →
-///     `Some(Arc<vkey>)`.
-///   - file present but parses to the dummy key under enforcement →
-///     `StartupError::DummyVerificationKey` (a dummy verifies any proof, so a
-///     committed/misbundled dummy must fail loudly even for an optional circuit).
-///   - file missing (with OR without enforcement) → `None` plus a warning; the
-///     feature is unavailable and the endpoint returns 503.
-///
-/// Returning `None` (rather than a dummy) is deliberate: a handler that finds
-/// `None` reports "not configured" instead of silently accepting proofs against
-/// a dummy key.
-fn load_circuit_vkey(
-    env_var: &str,
-    default_path: &str,
-    label: &str,
-    enforce_zk_proofs: bool,
-) -> Result<Option<Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>>>, StartupError>
+/// Every active proof relation is bound to its compiled program descriptor.
+fn current_proof_descriptor(circuit: annex_identity::zk::Circuit)
+    -> Result<Arc<annex_identity::zk::ProofDescriptor>, StartupError>
 {
-    let path = std::env::var(env_var).unwrap_or_else(|_| default_path.to_string());
-    match std::fs::read_to_string(&path) {
-        Ok(vkey_json) => {
-            let parsed = annex_identity::zk::parse_verification_key(&vkey_json)
-                .map_err(StartupError::ZkError)?;
-            if enforce_zk_proofs && annex_identity::zk::is_dummy_vkey(&parsed) {
-                return Err(StartupError::DummyVerificationKey { path });
-            }
-            tracing::info!(circuit = label, path = %path, "loaded ZK circuit verification key");
-            Ok(Some(Arc::new(parsed)))
-        }
-        Err(e) => {
-            // Missing optional-circuit key: disable the feature, do NOT fail
-            // startup — even under enforcement. (The core membership key IS
-            // still hard-required; that check lives above this helper.)
-            tracing::warn!(
-                circuit = label,
-                path = %path,
-                error = %e,
-                "ZK circuit verification key not found — this capability is disabled \
-                 and its endpoint will return 503 until the key is provided (e.g. via \
-                 the env override or `node zk/scripts/dev-setup-groth16.js`)."
-            );
-            Ok(None)
-        }
-    }
+    Ok(Arc::new(annex_identity::zk::proof_descriptor(circuit)?))
 }
 
 /// Initializes the tracing subscriber based on logging configuration.
@@ -1023,152 +974,24 @@ pub async fn prepare_server(config: config::Config) -> Result<PreparedServer, St
     // degraded, it is unreproducible.
     install_alignment_scorer()?;
 
-    // Load ZK verification key.
-    //
-    // Priority:
-    // 1. ANNEX_ZK_KEY_PATH env var (explicit path)
-    // 2. Default path: zk/keys/membership_vkey.json
-    //
-    // Behaviour when the file is missing or invalid depends on
-    // `config.security.enforce_zk_proofs`:
-    //   - enforced (default): a missing OR invalid key is `StartupError`.
-    //     The dummy verification key is never used in this mode.
-    //   - unenforced: a missing key falls back to the dummy verification key
-    //     with a loud warning. Invalid (file present but unparseable) is
-    //     still `StartupError` because it signals corruption / tampering and
-    //     is distinct from "no key configured yet". `generate_dummy_vkey()`
-    //     remains exported for tests that explicitly construct an
-    //     `AppState` with `enforce_zk_proofs = false`.
-    let vkey_path = std::env::var("ANNEX_ZK_KEY_PATH")
-        .unwrap_or_else(|_| "zk/keys/membership_vkey.json".to_string());
+    // The maintained hiding STARK verifier and the exact original BN254
+    // relations are compiled with this binary. A downloaded verification key,
+    // dummy key, or retired v1 flag can never install another relation.
     let enforce_zk_proofs = config.security.enforce_zk_proofs;
-    let membership_vkey = match std::fs::read_to_string(&vkey_path) {
-        Ok(vkey_json) => {
-            let parsed = annex_identity::zk::parse_verification_key(&vkey_json)
-                .map_err(StartupError::ZkError)?;
-            // Defence in depth: even if the file parses, refuse to start with a
-            // dummy vkey under enforcement. A dummy vkey would silently accept
-            // every membership proof.
-            if enforce_zk_proofs && annex_identity::zk::is_dummy_vkey(&parsed) {
-                return Err(StartupError::DummyVerificationKey {
-                    path: vkey_path.clone(),
-                });
-            }
-            parsed
-        }
-        Err(e) => {
-            if enforce_zk_proofs {
-                return Err(StartupError::MissingVerificationKey {
-                    path: vkey_path.clone(),
-                    reason: e.to_string(),
-                });
-            }
-            tracing::warn!(
-                path = %vkey_path,
-                error = %e,
-                "ZK verification key not found — using dummy key. \
-                 IDENTITY SECURITY IS DISABLED on this server: \
-                 security.enforce_zk_proofs is false, raw pseudonym auth is \
-                 permitted, and the dummy key cannot verify any real proof. \
-                 This must only happen in development or test runs. \
-                 To restore enforcement: set security.enforce_zk_proofs = true \
-                 (the default) and provide a real key (e.g. via ANNEX_ZK_KEY_PATH \
-                 or `node zk/scripts/dev-setup-groth16.js`)."
-            );
-            annex_identity::zk::generate_dummy_vkey()
-        }
-    };
-
-    // Validate and load v2 vkey if v2 is enabled.
-    //
-    // Recognised versions: "v1" (always implicit; matched the file loaded
-    // above) and "v2" (secret-derived nullifier; loaded here only when
-    // explicitly enabled by `Config::security.enabled_zk_versions`).
-    //
-    // Path priority for v2: ANNEX_ZK_KEY_PATH_V2 env var, otherwise
-    // `zk/keys/membership_v2_vkey.json`. Same enforcement rules as v1: if
-    // `enforce_zk_proofs` is true and v2 is enabled, a missing or invalid
-    // v2 vkey is a hard `StartupError`. If v2 is NOT enabled, this block
-    // does nothing — the server simply rejects v2 payloads at request
-    // time.
-    let mut v2_enabled = false;
-    for ver in &config.security.enabled_zk_versions {
-        match ver.as_str() {
-            "v1" => {}
-            "v2" => v2_enabled = true,
-            other => {
-                return Err(StartupError::UnknownZkVersion {
-                    version: other.to_string(),
-                });
-            }
+    if config.security.enabled_zk_versions.is_empty() {
+        return Err(StartupError::UnknownZkVersion { version: "missing v2".into() });
+    }
+    for version in &config.security.enabled_zk_versions {
+        if version != "v2" {
+            return Err(StartupError::UnknownZkVersion { version: version.clone() });
         }
     }
-    let membership_vkey_v2 = if v2_enabled {
-        let path_v2 = std::env::var("ANNEX_ZK_KEY_PATH_V2")
-            .unwrap_or_else(|_| "zk/keys/membership_v2_vkey.json".to_string());
-        match std::fs::read_to_string(&path_v2) {
-            Ok(vkey_json) => {
-                let parsed = annex_identity::zk::parse_verification_key(&vkey_json)
-                    .map_err(StartupError::ZkError)?;
-                // Same defence-in-depth gate as v1: refuse a dummy v2 vkey under
-                // enforcement.
-                if enforce_zk_proofs && annex_identity::zk::is_dummy_vkey(&parsed) {
-                    return Err(StartupError::DummyVerificationKey { path: path_v2 });
-                }
-                Some(Arc::new(parsed))
-            }
-            Err(e) => {
-                if enforce_zk_proofs {
-                    return Err(StartupError::MissingVerificationKey {
-                        path: path_v2,
-                        reason: format!("(membership v2) {e}"),
-                    });
-                }
-                tracing::warn!(
-                    path = %path_v2,
-                    error = %e,
-                    "v2 ZK verification key not found — using dummy key for v2. \
-                     IDENTITY SECURITY IS DISABLED for v2 proofs on this server. \
-                     security.enforce_zk_proofs is false. \
-                     To restore enforcement: set security.enforce_zk_proofs = true \
-                     and provide the v2 key at ANNEX_ZK_KEY_PATH_V2 (or run \
-                     `node zk/scripts/dev-setup-groth16.js`)."
-                );
-                Some(Arc::new(annex_identity::zk::generate_dummy_vkey()))
-            }
-        }
-    } else {
-        None
-    };
-
-    // Load the capability/linkage/federation ZK circuit verification keys
-    // (AUDIT P4-ID-1). These three circuits prove, in zero knowledge:
-    //   - channel-eligibility: role-gated channel access with identity hidden
-    //   - link-pseudonyms:      voluntary same-identity linkage across topics
-    //   - federation-attestation: a hidden member attesting in a federation ctx
-    //
-    // They follow the SAME enforcement contract as the membership keys: when
-    // `enforce_zk_proofs` is on, a present-but-dummy key is refused; a missing
-    // key is a hard `StartupError`. The default key paths sit beside the
-    // membership keys and can be overridden per-circuit by env var.
-    let channel_eligibility_vkey = load_circuit_vkey(
-        "ANNEX_ZK_KEY_PATH_CHANNEL_ELIGIBILITY",
-        "zk/keys/channel_eligibility_vkey.json",
-        "channel-eligibility",
-        enforce_zk_proofs,
-    )?;
-    let link_pseudonyms_vkey = load_circuit_vkey(
-        "ANNEX_ZK_KEY_PATH_LINK_PSEUDONYMS",
-        "zk/keys/link_pseudonyms_vkey.json",
-        "link-pseudonyms",
-        enforce_zk_proofs,
-    )?;
-    let federation_attestation_vkey = load_circuit_vkey(
-        "ANNEX_ZK_KEY_PATH_FEDERATION_ATTESTATION",
-        "zk/keys/federation_attestation_vkey.json",
-        "federation-attestation",
-        enforce_zk_proofs,
-    )?;
+    use annex_identity::zk::Circuit;
+    let membership_vkey = current_proof_descriptor(Circuit::MembershipV2)?;
+    let membership_vkey_v2 = Some(membership_vkey.clone());
+    let channel_eligibility_vkey = Some(current_proof_descriptor(Circuit::ChannelEligibility)?);
+    let link_pseudonyms_vkey = Some(current_proof_descriptor(Circuit::LinkPseudonyms)?);
+    let federation_attestation_vkey = Some(current_proof_descriptor(Circuit::FederationAttestation)?);
 
     // Load or generate Signing Key.
     // Priority: (1) ANNEX_SIGNING_KEY env var, (2) persistent file on disk, (3) generate + persist.
@@ -1256,7 +1079,7 @@ pub async fn prepare_server(config: config::Config) -> Result<PreparedServer, St
     let state = AppState {
         pool,
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(membership_vkey),
+        membership_vkey,
         membership_vkey_v2: membership_vkey_v2.clone(),
         channel_eligibility_vkey,
         link_pseudonyms_vkey,

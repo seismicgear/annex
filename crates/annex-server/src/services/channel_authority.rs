@@ -8,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ed25519_dalek::Signer;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,6 +68,12 @@ impl From<super::federation_delivery::DeliveryError> for AuthorityError {
             },
         }
     }
+}
+impl From<anyhow::Error> for AuthorityError {
+    fn from(error:anyhow::Error)->Self {Self::Forbidden(error.to_string())}
+}
+impl From<crate::federation_application::AdmissionError> for AuthorityError {
+    fn from(error:crate::federation_application::AdmissionError)->Self{Self::Forbidden(error.to_string())}
 }
 impl From<rusqlite::Error> for AuthorityError {
     fn from(e: rusqlite::Error) -> Self {
@@ -150,36 +155,32 @@ fn decode32(value: &str) -> Result<[u8; 32], AuthorityError> {
         .try_into()
         .map_err(|_| AuthorityError::BadRequest("invalid key length".into()))
 }
+/// A routing key identifies a previously enrolled authority; it is never itself a trust root.
 pub(crate) fn verify(
+    state: &AppState,
     public_key: &str,
     signature: &str,
     value: &Value,
 ) -> Result<(), AuthorityError> {
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&decode32(public_key)?)
-        .map_err(|_| AuthorityError::Forbidden("invalid authority key".into()))?;
-    if signature.len() != 128
-        || !signature
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(AuthorityError::Forbidden(
-            "invalid signature encoding".into(),
-        ));
-    }
-    let bytes = hex::decode(signature)
-        .map_err(|_| AuthorityError::Forbidden("invalid signature".into()))?;
-    let signature = ed25519_dalek::Signature::from_slice(&bytes)
-        .map_err(|_| AuthorityError::Forbidden("invalid signature length".into()))?;
-    key.verify_strict(canonical_json(value).as_bytes(), &signature)
-        .map_err(|_| AuthorityError::Forbidden("authority signature does not verify".into()))
+    crate::federation_authority::verify_current(state, &server_identity(public_key)?,
+        "annex-channel-authority", canonical_json(value).as_bytes(), signature)
+        .map_err(|e| AuthorityError::Forbidden(e.to_string()))
 }
-fn sign(state: &AppState, value: &Value) -> String {
-    hex::encode(
-        state
-            .signing_key
-            .sign(canonical_json(value).as_bytes())
-            .to_bytes(),
-    )
+pub(crate) fn sign(state: &AppState, value: &Value) -> Result<String, AuthorityError> {
+    crate::federation_authority::sign(state, "annex-channel-authority", canonical_json(value).as_bytes())
+        .map_err(|e| AuthorityError::Forbidden(e.to_string()))
+}
+fn verify_record_signature(state: &AppState, bound: &AuthorityBinding, record: &EventRecord,
+    value: &Value, signature: &str) -> Result<(), AuthorityError> {
+    let bytes=canonical_json(value);
+    if let Some(history)=crate::authority_history::for_record(state,record)
+        .map_err(|e|AuthorityError::Forbidden(e.to_string()))? {
+        crate::federation_authority::verify_historical(state,&bound.authority_identity,
+            bytes.as_bytes(),signature,&history)
+    } else {
+        crate::federation_authority::verify(state,&bound.authority_identity,
+            "annex-channel-authority",bytes.as_bytes(),signature)
+    }.map_err(|e|AuthorityError::Forbidden(e.to_string()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -215,7 +216,7 @@ pub struct EventHeader {
     pub created_at: String,
 }
 impl EventHeader {
-    fn signing_value(&self) -> Value {
+    pub(crate) fn signing_value(&self) -> Value {
         json!([
             "annex-channel-authority-event-v1",
             self.version,
@@ -332,7 +333,7 @@ pub fn append_event(
     };
     let event = AuthorityEvent {
         event_hash: header.event_hash(),
-        signature: sign(state, &header.signing_value()),
+        signature: sign(state, &header.signing_value())?,
         header,
         payload,
     };
@@ -345,6 +346,7 @@ pub fn append_event(
 }
 
 pub fn verify_event(
+    state: &AppState,
     bound: &AuthorityBinding,
     event: &AuthorityEvent,
 ) -> Result<(), AuthorityError> {
@@ -369,12 +371,23 @@ pub fn verify_event(
     }
     annex_types::clock::Timestamp::parse_rfc3339(&h.created_at)
         .map_err(|_| AuthorityError::BadRequest("invalid event timestamp".into()))?;
-    verify(
-        &bound.authority_key_hex,
-        &event.signature,
-        &h.signing_value(),
-    )?;
+    verify_record_signature(state, bound, &EventRecord::Present(event.clone()),
+        &h.signing_value(), &event.signature)?;
     validate_snapshot_identifiers(&event.payload)
+}
+
+fn verify_stored_event(conn:&Connection,state:&AppState,channel:&str,event:&AuthorityEvent)->Result<(),AuthorityError>{
+    let bound=binding(conn,state,channel)?;
+    if bound.local_authority {
+        let record=EventRecord::Present(event.clone());
+        let history=crate::authority_history::admit_local_record(state,conn,&bound,&record)?;
+        history.with_scope(state,||Ok(verify_event(state,&bound,event)?))
+            .map_err(AuthorityError::from)
+    } else {
+        let record=EventRecord::Present(event.clone());
+        let history=crate::authority_history::for_stored_record(state,conn,&bound,&record)?;
+        history.with_scope(state,||Ok(verify_event(state,&bound,event)?)).map_err(AuthorityError::from)
+    }
 }
 
 /// A pinned authority signs content, not permission to collide with this
@@ -427,7 +440,7 @@ where
     F: FnOnce(&Transaction<'_>, &AuthorityEvent) -> Result<(), AuthorityError>,
 {
     let bound = binding(tx, state, &event.header.channel_id)?;
-    verify_event(&bound, event)?;
+    verify_event(state, &bound, event)?;
     if bound.local_authority {
         return Err(AuthorityError::Forbidden(
             "local authority cannot import a replica event".into(),
@@ -575,7 +588,7 @@ fn authenticate_request_with_access(
             "requesting identity does not match pinned peer key".into(),
         ));
     }
-    verify(&key, &request.signature, &request.signing_value())?;
+    verify(&state, &key, &request.signature, &request.signing_value())?;
     let attested:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM federated_identities f JOIN platform_identities p ON p.server_id=f.server_id AND p.pseudonym_id=f.pseudonym_id WHERE f.server_id=?1 AND f.remote_instance_id=?2 AND f.pseudonym_id=?3 AND (?4=0 OR p.active=1))",params![state.server_id,peer_id,request.pseudonym_id,require_current],|r|r.get(0))?;
     if !attested && !matches!(access, RequestAccess::ReplicaCleanup) {
         return Err(AuthorityError::Forbidden(
@@ -661,7 +674,7 @@ pub fn event_by_sequence(
         payload: serde_json::from_str(&state.message_cipher().decrypt(&payload)?)
             .map_err(|_| AuthorityError::Internal("stored event payload is corrupt".into()))?,
     };
-    verify_event(&binding(conn, state, channel)?, &event)?;
+    verify_stored_event(conn, state, channel, &event)?;
     Ok(event)
 }
 
@@ -716,6 +729,11 @@ pub enum AuthorityOperation {
     },
     Manifest {
         event: Box<super::channel_manifest::SignedManifestEvent>,
+    },
+    ManifestMigration {
+        version:u8,
+        purpose:String,
+        event:Box<super::channel_manifest::SignedManifestEvent>,
     },
     RevokeDevice {
         device_id: String,
@@ -873,6 +891,14 @@ pub fn accept_operation(
                 json!({"manifest_event":event,"result":result,"state":super::e2e_service::read_state(tx,state,channel)?}),
             )
         }
+        AuthorityOperation::ManifestMigration{version,purpose,event}=>{
+            if version!=3||purpose!="post-quantum-migration"||principal.device_id.as_deref()!=Some(event.signer_device_id.as_str()){
+                return Err(AuthorityError::Forbidden("explicit manifest migration context is invalid".into()));
+            }
+            let result=super::channel_manifest::append_migration(tx,state,channel,pid,&event)?;
+            drain_pending_state(tx,state,channel)?;
+            (EventKind::ManifestChanged,json!({"manifest_event":event,"result":result,"state":super::e2e_service::read_state(tx,state,channel)?}))
+        }
         AuthorityOperation::RevokeDevice { device_id } => {
             super::e2e_service::require_device(tx, state.server_id, pid, &device_id)?;
             tx.execute("UPDATE member_device_keys SET revoked_at=datetime('now') WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND revoked_at IS NULL",params![state.server_id,pid,device_id])?;
@@ -911,7 +937,7 @@ pub fn accept_operation(
             }
             let result = super::e2e_service::store_wraps(tx, state, channel, pid, &wraps)?;
             drain_pending_state(tx, state, channel)?;
-            let kind = if wraps.operation == "commit_epoch" {
+            let kind = if matches!(wraps.operation.as_str(),"commit_epoch"|"commit_migration_epoch") {
                 EventKind::EpochCommitted
             } else if wraps.operation.contains("history") || wraps.operation.contains("legacy") {
                 EventKind::HistoryAdmitted
@@ -1074,8 +1100,9 @@ pub async fn receive_operation(
     state: Arc<AppState>,
     request: SignedRequest,
 ) -> Result<OperationReceipt, AuthorityError> {
+    super::manifest_migration::prepare_remote(state.clone(),&request).await?;
     let working_state = state.clone();
-    let (receipt, inserted) = tokio::task::spawn_blocking(move || {
+    let (receipt, inserted) = crate::federation_application::spawn_transaction(state.clone(), move || {
         let state = working_state;
         let mut conn = state
             .pool
@@ -1110,8 +1137,8 @@ pub async fn receive_operation(
             record,
             signature: String::new(),
         };
-        receipt.signature = sign(&state, &receipt.signing_value());
-        tx.commit()?;
+        receipt.signature = sign(&state, &receipt.signing_value())?;
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;
         Ok::<_, AuthorityError>((receipt, inserted))
     })
     .await
@@ -1140,7 +1167,7 @@ pub struct OperationReceipt {
     pub signature: String,
 }
 impl OperationReceipt {
-    fn signing_value(&self) -> Value {
+    pub(crate) fn signing_value(&self) -> Value {
         json!([
             "annex-authority-operation-receipt-v1",
             self.version,
@@ -1155,6 +1182,7 @@ impl OperationReceipt {
     }
     pub fn verify(
         &self,
+        state: &AppState,
         bound: &AuthorityBinding,
         request: &SignedRequest,
     ) -> Result<(), AuthorityError> {
@@ -1170,9 +1198,10 @@ impl OperationReceipt {
                 "authority receipt does not match the exact authenticated request".into(),
             ));
         }
-        self.verify_signature(bound)
+        let history=crate::authority_history::admit_receipt(state,bound,request,self)?;
+        history.with_scope(state,||Ok(self.verify_signature(state,bound)?)).map_err(AuthorityError::from)
     }
-    pub fn verify_signature(&self, bound: &AuthorityBinding) -> Result<(), AuthorityError> {
+    pub fn verify_signature(&self, state:&AppState, bound: &AuthorityBinding) -> Result<(), AuthorityError> {
         if self.version != 1
             || self.authority_identity != bound.authority_identity
             || self.channel_id != bound.channel_id
@@ -1183,12 +1212,8 @@ impl OperationReceipt {
                 "authority receipt binding mismatch".into(),
             ));
         }
-        verify(
-            &bound.authority_key_hex,
-            &self.signature,
-            &self.signing_value(),
-        )?;
-        verify_record(bound, &self.record)
+        verify(state,&bound.authority_key_hex,&self.signature,&self.signing_value())?;
+        verify_record(state,bound,&self.record)
     }
 }
 
@@ -1675,7 +1700,7 @@ pub async fn receive_read_permit(
     state: Arc<AppState>,
     request: ReadPermitRequest,
 ) -> Result<SignedReadPermit, AuthorityError> {
-    tokio::task::spawn_blocking(move || {
+    crate::federation_application::spawn_transaction(state.clone(), move || {
         let now = annex_types::clock::Timestamp::now().timestamp();
         if request.version != request.intent.accepted.descriptor.protocol_version()
             || request.version != request.intent.version
@@ -1697,7 +1722,7 @@ pub async fn receive_read_permit(
             &request.originating_server,
             &request.originating_identity,
         )?;
-        verify(&key, &request.signature, &request.signing_value())?;
+        verify(&state, &key, &request.signature, &request.signing_value())?;
         let intent = &request.intent;
         if request.originating_identity != intent.requesting_identity
             && request.originating_identity != intent.accepted.descriptor.origin_identity
@@ -1707,7 +1732,7 @@ pub async fn receive_read_permit(
             ));
         }
         let result = permit_for_intent(&tx, &state, intent, &request.intent_signature)?;
-        tx.commit()?;
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;
         Ok(result)
     })
     .await
@@ -1753,14 +1778,14 @@ pub async fn authorize_attachment_read(
         binding(&conn, &state, &intent.accepted.channel_id)?
     };
     if bound.local_authority {
-        return tokio::task::spawn_blocking(move || {
+        return crate::federation_application::spawn_transaction(state.clone(), move || {
             let mut conn = state
                 .pool
                 .get()
                 .map_err(|e| AuthorityError::Internal(e.to_string()))?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let result = permit_for_intent(&tx, &state, &intent, &intent_signature)?;
-            tx.commit()?;
+            crate::federation_authority::before_commit(&state)?;tx.commit()?;
             Ok(result)
         })
         .await
@@ -1794,7 +1819,7 @@ pub async fn authorize_attachment_read(
         created_at: annex_types::clock::Timestamp::now().timestamp(),
         signature: String::new(),
     };
-    request.signature = sign(&state, &request.signing_value());
+    request.signature = sign(&state, &request.signing_value())?;
     let body =
         serde_json::to_string(&request).map_err(|e| AuthorityError::Internal(e.to_string()))?;
     let response =
@@ -1829,7 +1854,7 @@ pub struct RemovedEvent {
     pub removal_signature: String,
 }
 impl RemovedEvent {
-    fn signing_value(&self) -> Value {
+    pub(crate) fn signing_value(&self) -> Value {
         json!([
             "annex-channel-authority-removed-v1",
             self.header.authority_identity,
@@ -1947,7 +1972,7 @@ pub fn event_record(
             payload: serde_json::from_str(&payload)
                 .map_err(|e| AuthorityError::Internal(e.to_string()))?,
         };
-        verify_event(&binding(conn, state, channel)?, &event)?;
+        verify_stored_event(conn, state, channel, &event)?;
         return Ok(EventRecord::Present(event));
     }
     let bound = binding(conn, state, channel)?;
@@ -1959,7 +1984,8 @@ pub fn event_record(
             )
         })?)
         .map_err(|e| AuthorityError::Internal(e.to_string()))?;
-        verify_record(&bound, &record)?;
+        let history=crate::authority_history::for_stored_record(state,conn,&bound,&record)?;
+        history.with_scope(state,||Ok(verify_record(state,&bound,&record)?))?;
         return Ok(record);
     }
     let removal_seq = removal_seq.ok_or_else(|| {
@@ -1979,13 +2005,13 @@ pub fn event_record(
         removal_hash,
         removal_signature: String::new(),
     };
-    removed.removal_signature = sign(state, &removed.signing_value());
+    removed.removal_signature = sign(state, &removed.signing_value())?;
     Ok(EventRecord::Removed(removed))
 }
 
-pub fn verify_record(bound: &AuthorityBinding, record: &EventRecord) -> Result<(), AuthorityError> {
+pub fn verify_record(state: &AppState, bound: &AuthorityBinding, record: &EventRecord) -> Result<(), AuthorityError> {
     match record {
-        EventRecord::Present(event) => verify_event(bound, event),
+        EventRecord::Present(event) => verify_event(state, bound, event),
         EventRecord::Removed(event) => {
             let h = &event.header;
             if h.version != 1
@@ -2006,16 +2032,8 @@ pub fn verify_record(bound: &AuthorityBinding, record: &EventRecord) -> Result<(
                     "invalid removed authority event".into(),
                 ));
             }
-            verify(
-                &bound.authority_key_hex,
-                &event.signature,
-                &h.signing_value(),
-            )?;
-            verify(
-                &bound.authority_key_hex,
-                &event.removal_signature,
-                &event.signing_value(),
-            )
+            verify_record_signature(state,bound,record,&h.signing_value(),&event.signature)?;
+            verify_record_signature(state,bound,record,&event.signing_value(),&event.removal_signature)
         }
     }
 }
@@ -2059,7 +2077,7 @@ pub async fn receive_catchup(
     state: Arc<AppState>,
     request: SignedRequest,
 ) -> Result<CatchupBatch, AuthorityError> {
-    tokio::task::spawn_blocking(move||{
+    crate::federation_application::spawn_transaction(state.clone(), move||{
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Pull {r#type:String,after_seq:i64,limit:usize}
@@ -2104,7 +2122,7 @@ pub async fn receive_catchup(
         };
         if !may_read {
             let mut batch=CatchupBatch{version:1,authority_identity:bound.authority_identity,channel_id:request.channel_id.clone(),request_hash:digest(&request.signing_value()),after_seq:pull.after_seq,head_seq:bound.head_seq,head_hash:bound.head_hash,records:Vec::new(),access_revoked:true,more:false,signature:String::new()};
-            batch.signature=sign(&state,&batch.signing_value());tx.commit()?;return Ok(batch);
+            batch.signature=sign(&state,&batch.signing_value())?;crate::federation_authority::before_commit(&state)?;tx.commit()?;return Ok(batch);
         }
         let mut records=Vec::new();let mut bytes=0usize;
         for seq in (pull.after_seq+1)..=bound.head_seq {
@@ -2120,7 +2138,7 @@ pub async fn receive_catchup(
         }
         let last=records.last().map_or(pull.after_seq,|e|e.header().seq);
         let mut batch=CatchupBatch{version:1,authority_identity:bound.authority_identity,channel_id:request.channel_id.clone(),request_hash:digest(&request.signing_value()),after_seq:pull.after_seq,head_seq:bound.head_seq,head_hash:bound.head_hash,records,access_revoked:false,more:last<bound.head_seq,signature:String::new()};
-        batch.signature=sign(&state,&batch.signing_value());tx.commit()?;Ok(batch)
+        batch.signature=sign(&state,&batch.signing_value())?;crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(batch)
     }).await.map_err(|e|AuthorityError::Internal(e.to_string()))?
 }
 
@@ -2403,6 +2421,14 @@ fn import_wraps(
         AuthorityError::Forbidden("accepted key event precedes its signed member manifest".into())
     })?;
     super::channel_manifest::verify_wrap_receipt(&manifest, &receipt)?;
+    let history=crate::authority_history::for_record(state,&EventRecord::Present(event.clone()))?;
+    let sender=manifest.admitted(&receipt.sender_pseudonym_id,&receipt.sender_device_id)
+        .ok_or_else(||AuthorityError::Forbidden("accepted wrap sender is absent from the signed manifest".into()))?;
+    if let Some(history)=&history{
+        crate::device_certificates::verify_historical_certificate_proof(tx,state,&sender.certificate,&receipt.sender_pseudonym_id,history)?;
+    }else{
+        crate::device_certificates::verify_published_certificate(tx,state,&sender.certificate,&receipt.sender_pseudonym_id)?;
+    }
     if receipt.sender_pseudonym_id != pid
         || receipt.sender_device_id != req.sender_device_id
         || receipt.epoch != req.epoch
@@ -2420,7 +2446,7 @@ fn import_wraps(
         let bytes = STANDARD
             .decode(&wrap.wrapped_key_b64)
             .map_err(|_| AuthorityError::BadRequest("invalid accepted key base64".into()))?;
-        if bytes.len() < 60
+        if !super::e2e_service::hybrid_wrap_header(&bytes)
             || wrap.wrapped_key_b64.len() > 4096
             || STANDARD.encode(&bytes) != wrap.wrapped_key_b64
         {
@@ -2433,6 +2459,12 @@ fn import_wraps(
             .ok_or_else(|| {
                 AuthorityError::Forbidden("accepted key recipient is not admitted".into())
             })?;
+        if let Some(history)=&history{
+            crate::device_certificates::verify_historical_certificate_proof(tx,state,&device.certificate,&wrap.recipient_pseudonym_id,history)?;
+        }else{
+            crate::device_certificates::verify_published_certificate(tx,state,&device.certificate,&wrap.recipient_pseudonym_id)?;
+        }
+        super::e2e_service::verify_public_wrap_binding(&wrap.wrapped_key_b64,&receipt,&device.certificate)?;
         digests.push((
             wrap.recipient_pseudonym_id.clone(),
             wrap.recipient_device_id.clone(),
@@ -2460,10 +2492,10 @@ fn import_wraps(
     if req.operation == "admit_legacy_devices" {
         tx.execute("INSERT OR IGNORE INTO channel_legacy_key_candidates(server_id,channel_id,epoch,key_id,authority_namespace) VALUES(?1,?2,?3,?4,?5)",params![state.server_id,channel,req.epoch,req.key_id,event.payload["result"]["state"]["authority_server"].as_str().ok_or_else(||AuthorityError::BadRequest("legacy key namespace is missing".into()))?])?;
     } else {
-        if req.operation == "commit_epoch" {
-            tx.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device,manifest_hash,authority_namespace) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![state.server_id,channel,req.epoch,req.key_id,req.expected_revision,pid,req.sender_device_id,receipt.manifest_hash,receipt.authority_identity])?;
+        if matches!(req.operation.as_str(),"commit_epoch"|"commit_migration_epoch") {
+            tx.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device,manifest_hash,authority_namespace,crypto_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,3)",params![state.server_id,channel,req.epoch,req.key_id,req.expected_revision,pid,req.sender_device_id,receipt.manifest_hash,receipt.authority_identity])?;
         } else {
-            let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4)",params![state.server_id,channel,req.epoch,req.key_id],|r|r.get(0))?;
+            let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_key_epochs WHERE server_id=?1 AND channel_id=?2 AND epoch=?3 AND key_id=?4 AND crypto_version=3)",params![state.server_id,channel,req.epoch,req.key_id],|r|r.get(0))?;
             if !matches {
                 return Err(AuthorityError::Conflict(
                     "missing committed key epoch before admission".into(),
@@ -2501,7 +2533,7 @@ fn import_wraps(
             }
             continue;
         }
-        let sql=format!("INSERT INTO {table}(server_id,channel_id,epoch,key_id,recipient_pseudonym_id,recipient_device_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)");
+        let sql=format!("INSERT INTO {table}(server_id,channel_id,epoch,key_id,recipient_pseudonym_id,recipient_device_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64,authorization_sha256,crypto_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,3)");
         tx.execute(
             &sql,
             params![
@@ -2550,14 +2582,12 @@ fn materialize_present(
                 serde_json::from_value(event.payload["manifest_event"].clone())
                     .map_err(|e| AuthorityError::BadRequest(e.to_string()))?;
             let previous = super::channel_manifest::projection(tx, state, channel)?;
-            let key = state.membership_vkey_v2.as_ref().ok_or_else(|| {
-                AuthorityError::Forbidden("membership_v2 verifier unavailable".into())
-            })?;
-            let next = super::channel_manifest::verify_transition(
-                previous.as_ref(),
-                &manifest_event,
-                key,
-            )?;
+            let history=crate::authority_history::for_record(state,&EventRecord::Present(event.clone()))?;
+            let next=if let Some(history)=&history {
+                super::channel_manifest::verify_historical_transition(previous.as_ref(),&manifest_event,tx,state,history)?
+            }else{
+                super::channel_manifest::verify_transition(previous.as_ref(),&manifest_event,tx,state)?
+            };
             if manifest_event.authority_identity != event.header.authority_identity
                 || manifest_event.channel_id != *channel
             {
@@ -2803,11 +2833,7 @@ pub fn apply_batch(
             "catch-up batch does not match request, pin or current cursor".into(),
         ));
     }
-    verify(
-        &bound.authority_key_hex,
-        &batch.signature,
-        &batch.signing_value(),
-    )?;
+    verify(state,&bound.authority_key_hex,&batch.signature,&batch.signing_value())?;
     let cleanup_only = request.operation["type"] == "cleanup";
     if cleanup_only && batch.records.iter().any(|record| !cleanup_record(record)) {
         return Err(AuthorityError::Forbidden(
@@ -2829,17 +2855,13 @@ pub fn apply_batch(
         tx.execute("UPDATE channel_authority_outgoing SET status='cancelled',operation_ciphertext=NULL,last_error='authority revoked channel access' WHERE server_id=?1 AND channel_id=?2 AND pseudonym_id=?3 AND status='pending'",params![state.server_id,bound.channel_id,fetch_member])?;
         return Ok(0);
     }
+    let histories=crate::authority_history::admit_batch(state,&bound,request,batch)?;
     let mut seq = bound.head_seq;
     let mut previous = bound.head_hash.clone();
-    for record in &batch.records {
-        apply_verified_record(
-            tx,
-            state,
-            &bound.channel_id,
-            record,
-            fetch_member,
-            fetch_device,
-        )?;
+    for (record,history) in batch.records.iter().zip(&histories) {
+        history.with_scope(state,||Ok(apply_verified_record(
+            tx,state,&bound.channel_id,record,fetch_member,fetch_device,
+        )?))?;
         seq = record.header().seq;
         previous = record.hash().to_owned();
     }
@@ -2876,7 +2898,7 @@ pub(crate) fn apply_verified_record(
             "cannot import into a local authority".into(),
         ));
     }
-    verify_record(&bound, record)?;
+    verify_record(state, &bound, record)?;
     if record.header().seq != bound.head_seq + 1 || record.header().previous_hash != bound.head_hash
     {
         return Err(AuthorityError::Conflict(
@@ -2915,16 +2937,11 @@ pub(crate) fn import_verified_certificate(
     certificate: &crate::device_certificates::DeviceCertificate,
     revoked: Option<&str>,
 ) -> Result<(), AuthorityError> {
-    let key = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| AuthorityError::Forbidden("membership_v2 verifier unavailable".into()))?;
-    let digest = crate::device_certificates::verify_certificate(
-        certificate,
-        &certificate.server_identity,
-        &certificate.pseudonym_id,
-        key,
-    )?;
+    let digest=if let Some(history)=crate::authority_history::for_certificate(state,certificate)? {
+        crate::device_certificates::verify_historical_certificate_proof(tx,state,certificate,&certificate.pseudonym_id,&history)?
+    } else {
+        crate::device_certificates::verify_published_certificate(tx,state,certificate,&certificate.pseudonym_id)?
+    };
     let prior:Option<(Option<String>,Option<String>,String)>=tx.query_row("SELECT revoked_at,certificate_sha256,x25519_pub_hex FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3",params![state.server_id,certificate.pseudonym_id,certificate.device_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((old_revoked, old_digest, old_key)) = &prior {
         if old_key != &certificate.x25519_pub_hex
@@ -2938,7 +2955,7 @@ pub(crate) fn import_verified_certificate(
     }
     let raw = serde_json::to_string(certificate)
         .map_err(|e| AuthorityError::BadRequest(e.to_string()))?;
-    tx.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256,revoked_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(server_id,pseudonym_id,device_id) DO UPDATE SET device_certificate=CASE WHEN member_device_keys.device_certificate IS NULL THEN excluded.device_certificate ELSE member_device_keys.device_certificate END,certificate_sha256=COALESCE(member_device_keys.certificate_sha256,excluded.certificate_sha256),revoked_at=COALESCE(member_device_keys.revoked_at,excluded.revoked_at)",params![state.server_id,certificate.pseudonym_id,certificate.device_id,certificate.x25519_pub_hex,raw,digest,revoked])?;
+    tx.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256,revoked_at,crypto_version,ml_kem768_pub_hex) VALUES(?1,?2,?3,?4,?5,?6,?7,2,?8) ON CONFLICT(server_id,pseudonym_id,device_id) DO UPDATE SET device_certificate=CASE WHEN member_device_keys.device_certificate IS NULL THEN excluded.device_certificate ELSE member_device_keys.device_certificate END,certificate_sha256=COALESCE(member_device_keys.certificate_sha256,excluded.certificate_sha256),revoked_at=COALESCE(member_device_keys.revoked_at,excluded.revoked_at)",params![state.server_id,certificate.pseudonym_id,certificate.device_id,certificate.x25519_pub_hex,raw,digest,revoked,certificate.ml_kem768_pub_hex])?;
     Ok(())
 }
 pub fn record_local_manifest(
@@ -3007,7 +3024,7 @@ pub fn record_local_wraps(
         return Ok(());
     }
     drain_pending_state(tx, state, channel)?;
-    let kind = if request.operation == "commit_epoch" {
+    let kind = if matches!(request.operation.as_str(),"commit_epoch"|"commit_migration_epoch") {
         EventKind::EpochCommitted
     } else {
         EventKind::HistoryAdmitted

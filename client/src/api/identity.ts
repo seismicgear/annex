@@ -9,6 +9,8 @@ import type {
 } from '@/types';
 import { authHeaders, request } from './core';
 import { transportFetch } from './hosted-fetch';
+import { membershipAssertion, membershipAssertionReference } from '@/lib/proof-assertion';
+import { validateMembershipVerification } from '@/lib/membership-verification-input';
 
 const IDENTITY_REQUEST_TIMEOUT_MS = 30_000;
 
@@ -68,6 +70,11 @@ export async function verifyMembership(
   publicSignals: string[],
   v2?: { nullifierHex: string; topicHashHex: string; challengeHex: string },
 ): Promise<VerifyMembershipResponse> {
+  if (!v2) throw new Error('Fresh identity admission requires the current membership relation');
+  validateMembershipVerification(publicSignals, proof);
+  const assertion = membershipAssertion({ version: 3, protocolVersion: 'v2', root_hex: root,
+    commitment_hex: commitment, topic, publicSignals, proof });
+  const expectedReference = await membershipAssertionReference(assertion);
   const body: Record<string, unknown> = { root, commitment, topic, proof, publicSignals };
   if (v2) {
     // v2 (secret-derived nullifier): the server checks publicSignals[2]/[3]
@@ -80,10 +87,12 @@ export async function verifyMembership(
     // same proof finds it already consumed.
     body.challengeHex = v2.challengeHex;
   }
-  return request<VerifyMembershipResponse>('/api/zk/verify-membership', {
+  const response = await request<VerifyMembershipResponse>('/api/zk/verify-membership', {
     method: 'POST',
     body: JSON.stringify(body),
-  }, IDENTITY_REQUEST_TIMEOUT_MS);
+  }, IDENTITY_REQUEST_TIMEOUT_MS, 65536);
+  if (response.assertionRef !== expectedReference) throw new Error('The admitted membership assertion differs from the submitted proof');
+  return response;
 }
 
 /**

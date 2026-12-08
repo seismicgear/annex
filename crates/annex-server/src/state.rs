@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use annex_db::DbPool;
-use annex_identity::zk::{Bn254, VerifyingKey};
+use annex_identity::zk::ProofDescriptor;
 use annex_identity::MerkleTree;
 use annex_types::ServerPolicy;
 use ed25519_dalek::SigningKey;
@@ -30,41 +30,17 @@ pub struct AppState {
     pub pool: DbPool,
     /// In-memory Merkle tree state.
     pub merkle_tree: Arc<Mutex<MerkleTree>>,
-    /// ZK Membership verification key (v1 — commitment-derived nullifier).
-    pub membership_vkey: Arc<VerifyingKey<Bn254>>,
-    /// ZK Membership verification key (v2 — secret-derived nullifier).
-    ///
-    /// `Some` only when `"v2"` is in `Config::security.enabled_zk_versions`
-    /// at boot. The server uses this to verify proofs whose `protocol_version`
-    /// field is `"v2"`; an incoming `"v2"` payload on a server where this is
-    /// `None` is rejected with `409 Conflict`. v1 and v2 are NEVER merged
-    /// silently — each proof is dispatched to exactly one verifier by its
-    /// declared protocol version.
-    pub membership_vkey_v2: Option<Arc<VerifyingKey<Bn254>>>,
-    /// ZK channel-eligibility verification key (AUDIT P4-ID-1).
-    ///
-    /// Verifies proofs that the holder is a member whose committed role equals
-    /// the role a channel admits — without revealing which member. `Some` when
-    /// the key is shipped at boot; `None` (the matching endpoint returns 503)
-    /// when it isn't — this is an opt-in capability, not the core membership
-    /// key, so a missing key disables the feature rather than blocking startup.
-    /// Public signals: `[root, nullifier, requiredRoleCode, channelTopicHash]`.
-    pub channel_eligibility_vkey: Option<Arc<VerifyingKey<Bn254>>>,
-    /// ZK link-pseudonyms verification key (AUDIT P4-ID-1).
-    ///
-    /// Verifies a holder-consented proof that two topic-scoped nullifiers
-    /// derive from the same secret key (so two pseudonyms are the same person)
-    /// without revealing the key. Public signals: `[nullifierA, nullifierB,
-    /// topicHashA, topicHashB]`. Uses the same nullifier domain (1) as
-    /// membership v2, so the linked nullifiers equal registered pseudonyms.
-    pub link_pseudonyms_vkey: Option<Arc<VerifyingKey<Bn254>>>,
-    /// ZK federation-attestation verification key (AUDIT P4-ID-1).
-    ///
-    /// Verifies that a hidden member of this server's tree is attesting within
-    /// a federation context, against this server's published root, without
-    /// exposing the identity DB. Public signals: `[root, nullifier,
-    /// federationContextHash]`.
-    pub federation_attestation_vkey: Option<Arc<VerifyingKey<Bn254>>>,
+    /// Compiled current membership statement descriptor. The retained field name
+    /// does not admit a pairing key or a legacy membership proof.
+    pub membership_vkey: Arc<ProofDescriptor>,
+    /// Active secret-derived membership relation with five unchanged public inputs.
+    pub membership_vkey_v2: Option<Arc<ProofDescriptor>>,
+    /// Compiled role-equality and hidden membership relation.
+    pub channel_eligibility_vkey: Option<Arc<ProofDescriptor>>,
+    /// Compiled same-secret, two-topic linkage relation.
+    pub link_pseudonyms_vkey: Option<Arc<ProofDescriptor>>,
+    /// Compiled federation-context hidden membership relation.
+    pub federation_attestation_vkey: Option<Arc<ProofDescriptor>>,
     /// The local server ID.
     pub server_id: i64,
     /// The local server signing key (Ed25519).

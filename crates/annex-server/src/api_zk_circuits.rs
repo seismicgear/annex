@@ -18,7 +18,7 @@
 //! Every endpoint:
 //!   - returns `503 Service Unavailable` when its circuit verification key is
 //!     not configured (rather than silently accepting),
-//!   - verifies the Groth16 proof against the version-matched vkey,
+//!   - verifies the hiding STARK proof against the compiled program descriptor,
 //!   - binds the proof's public topic/context signal to the caller's claimed
 //!     topic/context via [`topic_hash_for_v2`] so a proof for context A cannot
 //!     be replayed as a proof for context B,
@@ -35,18 +35,18 @@ use serde::{Deserialize, Serialize};
 
 use annex_identity::zk::{
     fr_to_canonical_hex, parse_fr_from_hex, parse_proof, parse_public_signals, topic_hash_for_v2,
-    verify_proof, Bn254, Fr, VerifyingKey,
+    verify_proof, Fr, ProofDescriptor,
 };
 
 use crate::api::ApiError;
 use crate::state::AppState;
 
-/// Parse + Groth16-verify a proof of `expected_len` public signals against
+/// Parse + hiding STARK-verify a proof of `expected_len` public signals against
 /// `vkey`, returning the parsed `Fr` public signals on success.
 ///
 /// Pure CPU work; callers wrap this in `spawn_blocking`.
 fn verify_circuit_proof(
-    vkey: &VerifyingKey<Bn254>,
+    vkey: &ProofDescriptor,
     proof_json: &serde_json::Value,
     public_signals: &[String],
     expected_len: usize,
@@ -89,7 +89,7 @@ pub struct ChannelEligibilityRequest {
     /// committed role equals this.
     #[serde(rename = "requiredRoleCode")]
     pub required_role_code: u8,
-    /// The Groth16 proof object.
+    /// The hiding STARK proof object.
     pub proof: serde_json::Value,
     /// Public signals (length 4).
     #[serde(rename = "publicSignals")]

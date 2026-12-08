@@ -18,7 +18,8 @@ import * as db from '@/lib/db';
 import * as zk from '@/lib/zk';
 import * as api from '@/lib/api';
 import { useVoiceStore } from './voice';
-import { getCredentialContext, isCredentialContextCurrent } from '@/api/core';
+import { getCredentialContext, isCredentialContextCurrent, StaleCredentialContextError } from '@/api/core';
+import { cachedMembershipAssertion, membershipAssertionReference } from '@/lib/proof-assertion';
 
 /**
  * Whether a restored/imported identity can enter `ready` directly. Requires a
@@ -45,8 +46,8 @@ async function cachedProofIsUsable(identity: StoredIdentity): Promise<boolean> {
 
   let cachedRoot: string;
   try {
-    const payload = JSON.parse(identity.zkProofPayload) as { root_hex?: unknown };
-    if (typeof payload?.root_hex !== 'string' || payload.root_hex === '') return false;
+    const payload = cachedMembershipAssertion(identity.zkProofPayload);
+    if (await membershipAssertionReference(payload) !== payload.assertionRef) return false;
     cachedRoot = payload.root_hex;
   } catch {
     return false;
@@ -98,7 +99,7 @@ interface IdentityState {
   permissionsStatus: PermissionsStatus;
   /** The pseudonymId for which current permissions were fetched (cache key). */
   permissionsPseudonymId: string | null;
-  /** True while snarkjs fullProve is still running. */
+  /** True while the one-shot maintained proof worker owns its memory lease. */
   proofInFlight: boolean;
   /** Detailed proving stage surfaced from the proof worker. */
   provingStatus: ProvingStatus;
@@ -139,6 +140,7 @@ interface IdentityState {
 
 let permissionsRequestGeneration = 0;
 let localKeyGeneration: Promise<void> | null = null;
+let registrationGeneration = 0;
 
 export const useIdentityStore = create<IdentityState>((set, get) => ({
   phase: 'uninitialized',
@@ -279,11 +281,15 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
   },
 
   registerWithServer: async (serverSlug: string, inviteCode?: string, serverPassword?: string) => {
+    const generation = ++registrationGeneration;
+    let context = getCredentialContext();
     if (zk.isProofGenerationInFlight()) {
       await zk.cancelMembershipProofGeneration('Proof generation cancelled before retry.');
     }
 
-    const { identity } = get();
+    if (generation !== registrationGeneration || !isCredentialContextCurrent(context)) return;
+    const selectedIdentity = get().identity;
+    const identity = selectedIdentity ? { ...selectedIdentity } : null;
     if (!identity?.sk || !identity.commitmentHex) {
       set({
         phase: 'error',
@@ -293,12 +299,18 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
       return;
     }
 
+    const current = () => generation === registrationGeneration && isCredentialContextCurrent(context)
+      && get().identity?.id === identity.id;
+    const check = () => { if (!current()) throw new StaleCredentialContextError('Identity proof admission'); };
+
     try {
+      check();
       const sk = BigInt('0x' + identity.sk);
 
       // Update server slug on the identity.
       identity.serverSlug = serverSlug;
       await db.saveIdentity(identity);
+      check();
       set({ identity: { ...identity } });
 
       // Admission and re-authentication are different requests.
@@ -328,8 +340,10 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
       const reg = isReturningMember
         ? await api.getMerklePath(identity.commitmentHex)
         : await api.register(identity.commitmentHex, identity.roleCode, identity.nodeId, inviteCode, serverPassword);
+      check();
       identity.leafIndex = reg.leafIndex;
       await db.saveIdentity(identity);
+      check();
 
       // Generate a v2 membership proof: the per-topic nullifier is derived
       // from the secret key INSIDE the circuit (Poseidon(sk, topicHash, 1)),
@@ -347,6 +361,7 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
       // bound into the circuit, so the proof is only good for this attempt.
       set({ phase: 'proving', proofInFlight: true, provingStatus: 'loading_assets', error: null, errorDetails: null });
       const { challenge } = await api.requestAuthChallenge(identity.commitmentHex, vrpTopic);
+      check();
       const { proof, publicSignals, nullifierHex, topicHashHex, challengeHex } =
         await zk.generateMembershipProofV2({
           sk,
@@ -357,9 +372,10 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
           pathIndexBits: reg.pathIndexBits,
         }, vrpTopic, challenge, {
           onStage: (stage) => {
-            set({ provingStatus: stage });
+            if (current()) set({ provingStatus: stage });
           },
         });
+      check();
 
       // Verify membership.
       set({ phase: 'verifying', error: null, errorDetails: null, provingStatus: 'idle' });
@@ -371,42 +387,33 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
         publicSignals,
         { nullifierHex, topicHashHex, challengeHex },
       );
+      check();
 
       identity.pseudonymId = verification.pseudonymId;
       identity.sessionToken = verification.sessionToken;
       identity.lastUsedAt = new Date().toISOString();
       api.setSessionToken(verification.sessionToken, identity.pseudonymId ?? null);
-      // Cache the ZK proof so protected endpoints can include it. The shape
-      // MUST match the server's `ZkProofPayload`. For v2 the middleware
-      // re-verifies the full proof on channel access, so the payload carries
-      // `proof` + `root_hex` + `commitment_hex` + `publicSignals` (length 5) +
-      // `protocolVersion: 'v2'` + `topic` (to recompute and match the topic
-      // hash). Omitting any of these makes every ZK-enforced channel join/send
-      // fail with 403 ("Not a member of channel"). Persisted on the identity
-      // too, so a cold start or identity switch restores it without re-proving.
-      //
-      // The fifth signal is the authentication challenge, and it is already
-      // spent by the time this is cached. The middleware does not re-check it,
-      // deliberately: this header is a cached membership ASSERTION presented on
-      // every protected request, and the credential that proves liveness there
-      // is the session token, whose revocation epoch the auth middleware
-      // verifies. The challenge exists to protect the path that MINTS that
-      // token, where a replayable body was the entire credential.
+      context = getCredentialContext();
+      // Retain the public proof locally for independent device verification and
+      // membership-only renewal. Its pq3 reference was admitted in the same
+      // transaction that consumed the single-use authentication challenge.
       const zkProofPayload = JSON.stringify({
+        version: 3,
+        assertionRef: verification.assertionRef,
         proof,
         root_hex: reg.rootHex,
         commitment_hex: identity.commitmentHex,
         protocolVersion: 'v2',
         publicSignals,
-        // v2 requires the topic so the middleware can recompute and match
-        // publicSignals[3] (topicHash) when re-verifying on channel access.
         topic: vrpTopic,
       });
       api.setZkProofPayload(zkProofPayload);
       identity.zkProofPayload = zkProofPayload;
       await db.saveIdentity(identity);
+      check();
 
       const identities = await db.listIdentities();
+      check();
       set({
         phase: 'ready',
         proofInFlight: false,
@@ -417,6 +424,7 @@ export const useIdentityStore = create<IdentityState>((set, get) => ({
         errorDetails: null,
       });
     } catch (e) {
+      if (!current() || e instanceof StaleCredentialContextError) return;
       let userError = e instanceof Error ? e.message : String(e);
 
       if (e instanceof zk.ZkProofAssetsError) {

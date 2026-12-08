@@ -849,15 +849,27 @@ pub async fn revoke_member_sessions_handler(
     let state_clone = state.clone();
     let target = target_pseudonym.clone();
     let moderator = identity.pseudonym_id.clone();
+    let moderator_epoch = identity.token_epoch;
 
     let epoch = tokio::task::spawn_blocking(move || {
+      crate::federation_authority::with_transaction(&state_clone, || {
+       (|| -> Result<i64, ApiError> {
         let mut conn = state_clone
             .pool
             .get()
             .map_err(|e| ApiError::InternalServerError(format!("db connection failed: {e}")))?;
 
-        let epoch = annex_identity::platform::revoke_identity_sessions(
-            &mut conn,
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| ApiError::InternalServerError(format!("revocation transaction: {e}")))?;
+        let current = annex_identity::get_platform_identity(&tx, state_clone.server_id, &moderator)
+            .map_err(|_| ApiError::Unauthorized("Moderator session is no longer active".into()))?;
+        if !current.active || !current.can_moderate || current.token_epoch != moderator_epoch {
+            return Err(ApiError::Unauthorized("Moderator authority changed before revocation".into()));
+        }
+        crate::rtx_authority::retire_pseudonym(&tx, &state_clone, &target)
+            .map_err(|_| ApiError::Unauthorized("Author retirement did not commit".into()))?;
+        let epoch = annex_identity::platform::bump_token_epoch(
+            &tx,
             state_clone.server_id,
             &target,
         )
@@ -867,6 +879,10 @@ pub async fn revoke_member_sessions_handler(
             }
             other => ApiError::InternalServerError(format!("failed to revoke sessions: {other}")),
         })?;
+
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before revocation commit".into()))?;
+        tx.commit().map_err(|e| ApiError::InternalServerError(format!("revocation commit: {e}")))?;
 
         let observe_payload = EventPayload::ModerationAction {
             moderator_pseudonym: moderator.clone(),
@@ -883,7 +899,12 @@ pub async fn revoke_member_sessions_handler(
             &state_clone.signing_key,
         );
 
-        Ok::<i64, ApiError>(epoch)
+        Ok(epoch)
+       })().map_err(anyhow::Error::from)
+      }).map_err(|error| match error.downcast::<ApiError>() {
+          Ok(error) => error,
+          Err(_) => ApiError::Unauthorized("Current authority is required for revocation".into()),
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;

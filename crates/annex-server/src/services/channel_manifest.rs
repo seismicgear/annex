@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};
 
+pub const SUITE:&str="annex-e2e3-xwing-ed25519-mldsa87-chacha20poly1305";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinPolicy {
@@ -59,11 +61,13 @@ pub enum Operation {
     SetEncryption {
         enabled: bool,
     },
+    MigrateManifest(super::manifest_migration::Snapshot),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedManifestEvent {
     pub version: u8,
+    pub suite: String,
     pub authority_identity: String,
     pub channel_id: String,
     pub seq: i64,
@@ -72,8 +76,10 @@ pub struct SignedManifestEvent {
     pub signer_pseudonym_id: String,
     pub signer_device_id: String,
     pub signer_certificate_sha256: String,
+    pub signer_trust_epoch: u64,
     pub event_hash: String,
     pub signature_hex: String,
+    pub ml_dsa87_signature_hex: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestDevice {
@@ -120,8 +126,9 @@ fn hash(bytes: &[u8]) -> String {
 }
 pub fn signing_input(event: &SignedManifestEvent) -> Vec<u8> {
     canonical(&json!([
-        "annex-channel-manifest-v1",
+        "annex-channel-manifest-v2",
         event.version,
+        event.suite,
         event.authority_identity,
         event.channel_id,
         event.seq,
@@ -129,34 +136,25 @@ pub fn signing_input(event: &SignedManifestEvent) -> Vec<u8> {
         event.operation,
         event.signer_pseudonym_id,
         event.signer_device_id,
-        event.signer_certificate_sha256
+        event.signer_certificate_sha256,
+        event.signer_trust_epoch
     ]))
     .into_bytes()
 }
-fn verify_signature(key: &str, signature: &str, input: &[u8]) -> Result<(), E2eError> {
-    if !e2e::lower_hex(key)
-        || signature.len() != 128
-        || signature
-            .bytes()
-            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
-    {
-        return Err(forbidden("invalid member signature encoding"));
-    }
-    let bytes: [u8; 32] = hex::decode(key)
-        .map_err(|_| bad("invalid signing key"))?
-        .try_into()
-        .map_err(|_| bad("invalid signing key length"))?;
-    let key =
-        ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| bad("invalid signing key"))?;
-    if key.is_weak() {
-        return Err(forbidden("weak member signing key"));
-    }
-    let signature = ed25519_dalek::Signature::from_slice(
-        &hex::decode(signature).map_err(|_| bad("invalid signature"))?,
-    )
-    .map_err(|_| bad("invalid signature"))?;
-    key.verify_strict(input, &signature)
-        .map_err(|_| forbidden("member signature does not verify"))
+fn verify_dual(certificate:&DeviceCertificate,ed_signature:&str,ml_signature:&str,input:&[u8])->Result<(),E2eError>{
+    let mut public=crate::device_authority::decode_hex(&certificate.ed25519_pub_hex,32).map_err(|e|forbidden(&e.to_string()))?;
+    public.extend(crate::device_authority::decode_hex(&certificate.ml_dsa87_pub_hex,2592).map_err(|e|forbidden(&e.to_string()))?);
+    let mut signature=crate::device_authority::decode_hex(ed_signature,64).map_err(|e|forbidden(&e.to_string()))?;
+    signature.extend(crate::device_authority::decode_hex(ml_signature,4627).map_err(|e|forbidden(&e.to_string()))?);
+    annex_pq::signatures::DualPublic::from_bytes(&public).and_then(|key|key.verify(input,&signature))
+        .map_err(|_|forbidden("both manifest signatures are required on the identical canonical event"))
+}
+fn verify_certificate(conn:&Connection,state:&AppState,certificate:&DeviceCertificate,history:Option<&crate::authority_history::HistoricalRecord>)->Result<(),E2eError>{
+    if let Some(history)=history{
+        device_certificates::verify_historical_certificate_proof(conn,state,certificate,&certificate.pseudonym_id,history)?;
+    }else{
+        device_certificates::verify_published_certificate(conn,state,certificate,&certificate.pseudonym_id)?;
+    }Ok(())
 }
 fn operation_certificate(op: &Operation) -> Option<&DeviceCertificate> {
     match op {
@@ -191,7 +189,7 @@ impl ManifestProjection {
             .iter()
             .find(|d| d.device_id == device)
     }
-    fn moderator(&self, pid: &str) -> bool {
+    pub(crate) fn moderator(&self, pid: &str) -> bool {
         self.members
             .iter()
             .any(|m| m.pseudonym_id == pid && m.role == Role::Moderator)
@@ -208,12 +206,25 @@ impl ManifestProjection {
 }
 /// Independently usable verifier: all authority comes from the previous signed
 /// projection, except the explicit first-use genesis trust decision.
-pub fn verify_transition(
+pub fn verify_transition(previous:Option<&ManifestProjection>,event:&SignedManifestEvent,conn:&Connection,state:&AppState)->Result<ManifestProjection,E2eError>{
+    verify_transition_inner(previous,event,conn,state,None)
+}
+pub(crate) fn verify_historical_transition(previous:Option<&ManifestProjection>,event:&SignedManifestEvent,conn:&Connection,state:&AppState,history:&crate::authority_history::HistoricalRecord)->Result<ManifestProjection,E2eError>{
+    history.check_current(state).map_err(|e|forbidden(&e.to_string()))?;
+    if history.authority_identity()!=event.authority_identity||history.channel_id()!=event.channel_id
+        ||!history.contains_manifest(event){return Err(forbidden("manifest event is outside the exact authenticated historical record"));}
+    let next=verify_transition_inner(previous,event,conn,state,Some(history))?;
+    history.check_current(state).map_err(|e|forbidden(&e.to_string()))?;Ok(next)
+}
+fn verify_transition_inner(
     previous: Option<&ManifestProjection>,
     event: &SignedManifestEvent,
-    vkey: &annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>,
+    conn:&Connection,state:&AppState,
+    history:Option<&crate::authority_history::HistoricalRecord>,
 ) -> Result<ManifestProjection, E2eError> {
-    if event.version != 1
+    if event.version != 2
+        || event.suite!="annex-e2e3-xwing-ed25519-mldsa87-chacha20poly1305"
+        || event.signer_trust_epoch==0
         || event.seq < 1
         || event.seq > e2e::MAX_SAFE_INTEGER
         || event.channel_id.is_empty()
@@ -226,7 +237,10 @@ pub fn verify_transition(
         return Err(bad("invalid manifest event fields"));
     }
     let input = signing_input(event);
-    if input.len() > 256 * 1024 {
+    let maximum=if matches!(event.operation,Operation::MigrateManifest(_)){
+        super::manifest_migration::MAX_REQUEST_BYTES
+    }else{256*1024};
+    if input.len() > maximum {
         return Err(bad("manifest event exceeds size limit"));
     }
     if event.event_hash != hash(&input) {
@@ -243,13 +257,19 @@ pub fn verify_transition(
     } else if event.seq != 1 || !event.previous_hash.is_empty() {
         return Err(conflict("manifest must begin at genesis"));
     }
+    if let Operation::MigrateManifest(snapshot)=&event.operation{
+        if previous.is_some(){return Err(forbidden("manifest migration must establish its explicitly archived new genesis"));}
+        let mut next=super::manifest_migration::projection(conn,state,event,snapshot,history)?;
+        let signer=next.admitted(&event.signer_pseudonym_id,&event.signer_device_id)
+            .ok_or_else(||forbidden("migration signer is absent from the approved roster"))?;
+        if signer.certificate_sha256!=event.signer_certificate_sha256||signer.certificate.trust_epoch!=event.signer_trust_epoch{
+            return Err(forbidden("migration signer certificate or epoch differs from its approved roster"));
+        }
+        verify_dual(&signer.certificate,&event.signature_hex,&event.ml_dsa87_signature_hex,&input)?;
+        next.head_seq=event.seq;next.head_hash=event.event_hash.clone();next.normalize();return Ok(next);
+    }
     if let Some(cert) = operation_certificate(&event.operation) {
-        device_certificates::verify_certificate(
-            cert,
-            &cert.server_identity,
-            &cert.pseudonym_id,
-            vkey,
-        )?;
+        verify_certificate(conn,state,cert,history)?;
     }
     let self_cert = match &event.operation {
         Operation::Genesis { certificate, .. }
@@ -273,17 +293,9 @@ pub fn verify_transition(
     if signer.certificate_sha256 != event.signer_certificate_sha256 {
         return Err(forbidden("signing certificate digest mismatch"));
     }
-    device_certificates::verify_certificate(
-        &signer.certificate,
-        &signer.certificate.server_identity,
-        &event.signer_pseudonym_id,
-        vkey,
-    )?;
-    verify_signature(
-        &signer.certificate.ed25519_pub_hex,
-        &event.signature_hex,
-        &input,
-    )?;
+    if signer.certificate.trust_epoch!=event.signer_trust_epoch{return Err(forbidden("manifest signer epoch mismatch"));}
+    verify_certificate(conn,state,&signer.certificate,history)?;
+    verify_dual(&signer.certificate,&event.signature_hex,&event.ml_dsa87_signature_hex,&input)?;
     let pid = &event.signer_pseudonym_id;
     let mut next = if let Some(p) = previous {
         p.clone()
@@ -314,7 +326,7 @@ pub fn verify_transition(
     };
     if previous.is_some() {
         match &event.operation {
-            Operation::Genesis { .. } => {
+            Operation::Genesis { .. } | Operation::MigrateManifest(_) => {
                 return Err(forbidden("manifest genesis cannot be replaced"))
             }
             Operation::Join { certificate } => {
@@ -513,11 +525,7 @@ pub fn require_certified_device(
     {
         return Err(forbidden("stored device certificate binding mismatch"));
     }
-    let vkey = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| forbidden("membership_v2 verifier unavailable"))?;
-    device_certificates::verify_certificate(&cert, &cert.server_identity, pid, vkey)?;
+    device_certificates::verify_published_certificate(conn,state,&cert,pid)?;
     Ok(cert)
 }
 pub fn require_admitted_device(
@@ -553,6 +561,18 @@ pub fn append(
     pid: &str,
     event: &SignedManifestEvent,
 ) -> Result<Value, E2eError> {
+    if matches!(event.operation,Operation::MigrateManifest(_)){
+        return Err(forbidden("use the explicit post-quantum manifest migration endpoint"));
+    }
+    append_inner(conn,state,channel,pid,event,false)
+}
+pub(crate) fn append_migration(conn:&Connection,state:&AppState,channel:&str,pid:&str,event:&SignedManifestEvent)->Result<Value,E2eError>{
+    if !matches!(event.operation,Operation::MigrateManifest(_)){
+        return Err(forbidden("explicit migration requires its root-approved snapshot"));
+    }
+    append_inner(conn,state,channel,pid,event,true)
+}
+fn append_inner(conn:&Connection,state:&AppState,channel:&str,pid:&str,event:&SignedManifestEvent,migration:bool)->Result<Value,E2eError>{
     if event.channel_id != channel
         || event.signer_pseudonym_id != pid
         || event.authority_identity != authority_identity(conn, state, channel)?
@@ -574,11 +594,15 @@ pub fn append(
             return Err(forbidden("operation names an unpublished certificate"));
         }
     }
+    let archived=if migration{
+        e2e::require_member(conn,state,channel,pid)?;
+        super::manifest_migration::archive_local(conn,state,event,pid)?
+    }else{false};
     let prior:Option<(String,Option<String>)>=conn.query_row("SELECT event_json,response_json FROM channel_manifest_events WHERE server_id=?1 AND channel_id=?2 AND event_seq=?3",params![state.server_id,channel,event.seq],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((raw, response)) = prior {
         let prior: SignedManifestEvent = serde_json::from_str(&raw)
             .map_err(|_| E2eError::Internal("invalid manifest event storage".into()))?;
-        if prior.event_hash != event.event_hash || prior.signature_hex != event.signature_hex {
+        if prior.event_hash != event.event_hash || prior.signature_hex != event.signature_hex || prior.ml_dsa87_signature_hex != event.ml_dsa87_signature_hex {
             return Err(conflict(
                 "manifest sequence is occupied by a different signed event",
             ));
@@ -598,7 +622,7 @@ pub fn append(
     // its signer. New operations still require current ordinary membership.
     e2e::require_member(conn, state, channel, pid)?;
     let previous = projection(conn, state, channel)?;
-    if previous.is_none() {
+    if previous.is_none() && !archived {
         let moderator:bool=conn.query_row("SELECT can_moderate FROM platform_identities WHERE server_id=?1 AND pseudonym_id=?2 AND active=1",params![state.server_id,pid],|r|r.get(0))?;
         if !moderator {
             return Err(forbidden(
@@ -606,11 +630,7 @@ pub fn append(
             ));
         }
     }
-    let vkey = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| forbidden("membership_v2 verifier unavailable"))?;
-    let next = verify_transition(previous.as_ref(), event, vkey)?;
+    let next = verify_transition(previous.as_ref(),event,conn,state)?;
     persist(conn, state, channel, event, &next)?;
     if let Some(removed) = removed_member(event) {
         annex_channels::remove_member(conn, state.server_id, channel, removed)
@@ -747,9 +767,10 @@ pub fn history(
     } else {
         None
     };
-    Ok(
-        json!({"version":1,"authority_identity":authority_identity(conn,state,channel)?,"channel_id":channel,"head_seq":p.as_ref().map_or(0,|p|p.head_seq),"head_hash":p.as_ref().map_or("",|p|p.head_hash.as_str()),"genesis_hash":p.as_ref().map(|p|&p.genesis_hash),"events":events,"next_after_seq":next}),
-    )
+    let witness=p.as_ref().map(|projection|super::manifest_head::issue(state,projection)).transpose()?;
+    Ok(json!({"version":2,"authority_identity":authority_identity(conn,state,channel)?,"channel_id":channel,
+        "head_seq":p.as_ref().map_or(0,|p|p.head_seq),"head_hash":p.as_ref().map_or("",|p|p.head_hash.as_str()),
+        "genesis_hash":p.as_ref().map(|p|&p.genesis_hash),"head_witness":witness,"events":events,"next_after_seq":next}))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -758,16 +779,19 @@ pub struct AuthorizationProof {
     pub manifest_seq: i64,
     pub manifest_hash: String,
     pub signature_hex: String,
+    pub ml_dsa87_signature_hex: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WrapReceipt {
     pub version: u8,
+    pub suite: String,
     pub authority_identity: String,
     pub channel_id: String,
     pub sender_pseudonym_id: String,
     pub sender_device_id: String,
     pub sender_certificate_sha256: String,
+    pub sender_trust_epoch: u64,
     pub manifest_seq: i64,
     pub manifest_hash: String,
     pub operation: String,
@@ -776,16 +800,20 @@ pub struct WrapReceipt {
     pub key_id: String,
     pub wrap_digests: Vec<(String, String, String, String)>,
     pub signature_hex: String,
+    pub ml_dsa87_signature_hex: String,
     pub authorization_sha256: String,
 }
 pub fn wrap_signing_input(receipt: &WrapReceipt) -> Vec<u8> {
     canonical(&json!([
-        "annex-channel-key-authorization-v1",
+        "annex-channel-key-authorization-v2",
+        receipt.version,
+        receipt.suite,
         receipt.authority_identity,
         receipt.channel_id,
         receipt.sender_pseudonym_id,
         receipt.sender_device_id,
         receipt.sender_certificate_sha256,
+        receipt.sender_trust_epoch,
         receipt.manifest_seq,
         receipt.manifest_hash,
         receipt.operation,
@@ -796,8 +824,13 @@ pub fn wrap_signing_input(receipt: &WrapReceipt) -> Vec<u8> {
     ]))
     .into_bytes()
 }
+pub fn authorization_digest(r:&WrapReceipt)->String{
+    hash(canonical(&json!(["annex-channel-key-authorization-digest-v2",hash(&wrap_signing_input(r)),r.signature_hex,r.ml_dsa87_signature_hex])).as_bytes())
+}
 pub fn verify_wrap_receipt(p: &ManifestProjection, r: &WrapReceipt) -> Result<(), E2eError> {
-    if r.version != 1
+    if r.version != 2
+        || r.suite!="annex-e2e3-xwing-ed25519-mldsa87-chacha20poly1305"
+        || r.sender_trust_epoch==0
         || r.authority_identity != p.authority_identity
         || r.channel_id != p.channel_id
         || r.manifest_seq != p.head_seq
@@ -807,7 +840,7 @@ pub fn verify_wrap_receipt(p: &ManifestProjection, r: &WrapReceipt) -> Result<()
         || !(0..=e2e::MAX_SAFE_INTEGER).contains(&r.expected_revision)
         || !matches!(
             r.operation.as_str(),
-            "commit_epoch" | "admit_devices" | "admit_history_devices" | "admit_legacy_devices"
+            "commit_epoch" | "commit_migration_epoch" | "admit_devices" | "admit_history_devices" | "admit_legacy_devices"
         )
         || r.wrap_digests.is_empty()
         || r.wrap_digests.len() > 10000
@@ -817,7 +850,7 @@ pub fn verify_wrap_receipt(p: &ManifestProjection, r: &WrapReceipt) -> Result<()
     let sender = p
         .admitted(&r.sender_pseudonym_id, &r.sender_device_id)
         .ok_or_else(|| forbidden("key signer is not admitted by the named manifest"))?;
-    if sender.certificate_sha256 != r.sender_certificate_sha256 {
+    if sender.certificate_sha256 != r.sender_certificate_sha256 || sender.certificate.trust_epoch!=r.sender_trust_epoch {
         return Err(forbidden("key signer certificate mismatch"));
     }
     let mut last: Option<(&str, &str)> = None;
@@ -835,14 +868,11 @@ pub fn verify_wrap_receipt(p: &ManifestProjection, r: &WrapReceipt) -> Result<()
         }
     }
     let input = wrap_signing_input(r);
-    if hash(&input) != r.authorization_sha256 {
+    if authorization_digest(r) != r.authorization_sha256 {
         return Err(forbidden("key authorization digest mismatch"));
     }
-    verify_signature(
-        &sender.certificate.ed25519_pub_hex,
-        &r.signature_hex,
-        &input,
-    )
+    if r.operation=="commit_migration_epoch"&&!p.moderator(&r.sender_pseudonym_id){return Err(forbidden("archival epoch requires a manifest moderator"));}
+    verify_dual(&sender.certificate,&r.signature_hex,&r.ml_dsa87_signature_hex,&input)
 }
 pub fn authorize_wraps(
     conn: &Connection,
@@ -892,12 +922,14 @@ pub fn authorize_wraps(
     }
     wrap_digests.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let mut r = WrapReceipt {
-        version: 1,
+        version: 2,
+        suite: "annex-e2e3-xwing-ed25519-mldsa87-chacha20poly1305".into(),
         authority_identity: p.authority_identity.clone(),
         channel_id: channel.into(),
         sender_pseudonym_id: pid.into(),
         sender_device_id: req.sender_device_id.clone(),
         sender_certificate_sha256: sender.certificate_sha256.clone(),
+        sender_trust_epoch: sender.certificate.trust_epoch,
         manifest_seq: proof.manifest_seq,
         manifest_hash: proof.manifest_hash.clone(),
         operation: req.operation.clone(),
@@ -906,9 +938,10 @@ pub fn authorize_wraps(
         key_id: req.key_id.clone(),
         wrap_digests,
         signature_hex: proof.signature_hex.clone(),
+        ml_dsa87_signature_hex: proof.ml_dsa87_signature_hex.clone(),
         authorization_sha256: String::new(),
     };
-    r.authorization_sha256 = hash(&wrap_signing_input(&r));
+    r.authorization_sha256 = authorization_digest(&r);
     verify_wrap_receipt(&p, &r)?;
     conn.execute("INSERT OR IGNORE INTO channel_key_authorizations(server_id,channel_id,authorization_sha256,receipt_json) VALUES(?1,?2,?3,?4)",params![state.server_id,channel,r.authorization_sha256,serde_json::to_string(&r).map_err(|e|E2eError::Internal(e.to_string()))?])?;
     Ok(r)
@@ -925,7 +958,7 @@ pub fn receipt(
         raw.ok_or_else(|| E2eError::Internal("key authorization receipt is missing".into()))?;
     let r: WrapReceipt = serde_json::from_str(&raw)
         .map_err(|_| E2eError::Internal("invalid key authorization receipt".into()))?;
-    if r.authorization_sha256 != id || hash(&wrap_signing_input(&r)) != id {
+    if r.authorization_sha256 != id || authorization_digest(&r) != id {
         return Err(E2eError::Internal(
             "stored key authorization digest mismatch".into(),
         ));

@@ -27,6 +27,7 @@ pub(crate) const KEY_TABLES: &[(&str, &[&str])] = &[
             "created_at",
             "manifest_hash",
             "authority_namespace",
+            "crypto_version",
         ],
     ),
     (
@@ -45,6 +46,7 @@ pub(crate) const KEY_TABLES: &[(&str, &[&str])] = &[
             "wrapped_key_b64",
             "created_at",
             "authorization_sha256",
+            "crypto_version",
         ],
     ),
     (
@@ -58,6 +60,7 @@ pub(crate) const KEY_TABLES: &[(&str, &[&str])] = &[
             "sender_device_id",
             "wrapped_key_b64",
             "authorization_sha256",
+            "crypto_version",
         ],
     ),
     (
@@ -186,7 +189,7 @@ pub fn materialize_device(
     }
     tx.execute("INSERT OR IGNORE INTO platform_identities(server_id,pseudonym_id,participant_type,active,can_voice,can_moderate,can_invite,can_federate,can_bridge) VALUES(?1,?2,?3,1,0,0,0,0,0)",params![state.server_id,pid,role])?;
     let revoked = d["revoked_at"].as_str();
-    if let Some(raw) = d["device_certificate"].as_str() {
+    if let Some(raw) = d["device_certificate"].as_str().filter(|raw|serde_json::from_str::<Value>(raw).ok().is_some_and(|value|value["version"]==2)) {
         let cert: crate::device_certificates::DeviceCertificate =
             serde_json::from_str(raw).map_err(|e| Error::Forbidden(e.to_string()))?;
         if cert.pseudonym_id != pid || cert.device_id != id || cert.x25519_pub_hex != key {
@@ -200,7 +203,13 @@ pub fn materialize_device(
         if prior.as_deref().is_some_and(|old| old != key) {
             return Err(Error::Forbidden("historical device key collision".into()));
         }
-        tx.execute("INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,revoked_at) VALUES(?1,?2,?3,?4,?5)",params![state.server_id,pid,id,key,revoked])?;
+        if let Some(raw)=d["device_certificate"].as_str(){
+            let old:Value=serde_json::from_str(raw).map_err(|e|Error::Forbidden(e.to_string()))?;
+            if raw.len()>256*1024||old["version"]!=1||old["pseudonym_id"]!=pid||old["device_id"]!=id||old["x25519_pub_hex"]!=key{
+                return Err(Error::Forbidden("retained legacy certificate provenance differs from its directory row".into()));
+            }
+        }
+        tx.execute("INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,crypto_version,revoked_at) VALUES(?1,?2,?3,?4,?5,1,?6)",params![state.server_id,pid,id,key,d["device_certificate"].as_str(),revoked])?;
         if let Some(at) = revoked {
             tx.execute("UPDATE member_device_keys SET revoked_at=COALESCE(revoked_at,?4) WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3",params![state.server_id,pid,id,at])?;
         }
@@ -222,12 +231,15 @@ pub fn materialize_key(
     let row = event.payload["row"]
         .as_object()
         .ok_or_else(|| Error::BadRequest("historical key row missing".into()))?;
-    if row.len() != columns.len() || columns.iter().any(|name| !row.contains_key(*name)) {
+    let legacy_version=columns.contains(&"crypto_version")&&!row.contains_key("crypto_version");
+    if row.len()+usize::from(legacy_version) != columns.len() || columns.iter().any(|name| !row.contains_key(*name)&&!(*name=="crypto_version"&&legacy_version)) {
         return Err(Error::Forbidden(
             "historical key fields differ from schema".into(),
         ));
     }
-    if table == "channel_key_authorizations" {
+    let old_authorization=table=="channel_key_authorizations"&&row["receipt_json"].as_str()
+        .and_then(|raw|serde_json::from_str::<Value>(raw).ok()).is_some_and(|receipt|receipt["version"]==1);
+    if table == "channel_key_authorizations" && !old_authorization {
         let receipt: super::channel_manifest::WrapReceipt = serde_json::from_str(
             row["receipt_json"]
                 .as_str()
@@ -246,17 +258,11 @@ pub fn materialize_key(
                 |r| r.get::<_, String>(0),
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        let vkey = state
-            .membership_vkey_v2
-            .as_ref()
-            .ok_or_else(|| Error::Forbidden("membership verifier unavailable".into()))?;
         for raw in events {
             let e = serde_json::from_str(&raw).map_err(|e| Error::Forbidden(e.to_string()))?;
-            projection = Some(super::channel_manifest::verify_transition(
-                projection.as_ref(),
-                &e,
-                vkey,
-            )?);
+            let history=crate::authority_history::for_stored_manifest(state,tx,&e)?;
+            projection=Some(super::channel_manifest::verify_historical_transition(
+                projection.as_ref(),&e,tx,state,&history)?);
         }
         let p = projection.ok_or_else(|| {
             Error::Forbidden("historical key authorization lacks manifest".into())
@@ -271,7 +277,9 @@ pub fn materialize_key(
             ));
         }
     }
-    if matches!(
+    let current_version=row.get("crypto_version").and_then(Value::as_u64).unwrap_or(2);
+    if columns.contains(&"crypto_version")&&!matches!(current_version,2|3){return Err(Error::Forbidden("unknown retained crypto version".into()));}
+    if current_version==3&&matches!(
         table,
         "channel_device_key_wraps" | "channel_legacy_device_wraps"
     ) {
@@ -312,6 +320,9 @@ pub fn materialize_key(
         rusqlite::types::Value::Text(event.header.channel_id.clone()),
     ];
     for column in *columns {
+        if *column=="crypto_version"&&legacy_version{
+            values.push(rusqlite::types::Value::Integer(2));continue;
+        }
         values.push(match &row[*column] {
             Value::Null => rusqlite::types::Value::Null,
             Value::String(s) => rusqlite::types::Value::Text(s.clone()),
@@ -341,6 +352,20 @@ pub fn materialize_manifest(
     state: &AppState,
     event: &AuthorityEvent,
 ) -> Result<(), Error> {
+    if event.payload["manifest_event"]["version"]==1{
+        let record=authority::EventRecord::Present(event.clone());
+        let history=crate::authority_history::for_record(state,&record)?
+            .ok_or_else(||Error::Forbidden("legacy manifest provenance requires current exact-record admission".into()))?;
+        history.check_current(state)?;
+        let old=&event.payload["manifest_event"];
+        if old["authority_identity"]!=event.header.authority_identity||old["channel_id"]!=event.header.channel_id{
+            return Err(Error::Forbidden("legacy manifest provenance has another scope".into()));
+        }
+        let payload=authority::canonical_json(&event.payload);
+        tx.execute("INSERT OR IGNORE INTO pq_legacy_manifest_provenance(server_id,channel_id,authority_event_seq,authority_event_hash,manifest_seq,manifest_hash,payload_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![state.server_id,event.header.channel_id,event.header.seq,event.event_hash,old["seq"].as_i64(),old["event_hash"].as_str(),payload])?;
+        history.check_current(state)?;return Ok(());
+    }
     let signed: super::channel_manifest::SignedManifestEvent =
         serde_json::from_value(event.payload["manifest_event"].clone())
             .map_err(|e| Error::Forbidden(e.to_string()))?;
@@ -352,11 +377,10 @@ pub fn materialize_manifest(
         ));
     }
     let previous = super::channel_manifest::projection(tx, state, &event.header.channel_id)?;
-    let vkey = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| Error::Forbidden("membership verifier unavailable".into()))?;
-    let next = super::channel_manifest::verify_transition(previous.as_ref(), &signed, vkey)?;
+    let record=authority::EventRecord::Present(event.clone());
+    let history=crate::authority_history::for_record(state,&record)?
+        .ok_or_else(||Error::Forbidden("historical manifest import requires current exact-record admission".into()))?;
+    let next=super::channel_manifest::verify_historical_transition(previous.as_ref(),&signed,tx,state,&history)?;
     // This is the verified past lineage. The genesis roster and final state
     // describe membership now; replaying past departures must not remove a
     // subsequently rejoined current member.

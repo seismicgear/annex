@@ -1,20 +1,14 @@
-/**
- * Device linking — encrypts and packages identity data for QR-based transfer.
- *
- * Protocol:
- * 1. Source device generates a random 6-digit pairing code shown to the user.
- * 2. A 256-bit AES-GCM key is derived from the code via PBKDF2.
- * 3. The identity bundle is encrypted and encoded as a compact JSON payload.
- * 4. The payload is serialized into a QR-compatible string.
- * 5. Target device scans QR, user enters the same pairing code, decrypts.
- */
+/** QR identity transfer with an independently conveyed 256-bit pairing secret.
+ * Device keys and session caches are excluded from the portable payload. */
 
 import type { StoredIdentity, DeviceLinkPayload } from '@/types';
 import qrcode from 'qrcode-generator';
 
 qrcode.stringToBytes = (value: string) => Array.from(new TextEncoder().encode(value));
 
-const PBKDF2_ITERATIONS = 100_000;
+const LINK_SUITE = 'AES-256-GCM/HKDF-SHA256';
+const MAX_LINK_BYTES = 16384;
+const PAIRING_SECRET = /^[A-Za-z0-9_-]{43}$/;
 
 /** Portable identity material; proof/session caches belong to the source device. */
 type PortableIdentity = Pick<StoredIdentity,
@@ -32,29 +26,27 @@ function portableIdentity(identity: PortableIdentity): PortableIdentity {
   };
 }
 
-/** Generate a random 6-digit numeric pairing code. */
+/** A canonical base64url encoding of exactly 32 fresh random bytes. */
 export function generatePairingCode(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  return String(arr[0] % 1_000_000).padStart(6, '0');
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  try { return toBase64(secret).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, ''); }
+  finally { secret.fill(0); }
 }
 
 async function deriveKey(code: string, salt: Uint8Array): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(code),
-    'PBKDF2',
-    false,
-    ['deriveKey'],
-  );
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
+  if (!PAIRING_SECRET.test(code) || salt.length !== 32) throw new Error('A current 43-character pairing code is required');
+  const secret = fromBase64(code.replaceAll('-', '+').replaceAll('_', '/') + '=');
+  if (secret.length !== 32 || toBase64(secret).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '') !== code)
+    throw new Error('The pairing code is not canonical');
+  try {
+    const material = await crypto.subtle.importKey('raw', secret.buffer as ArrayBuffer, 'HKDF', false, ['deriveKey']);
+    return await crypto.subtle.deriveKey({ name: 'HKDF', salt: salt.buffer as ArrayBuffer,
+      info: new TextEncoder().encode('annex-device-link-v2/' + LINK_SUITE), hash: 'SHA-256' }, material,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  } finally { secret.fill(0); }
+}
+function linkAad(salt: Uint8Array): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(['annex-device-link-v2', LINK_SUITE, toBase64(salt)]));
 }
 
 function toBase64(buf: ArrayBuffer | Uint8Array): string {
@@ -80,21 +72,21 @@ export async function encryptIdentity(
   pairingCode: string,
 ): Promise<DeviceLinkPayload> {
   assertPortableIdentity(identity);
-  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const salt = crypto.getRandomValues(new Uint8Array(32));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveKey(pairingCode, salt);
 
   // Explicit allow-list: large cached proofs made a fully registered identity
   // exceed QR capacity, and a new device must establish its own session.
   const plaintext = new TextEncoder().encode(JSON.stringify(portableIdentity(identity)));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
-    key,
-    plaintext,
-  );
+  if (plaintext.length > MAX_LINK_BYTES) { plaintext.fill(0); throw new Error('Identity transfer exceeds its bound'); }
+  let ciphertext: ArrayBuffer;
+  try { ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer, additionalData: linkAad(salt).buffer as ArrayBuffer }, key, plaintext); }
+  finally { plaintext.fill(0); }
 
   return {
-    v: 1,
+    v: 2,
     data: toBase64(new Uint8Array(ciphertext)),
     iv: toBase64(iv),
     salt: toBase64(salt),
@@ -109,6 +101,7 @@ export async function decryptIdentity(
   payload: DeviceLinkPayload,
   pairingCode: string,
 ): Promise<StoredIdentity> {
+  payload = decodePayload(JSON.stringify(payload));
   const salt = fromBase64(payload.salt);
   const iv = fromBase64(payload.iv);
   const ciphertext = fromBase64(payload.data);
@@ -117,7 +110,7 @@ export async function decryptIdentity(
   let plaintext: ArrayBuffer;
   try {
     plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer },
+      { name: 'AES-GCM', iv: iv.buffer as ArrayBuffer, additionalData: linkAad(salt).buffer as ArrayBuffer },
       key,
       ciphertext.buffer as ArrayBuffer,
     );
@@ -127,17 +120,13 @@ export async function decryptIdentity(
     throw new Error('Unable to decrypt this transfer. Check the pairing code and transfer code, then try again.');
   }
 
-  const parsed: unknown = JSON.parse(new TextDecoder().decode(plaintext));
-  assertPortableIdentity(parsed);
-  // Accept legacy v1 transfers containing the entire StoredIdentity, but only
-  // import portable fields. Never resurrect stale bearer tokens/proof caches.
-  return {
-    ...portableIdentity(parsed),
-    id: crypto.randomUUID(),
-    createdAt: parsed.createdAt || new Date().toISOString(),
-    sessionToken: null,
-    leafIndex: null,
-  };
+  const retained = new Uint8Array(plaintext);
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(retained));
+    assertPortableIdentity(parsed);
+    return { ...portableIdentity(parsed), id: crypto.randomUUID(),
+      createdAt: parsed.createdAt || new Date().toISOString(), sessionToken: null, leafIndex: null };
+  } finally { retained.fill(0); }
 }
 
 /**
@@ -178,9 +167,19 @@ export function encodePayload(payload: DeviceLinkPayload): string {
 
 /** Decode a scanned QR string back into a DeviceLinkPayload. */
 export function decodePayload(raw: string): DeviceLinkPayload {
+  if (typeof raw !== 'string' || raw.length > MAX_LINK_BYTES * 2) throw new Error('Invalid device link payload');
   const parsed = JSON.parse(raw);
-  if (parsed.v !== 1 || !parsed.data || !parsed.iv || !parsed.salt) {
-    throw new Error('Invalid device link payload');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 2 ||
+      Object.keys(parsed).sort().join(',') !== 'data,iv,salt,v')
+    throw new Error('Legacy device links require the explicit migration operation');
+  for (const [field, minimum, maximum] of [['iv', 12, 12], ['salt', 32, 32], ['data', 17, MAX_LINK_BYTES + 16]] as const) {
+    const value = parsed[field];
+    if (typeof value !== 'string' || value.length > Math.ceil(maximum / 3) * 4 ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value))
+      throw new Error('Invalid device link payload');
+    const decoded = fromBase64(value);
+    if (decoded.length < minimum || decoded.length > maximum || toBase64(decoded) !== value)
+      throw new Error('Invalid device link payload');
   }
   return parsed as DeviceLinkPayload;
 }

@@ -242,55 +242,9 @@ fn persist_result(
     conn.execute("UPDATE channel_reconciliations SET status=?4,result_json=?5,updated_at=?6 WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3",params![state.server_id,channel,result.operation_id,result.status,serde_json::to_string(result).map_err(internal)?,now()])?;
     Ok(())
 }
-fn verify_batch(
-    bound: &AuthorityBinding,
-    request: &SignedRequest,
-    batch: &CatchupBatch,
-) -> Result<(), Error> {
-    if batch.version != 1
-        || batch.authority_identity != bound.authority_identity
-        || batch.channel_id != bound.channel_id
-        || batch.request_hash != a::digest(&request.signing_value())
-        || batch.after_seq != bound.head_seq
-        || batch.records.len() > 64
-        || batch.head_seq < bound.head_seq
-        || batch.head_seq > 9_007_199_254_740_991
-    {
-        return Err(Error::Forbidden(
-            "reconciliation response does not match its fresh request and pin".into(),
-        ));
-    }
-    a::verify(
-        &bound.authority_key_hex,
-        &batch.signature,
-        &batch.signing_value(),
-    )?;
-    if batch.access_revoked {
-        return Err(Error::Forbidden(
-            "authority revoked reconciliation reader".into(),
-        ));
-    }
-    let mut seq = bound.head_seq;
-    let mut previous = bound.head_hash.as_str();
-    for record in &batch.records {
-        a::verify_record(bound, record)?;
-        if record.header().seq != seq + 1 || record.header().previous_hash != previous {
-            return Err(Error::Forbidden(
-                "reconciliation chain has a gap or fork".into(),
-            ));
-        }
-        seq += 1;
-        previous = record.hash();
-    }
-    if seq > batch.head_seq
-        || batch.more != (seq < batch.head_seq)
-        || (seq == batch.head_seq && previous != batch.head_hash)
-    {
-        return Err(Error::Forbidden(
-            "invalid reconciliation signed head".into(),
-        ));
-    }
-    Ok(())
+fn verify_batch(state:&AppState,bound:&AuthorityBinding,request:&SignedRequest,batch:&CatchupBatch)->Result<(),Error>{
+    if batch.access_revoked{return Err(Error::Forbidden("authority revoked reconciliation reader".into()));}
+    crate::authority_history::admit_batch(state,bound,request,batch)?;Ok(())
 }
 async fn pull(
     state: Arc<AppState>,
@@ -305,7 +259,7 @@ async fn pull(
         reader,
         &uuid::Uuid::new_v4().to_string(),
         json!({"type":"catch_up","after_seq":bound.head_seq,"limit":limit}),
-    );
+    )?;
     let raw = federation_delivery::request_typed(
         state.clone(),
         bound.authority_peer_id.unwrap(),
@@ -315,7 +269,10 @@ async fn pull(
     .await
     .map_err(Error::from)?;
     let batch: CatchupBatch = serde_json::from_str(&raw).map_err(internal)?;
-    verify_batch(bound, &request, &batch)?;
+    verify_batch(&state,bound,&request,&batch)?;
+    let histories=crate::authority_history::admit_batch(&state,bound,&request,&batch)?;
+    crate::device_proof_transfer::retain_historical_payload_proofs(state.clone(),bound.authority_peer_id.ok_or_else(||Error::Forbidden("authority peer is missing".into()))?,
+        &serde_json::to_value(&batch).map_err(internal)?,&histories).await?;
     Ok((request, batch))
 }
 fn record_message(record: &EventRecord) -> Option<&str> {
@@ -379,10 +336,11 @@ fn stage(
 /// can only be repaired with the authority's signed removal certificate.
 pub(crate) fn expire_staging(conn: &Connection, state: &AppState) -> Result<(), Error> {
     if conn.is_autocommit() {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        expire_staging_for_server(&tx, state.server_id)?;
-        tx.commit()?;
-        Ok(())
+        crate::federation_authority::with_transaction_result(state,||->Result<_,Error>{
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            expire_staging_for_server(&tx,state.server_id)?;
+            crate::federation_authority::before_commit(state)?;tx.commit()?;Ok(())
+        })
     } else {
         expire_staging_for_server(conn, state.server_id)
     }
@@ -427,7 +385,7 @@ pub async fn reconcile(
         device_id: input.device_id.clone(),
         token_epoch: identity.token_epoch,
     };
-    let mut bound = {
+    let mut bound = match crate::federation_authority::with_transaction_result(&state,||->Result<_,Error>{
         let mut conn = state.pool.get().map_err(internal)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         operator(&tx, &state, channel, &reader)?;
@@ -452,8 +410,8 @@ pub async fn reconcile(
             }
             let result = saved(&tx, &state, channel, &input.operation_id)?;
             if result.status == "complete" || result.status == "cancelled" {
-                tx.commit()?;
-                return Ok(result);
+                crate::federation_authority::before_commit(&state)?;tx.commit()?;
+                return Ok(Err(result));
             }
             tx.execute("UPDATE channel_reconciliations SET token_epoch=?4 WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3",params![state.server_id,channel,input.operation_id,reader.token_epoch])?;
         } else {
@@ -475,9 +433,9 @@ pub async fn reconcile(
             }
             tx.execute("INSERT INTO channel_reconciliations(server_id,channel_id,operation_id,pseudonym_id,device_id,token_epoch,peer_id,authority_identity,authority_key_hex,authority_url,snapshot_sha256,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",params![state.server_id,channel,input.operation_id,reader.pseudonym_id,reader.device_id,reader.token_epoch,input.peer_id,bound.authority_identity,bound.authority_key_hex,bound.authority_url,input.expected_snapshot_sha256,now()])?;
         }
-        tx.commit()?;
-        bound
-    };
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;
+        Ok(Ok(bound))
+    })?{Ok(bound)=>bound,Err(result)=>return Ok(result)};
     let joined = {
         let conn = state.pool.get().map_err(internal)?;
         saved(&conn, &state, channel, &input.operation_id)?.remote_join_accepted
@@ -491,7 +449,7 @@ pub async fn reconcile(
             input.expected_snapshot_sha256
         ]));
         let request =
-            replica::signed_request(&state, &bound, &reader, &join_id, json!({"kind":"join"}));
+            replica::signed_request(&state, &bound, &reader, &join_id, json!({"kind":"join"}))?;
         let raw = federation_delivery::request_typed(
             state.clone(),
             input.peer_id,
@@ -501,13 +459,16 @@ pub async fn reconcile(
         .await
         .map_err(Error::from)?;
         let receipt: a::OperationReceipt = serde_json::from_str(&raw).map_err(internal)?;
-        receipt.verify(&bound, &request)?;
+        receipt.verify(&state,&bound,&request)?;
+        crate::federation_authority::with_transaction_result(&state,||->Result<_,Error>{
         let mut conn = state.pool.get().map_err(internal)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        receipt.verify(&state,&bound,&request)?;
         operator(&tx, &state, channel, &reader)?;
         replica::current_peer(&tx, &state, &bound)?;
         tx.execute("UPDATE channel_reconciliations SET join_receipt_ciphertext=?4,remote_join_accepted=1,updated_at=?5 WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3",params![state.server_id,channel,input.operation_id,state.message_cipher().encrypt(&serde_json::to_string(&json!({"request":request,"receipt":receipt})).map_err(internal)?)?,now()])?;
-        tx.commit()?;
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(())
+        })?;
     }
     for _ in 0..MAX_PAGES {
         {
@@ -536,7 +497,7 @@ pub async fn reconcile(
                 let mut old = bound.clone();
                 old.head_seq = seq - 1;
                 old.head_hash = header.previous_hash;
-                let (_, repair) = pull(state.clone(), &old, &reader, 1).await?;
+                let (repair_request, repair) = pull(state.clone(), &old, &reader, 1).await?;
                 let record = repair
                     .records
                     .first()
@@ -546,14 +507,18 @@ pub async fn reconcile(
                             "authority did not provide the required signed history removal".into(),
                         )
                     })?;
+                crate::federation_authority::with_transaction_result(&state,||->Result<_,Error>{
                 let mut conn = state.pool.get().map_err(internal)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                verify_batch(&state,&old,&repair_request,&repair)?;
                 operator(&tx, &state, channel, &reader)?;
                 replica::current_peer(&tx, &state, &bound)?;
                 expire_staging(&tx, &state)?;
                 require_active(&tx, &state, channel, &input.operation_id)?;
                 tx.execute("UPDATE channel_reconciliation_records SET record_ciphertext=?5,body_record=0,expires_at=NULL WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3 AND event_seq=?4 AND event_hash=?6",params![state.server_id,channel,input.operation_id,seq,state.message_cipher().encrypt(&serde_json::to_string(record).map_err(internal)?)?,hash])?;
-                tx.commit()?;
+                crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(())
+
+                })?;
                 continue;
             }
             let finish_state = state.clone();
@@ -575,12 +540,14 @@ pub async fn reconcile(
             }
             return Ok(result);
         }
-        let mut conn = state.pool.get().map_err(internal)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        operator(&tx, &state, channel, &reader)?;
-        replica::current_peer(&tx, &state, &bound)?;
-        stage(&tx, &state, channel, &input.operation_id, &batch)?;
-        tx.commit()?;
+        crate::federation_authority::with_transaction_result(&state,||->Result<_,Error>{
+            let mut conn=state.pool.get().map_err(internal)?;
+            let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            operator(&tx,&state,channel,&reader)?;replica::current_peer(&tx,&state,&bound)?;
+            verify_batch(&state,&bound,&request,&batch)?;
+            stage(&tx,&state,channel,&input.operation_id,&batch)?;
+            crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(())
+        })?;
     }
     let conn = state.pool.get().map_err(internal)?;
     saved(&conn, &state, channel, &input.operation_id)
@@ -807,7 +774,11 @@ fn collect_record(tx: &Transaction<'_>, record: &EventRecord) -> Result<(), Erro
     }
     Ok(())
 }
-fn finish(
+fn finish(state:&AppState,channel:&str,reader:&replica::Reader,input:&ReconcileRequest,bound:&AuthorityBinding,request:&SignedRequest,batch:&CatchupBatch)->Result<Outcome,Error>{
+    crate::federation_authority::with_transaction(state,||Ok(finish_inner(state,channel,reader,input,bound,request,batch)?))
+        .map_err(Error::from)
+}
+fn finish_inner(
     state: &AppState,
     channel: &str,
     reader: &replica::Reader,
@@ -816,7 +787,7 @@ fn finish(
     request: &SignedRequest,
     batch: &CatchupBatch,
 ) -> Result<Outcome, Error> {
-    verify_batch(bound, request, batch)?;
+    verify_batch(state,bound,request,batch)?;
     let received = annex_types::clock::Timestamp::parse_rfc3339(&request.created_at)
         .map_err(internal)?
         .timestamp();
@@ -835,7 +806,7 @@ fn finish(
         expire_staging(&tx, state)?;
         let mut result = saved(&tx, state, channel, &input.operation_id)?;
         if result.status == "cancelled" || result.status == "complete" {
-            tx.commit()?;
+            crate::federation_authority::before_commit(state)?;tx.commit()?;
             return Ok(result);
         }
         if preview(&tx, state, channel)?.snapshot_sha256 != input.expected_snapshot_sha256 {
@@ -856,7 +827,7 @@ fn finish(
         expire_staging(&tx, state)?;
         let missing:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_reconciliation_records WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3 AND record_ciphertext IS NULL)",params![state.server_id,channel,input.operation_id],|r|r.get(0))?;
         if missing {
-            tx.commit()?;
+            crate::federation_authority::before_commit(state)?;tx.commit()?;
             return Err(Error::Conflict(
                 "retention changed during reconciliation; resume to verify signed removals".into(),
             ));
@@ -868,7 +839,8 @@ fn finish(
             serde_json::from_value(proof["request"].clone()).map_err(internal)?;
         let join_receipt: a::OperationReceipt =
             serde_json::from_value(proof["receipt"].clone()).map_err(internal)?;
-        join_receipt.verify(bound, &join_request)?;
+        let history=crate::authority_history::complete_staged(state,&tx,bound,request,batch,&input.operation_id)?;
+        history.verify_saved_receipt(state,bound,&join_request,&join_receipt)?;
         if join_request.pseudonym_id != reader.pseudonym_id
             || join_request.device_id.as_deref() != Some(reader.device_id.as_str())
             || join_request.operation != json!({"kind":"join"})
@@ -935,14 +907,10 @@ fn finish(
                     ));
                 }
                 collect_record(&tx, &record)?;
-                a::apply_verified_record(
-                    &tx,
-                    state,
-                    channel,
-                    &record,
-                    &reader.pseudonym_id,
-                    &reader.device_id,
-                )?;
+                let admitted=history.record(state,bound,&record)?;
+                admitted.with_scope(state,||Ok(a::apply_verified_record(
+                    &tx,state,channel,&record,&reader.pseudonym_id,&reader.device_id,
+                )?))?;
             }
         }
         let applied = a::binding(&tx, state, channel)?;
@@ -1042,7 +1010,7 @@ fn finish(
         tx.execute("INSERT INTO channel_replica_readers(server_id,channel_id,pseudonym_id,device_id,token_epoch,updated_at) VALUES(?1,?2,?3,?4,?5,?6)",params![state.server_id,channel,reader.pseudonym_id,reader.device_id,reader.token_epoch,now()])?;
         tx.execute("DELETE FROM channel_reconciliation_records WHERE server_id=?1 AND channel_id=?2 AND operation_id=?3",params![state.server_id,channel,input.operation_id])?;
         persist_result(&tx, state, channel, &result)?;
-        tx.commit()?;
+        crate::federation_authority::before_commit(state)?;tx.commit()?;
         Ok(result)
     })();
     let cleanup=conn.execute_batch("DROP TABLE IF EXISTS temp.reconcile_local;DROP TABLE IF EXISTS temp.reconcile_known;DROP TABLE IF EXISTS temp.reconcile_uploads;DROP TABLE IF EXISTS temp.reconcile_serving;");

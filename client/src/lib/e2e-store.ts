@@ -1,43 +1,34 @@
-/** Production device/epoch manager, scoped to one credential context. */
-import { getCredentialContext } from '@/api/core';
-import { boundE2eApiV2, type E2eControls } from '@/api/e2e-v2';
-import { E2eChannelManagerV2 } from './e2e-manager-v2';
-import { closeE2eKeyringV2, indexedDbKeyringV2 } from './e2e-keyring-v2';
+/** Normal encryption actors are scoped to the exact current credential generation. */
+import { getCredentialContext, subscribeCredentialContext, StaleCredentialContextError } from '@/api/core';
+import type { E2eControls } from '@/api/e2e-v2';
+import { E2eWorkerActor, type E2eManagerProxy } from './e2e-worker-client';
 import { cancelMembershipVerifications } from './membership-verification';
 import { clearVerifiedChannels } from './verified-channel';
 
-const managers = new Map<string, E2eChannelManagerV2>();
-const controls = new Map<string, E2eControls>();
-
-export function getE2eControls(pseudonymId: string): E2eControls {
-  getE2eChannelManager(pseudonymId);
+const actors = new Map<string, E2eWorkerActor>();
+function actor(pseudonym: string): E2eWorkerActor {
   const context = getCredentialContext();
-  return controls.get(JSON.stringify([context.serial, context.baseUrl, pseudonymId]))!;
-}
-
-export function getE2eChannelManager(pseudonymId: string): E2eChannelManagerV2 {
-  const context = getCredentialContext();
-  const namespace = JSON.stringify([context.serial, context.baseUrl, pseudonymId]);
-  let manager = managers.get(namespace);
-  if (!manager) {
-    const api = boundE2eApiV2(pseudonymId);
-    manager = new E2eChannelManagerV2(pseudonymId, api, indexedDbKeyringV2());
-    managers.set(namespace, manager);
-    controls.set(namespace, api);
+  if (context.pseudonymId !== pseudonym) throw new StaleCredentialContextError('Encryption identity');
+  const namespace = JSON.stringify([context.serial, context.baseUrl, pseudonym]);
+  let current = actors.get(namespace);
+  if (current) {
+    try { current.assertCurrent(); return current; }
+    catch { current.forget(); actors.delete(namespace); }
   }
-  return manager;
+  if (actors.size >= 8) throw new Error('Encryption context limit reached');
+  current = new E2eWorkerActor(pseudonym); actors.set(namespace, current); return current;
 }
-
+export function getE2eControls(pseudonym: string): E2eControls { return actor(pseudonym).api; }
+export function getE2eChannelManager(pseudonym: string): E2eManagerProxy { return actor(pseudonym).manager; }
 export function clearE2eManagers(): void {
-  cancelMembershipVerifications();
-  clearVerifiedChannels();
-  for (const manager of managers.values()) manager.forget();
-  managers.clear();
-  controls.clear();
+  for (const current of actors.values()) current.forget();
+  actors.clear(); cancelMembershipVerifications(); clearVerifiedChannels();
 }
+subscribeCredentialContext(() => clearE2eManagers());
 
-/** Close the upgraded database before any explicit fresh-install deletion. */
+/** Close all worker-owned handles before the existing explicit fresh-install deletion. */
 export async function resetE2eDbHandle(): Promise<void> {
-  clearE2eManagers();
-  await closeE2eKeyringV2();
+  const current = [...actors.values()]; actors.clear();
+  try { await Promise.all(current.map(value => value.closeDatabase())); }
+  finally { for (const value of current) value.forget(); cancelMembershipVerifications(); clearVerifiedChannels(); }
 }

@@ -11,6 +11,7 @@
 
 import { beginLiveOperation } from '@/lib/session-ownership';
 import { transportFetch } from './hosted-fetch';
+import { cachedMembershipAssertion } from '@/lib/proof-assertion';
 
 /** Base error class for API responses. */
 export class ApiError extends Error {
@@ -102,7 +103,7 @@ export function extractErrorMessage(status: number, body: string): string {
  * header carries A's newly refreshed token. Pinned by
  * `credential-context.test.ts`.
  */
-interface CredentialContext {
+export interface CredentialContext {
   readonly serial: number;
   /** Empty string = current origin (relative paths). Otherwise a URL prefix. */
   readonly baseUrl: string;
@@ -110,6 +111,20 @@ interface CredentialContext {
 }
 
 let _context: CredentialContext = { serial: 0, baseUrl: '', pseudonymId: null };
+const credentialListeners = new Set<(context: CredentialContext) => void>();
+
+/** Synchronous retirement boundary for workers bound to the previous context. */
+export function subscribeCredentialContext(listener: (context: CredentialContext) => void): () => void {
+  if (credentialListeners.size >= 128) throw new Error('Credential observer limit reached');
+  credentialListeners.add(listener);
+  return () => { credentialListeners.delete(listener); };
+}
+
+function notifyCredentialContext(): void {
+  for (const listener of [...credentialListeners]) {
+    try { listener(_context); } catch { /* One retiring observer cannot prevent the others. */ }
+  }
+}
 
 /**
  * Establish a new credential context, invalidating everything minted for the
@@ -124,10 +139,12 @@ function enterContext(baseUrl: string, pseudonymId: string | null): CredentialCo
     return _context;
   }
   _context = { serial: _context.serial + 1, baseUrl, pseudonymId };
+  notifyCredentialContext();
 
   _sessionToken = null;
   _sessionTokenSerial = -1;
   _zkProofPayload = null;
+  _zkAssertionReference = null;
   _zkProofSerial = -1;
   clearUploadGrant();
 
@@ -186,11 +203,11 @@ let _sessionToken: string | null = null;
 let _sessionTokenSerial = -1;
 
 /**
- * Cached ZK membership proof payload (JSON string of { proof, publicSignals }).
- * Set after successful registration/verification. Sent as `x-annex-zk-proof`
- * on routes that require `verify_zk_membership_header`.
+ * Cached public proof and its admitted assertion reference. Only the bounded
+ * reference is sent as x-annex-zk-proof; renewal retains the public statement.
  */
 let _zkProofPayload: string | null = null;
+let _zkAssertionReference: string | null = null;
 /** The context serial `_zkProofPayload` was established in. */
 let _zkProofSerial = -1;
 
@@ -484,7 +501,7 @@ export async function fetchAuthenticated(url: string, init?: RequestInit): Promi
     && target.origin === currentServer.origin
     && (target.pathname === serverPath || target.pathname.startsWith(`${serverPath}/`))
     && headers.get('Authorization') === `Bearer ${token}`
-    && headers.get('x-annex-zk-proof') === toBase64Utf8(proof)
+    && headers.get('x-annex-zk-proof') === _zkAssertionReference
     && !(typeof ReadableStream !== 'undefined' && init?.body instanceof ReadableStream);
   const response = await transportFetch(url, init);
   if (!eligible || response.status !== 403) return response;
@@ -509,12 +526,15 @@ export async function fetchAuthenticated(url: string, init?: RequestInit): Promi
   check();
   const fresh = getZkProofPayload();
   if (!fresh || fresh === proof) throw new Error('The server membership proof could not be renewed. Retry the action.');
-  headers.set('x-annex-zk-proof', toBase64Utf8(fresh));
+  if (!_zkAssertionReference) throw new Error('A current membership assertion is required');
+  headers.set('x-annex-zk-proof', _zkAssertionReference);
   // Exactly one retry of the same URL/method/body. No recursion or session mint.
   return transportFetch(url, { ...init, headers });
 }
 
-export async function request<T>(path: string, options?: RequestInit, timeoutMs?: number): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit, timeoutMs?: number, maximumResponseBytes?: number): Promise<T> {
+  if (maximumResponseBytes !== undefined && (!Number.isSafeInteger(maximumResponseBytes)
+    || maximumResponseBytes < 1 || maximumResponseBytes > 64 * 1024 * 1024)) throw new Error('Invalid response byte limit');
   const url = _context.baseUrl ? `${_context.baseUrl}${path}` : path;
   const method = options?.method?.toUpperCase() ?? 'GET';
   // Attachment grants only authorize reading already-visible history.
@@ -530,8 +550,34 @@ export async function request<T>(path: string, options?: RequestInit, timeoutMs?
       ...(signals.length ? { signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals) } : {}),
       headers: jsonHeaders(options),
     });
-    if (!res.ok) await throwApiError(res);
-    const result = await res.json() as T;
+    if (!res.ok) {
+      if (maximumResponseBytes !== undefined) {
+        await res.body?.cancel().catch(() => {});
+        throw new ApiError(res.status, STATUS_FALLBACKS[res.status] ?? `Request failed (HTTP ${res.status}).`);
+      }
+      await throwApiError(res);
+    }
+    let result: T;
+    if (maximumResponseBytes === undefined) result = await res.json() as T;
+    else {
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error('The server returned an empty JSON response');
+      const chunks: Uint8Array[] = []; let total = 0;
+      try {
+        for (;;) {
+          const part = await reader.read();
+          for (const signal of signals) signal.throwIfAborted();
+          if (part.done) break;
+          total += part.value.byteLength;
+          if (total > maximumResponseBytes) throw new Error('The server response exceeded its byte limit');
+          chunks.push(part.value);
+        }
+        const bytes = new Uint8Array(total); let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+        try { result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as T; }
+        finally { bytes.fill(0); }
+      } finally { for (const chunk of chunks) chunk.fill(0); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    }
     operation?.signal.throwIfAborted();
     return result;
   } catch (error) {
@@ -656,7 +702,9 @@ export function getCurrentPseudonym(): string | null {
  * has no business seeing either.
  */
 export function setZkProofPayload(payload: string | null): void {
+  const reference = payload === null ? null : cachedMembershipAssertion(payload).assertionRef;
   _zkProofPayload = payload;
+  _zkAssertionReference = reference;
   _zkProofSerial = payload === null ? -1 : _context.serial;
 }
 
@@ -803,25 +851,15 @@ export function stopTokenRefresh(): void {
   }
 }
 
-/** UTF-8-safe base64 (btoa only handles Latin-1). */
-function toBase64Utf8(s: string): string {
-  const bytes = new TextEncoder().encode(s);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
 /**
  * Build the standard auth header set for an authenticated request.
  * Prefers the HMAC session token; falls back to the pseudonym header for
  * unauthenticated/legacy paths. Always includes the cached ZK proof when
  * available so routes that require `verify_zk_membership_header` succeed.
  *
- * The server's `verify_zk_membership_header` base64-decodes the
- * `x-annex-zk-proof` header and deserializes it as a full `ZkProofPayload`
- * (proof + root_hex + commitment_hex [+ protocolVersion/publicSignals]), so
- * the cached payload MUST be base64-encoded here — sending raw JSON makes the
- * base64 decode fail and the server rejects every join/send with 403.
+ * The full public proof remains in the local identity record. The bounded
+ * pq3 reference names the receipt admitted with the original challenge or
+ * the authenticated membership-only renewal; every server effect rechecks it.
  */
 export function authHeaders(pseudonymId: string): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -836,7 +874,8 @@ export function authHeaders(pseudonymId: string): Record<string, string> {
     headers['X-Annex-Pseudonym'] = pseudonymId;
   }
   if (proof) {
-    headers['x-annex-zk-proof'] = toBase64Utf8(proof);
+    if (!_zkAssertionReference) throw new Error('A current membership assertion is required');
+    headers['x-annex-zk-proof'] = _zkAssertionReference;
   }
   return headers;
 }

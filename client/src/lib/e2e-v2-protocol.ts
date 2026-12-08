@@ -21,6 +21,7 @@ export interface ChannelKeyState {
 export interface DevicePublicKey {
   device_id: string;
   x25519_pub_hex: string;
+  ml_kem768_pub_hex: string;
   /** Null is preserved for legacy history, never eligible for a new key distribution. */
   device_certificate: DeviceCertificate | null;
 }
@@ -113,6 +114,8 @@ export interface E2eApiV2 {
 export interface LocalEncryptionDevice {
   deviceId: string;
   publicKey: Uint8Array;
+  mlKemPublicKey: Uint8Array;
+  /** XWing seed, confined to the crypto worker. */
   secret: Uint8Array;
 }
 
@@ -130,6 +133,7 @@ export interface RetainedChannelKey {
 export interface E2eKeyringV2 {
   getOrCreateDevice(serverIdentity: string, pseudonym: string): Promise<LocalEncryptionDevice>;
   replaceDevice(serverIdentity: string, pseudonym: string, expectedDeviceId: string): Promise<LocalEncryptionDevice>;
+  getDeviceCertificate(serverIdentity: string, pseudonym: string, deviceId: string): Promise<DeviceCertificate | null>;
   getLegacyDeviceSecrets(serverIdentity: string, pseudonym: string): Promise<Uint8Array[]>;
   getKeys(serverIdentity: string, pseudonym: string, channelId: string): Promise<RetainedChannelKey[]>;
   putKey(serverIdentity: string, pseudonym: string, channelId: string, key: RetainedChannelKey): Promise<void>;

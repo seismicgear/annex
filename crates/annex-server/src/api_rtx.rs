@@ -38,7 +38,7 @@ use crate::AppState;
 // ── Public re-exports — preserve `crate::api_rtx::Foo` paths ──────────
 pub use crate::services::rtx_service::{
     relay_rtx_bundle_onwards, relay_rtx_bundles, rtx_bundle_content_hash,
-    rtx_relay_signing_payload, sign_origin_attestation, GovernanceSummaryResponse, PublishResponse,
+    rtx_relay_signing_payload, GovernanceSummaryResponse, PublishResponse,
     ScopeBreakdown, SubscribeRequest, SubscribeResponse, SubscriptionInfo, TransferLogEntry,
     TransferLogQuery, TransferLogResponse,
 };
@@ -128,3 +128,6 @@ pub async fn governance_summary_handler(
     let resp = svc.governance_summary().await?;
     Ok(Json(resp))
 }
+
+#[cfg(test)]
+pub use crate::services::rtx_service::sign_origin_attestation;

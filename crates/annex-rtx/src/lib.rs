@@ -34,7 +34,7 @@ pub mod contract;
 pub mod error;
 pub mod types;
 pub use contract::{
-    check_bundle_contract, origin_attestation_payload_v3, provenance_contract,
+    bundle_content_size, bundle_wire_size, check_bundle_contract, origin_attestation_payload_v3, provenance_contract,
     relay_hop_payload_with_contract,
 };
 pub mod validation;

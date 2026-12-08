@@ -17,6 +17,7 @@ pub mod db;
 pub mod direct_peer;
 pub mod handshake;
 pub mod host_tunnel_crypto;
+pub mod host_authority;
 pub mod metadata;
 pub mod public_host;
 pub mod seal;

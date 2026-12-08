@@ -4,9 +4,8 @@ import { E2eTrustRequiredError } from '@/lib/e2e-manifest-session';
 
 /** Whether a channel is end-to-end encrypted. */
 export async function getChannelE2e(pseudonymId: string, channelId: string): Promise<boolean> {
-  const { state, lineage } = await getE2eControls(pseudonymId).inspectChannel(channelId);
-  if (lineage.final.head && !lineage.trusted) throw new E2eTrustRequiredError({
-    authorityIdentity: lineage.final.authorityIdentity, channelId, genesisHash: lineage.final.head.genesisHash });
+  const { state, trustPrompt } = await getE2eControls(pseudonymId).inspectChannel(channelId);
+  if (trustPrompt) throw new E2eTrustRequiredError(trustPrompt);
   return state.e2e_enabled;
 }
 

@@ -1,0 +1,138 @@
+//! Maintained hybrid TLS on the socket that carries the application bytes.
+use std::{future::Future, io, pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpStream};
+use tokio_rustls::{client::TlsStream, TlsConnector};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName};
+use crate::{Error, Result};
+
+pub trait TransportEffectGuard: Send + Sync + 'static {
+    /// Invoke one synchronous effect while its current authority lease is held.
+    fn with_current(&self, effect: &mut dyn FnMut()) -> io::Result<()>;
+}
+fn under_guard<T>(guard: Option<&dyn TransportEffectGuard>, effect: impl FnOnce() -> T) -> io::Result<T> {
+    let Some(guard) = guard else { return Ok(effect()); };
+    let mut effect = Some(effect);
+    let mut result = None;
+    guard.with_current(&mut || {
+        if let Some(effect) = effect.take() { result = Some(effect()); }
+    })?;
+    result.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "transport authority refused effect"))
+}
+async fn guarded<T>(guard: Option<&dyn TransportEffectGuard>, future: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| match under_guard(guard, || future.as_mut().poll(cx)) {
+        Ok(poll) => poll, Err(error) => Poll::Ready(Err(error)),
+    }).await
+}
+
+pub fn hybrid_client_config() -> Result<Arc<ClientConfig>> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.cipher_suites.retain(|suite| matches!(suite.suite(),
+        rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
+    let mut roots = RootCertStore::empty();
+    for certificate in rustls_native_certs::load_native_certs().certs {
+        roots.add(certificate).map_err(|_| Error::new("tls_root_certificate"))?;
+    }
+    if roots.is_empty() { return Err(Error::new("tls_roots_missing")); }
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Error::new("tls_provider"))?
+        .with_root_certificates(roots).with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    config.enable_sni = true;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+fn admit(connection: &ClientConnection) -> io::Result<()> {
+    if connection.is_handshaking()
+        || connection.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+        || connection.negotiated_key_exchange_group().map(|group| group.name()) != Some(rustls::NamedGroup::X25519MLKEM768)
+        || !matches!(connection.negotiated_cipher_suite().map(|suite| suite.suite()),
+            Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256))
+        || !matches!(connection.handshake_kind(),
+            Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest))
+        || !connection.peer_certificates().is_some_and(|chain| !chain.is_empty())
+        || connection.alpn_protocol().is_some_and(|protocol| protocol != b"http/1.1")
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "hybrid TLS socket admission refused"));
+    }
+    Ok(())
+}
+
+pub struct HybridTlsStream {
+    inner: TlsStream<TcpStream>,
+    guard: Option<Arc<dyn TransportEffectGuard>>,
+    retired: bool,
+}
+impl HybridTlsStream {
+    fn poll_effect<T>(&mut self, effect: impl FnOnce(&mut TlsStream<TcpStream>) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if self.retired { return Poll::Ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "transport retired"))); }
+        let guard = self.guard.clone();
+        let result = under_guard(guard.as_deref(), || {
+            admit(self.inner.get_ref().1)?;
+            Ok(effect(&mut self.inner))
+        });
+        match result {
+            Ok(Ok(poll)) => { if matches!(&poll, Poll::Ready(Err(_))) { self.retired = true; } poll }
+            Ok(Err(error)) | Err(error) => { self.retired = true; Poll::Ready(Err(error)) }
+        }
+    }
+}
+impl AsyncRead for HybridTlsStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_read(cx, buffer))
+    }
+}
+impl AsyncWrite for HybridTlsStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_write(cx, bytes))
+    }
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_write_vectored(cx, bytes))
+    }
+    fn is_write_vectored(&self) -> bool { self.inner.is_write_vectored() }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_flush(cx))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_effect(|stream| Pin::new(stream).poll_shutdown(cx))
+    }
+}
+pub type HybridWebSocket = tokio_tungstenite::WebSocketStream<HybridTlsStream>;
+
+pub async fn connect_wss(url: &str) -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)> {
+    connect_wss_with_guard(url, None).await
+}
+pub async fn connect_wss_guarded(url: &str, guard: Arc<dyn TransportEffectGuard>)
+    -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
+{
+    connect_wss_with_guard(url, Some(guard)).await
+}
+async fn connect_wss_with_guard(url: &str, guard: Option<Arc<dyn TransportEffectGuard>>)
+    -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
+{
+    if url.len() > 8192 { return Err(Error::new("wss_url_bound")); }
+    let target = url::Url::parse(url).map_err(|_| Error::new("wss_url"))?;
+    if target.scheme() != "wss" || !target.username().is_empty() || target.password().is_some()
+        || target.fragment().is_some() { return Err(Error::new("wss_route")); }
+    let host = target.host_str().ok_or_else(|| Error::new("wss_host"))?.trim_matches(['[', ']']).to_owned();
+    let port = target.port_or_known_default().ok_or_else(|| Error::new("wss_port"))?;
+    let name = ServerName::try_from(host.clone()).map_err(|_| Error::new("tls_hostname"))?;
+    let configuration = hybrid_client_config()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let stream = guarded(guard.as_deref(), TcpStream::connect((host.as_str(), port))).await
+            .map_err(|_| Error::new("wss_connect"))?;
+        stream.set_nodelay(true).map_err(|_| Error::new("wss_socket"))?;
+        let stream = guarded(guard.as_deref(), TlsConnector::from(configuration).connect(name, stream)).await
+            .map_err(|_| Error::new("tls_handshake"))?;
+        under_guard(guard.as_deref(), || admit(stream.get_ref().1))
+            .map_err(|_| Error::new("tls_authority"))?.map_err(|_| Error::new("tls_admission"))?;
+        let stream = HybridTlsStream { inner: stream, guard, retired: false };
+        // HTTP Upgrade headers are produced only after this same stream passed admission.
+        tokio_tungstenite::client_async(url, stream).await.map_err(|_| Error::new("wss_upgrade"))
+    }).await.map_err(|_| Error::new("wss_deadline"))?
+}

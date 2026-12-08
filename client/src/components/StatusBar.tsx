@@ -13,6 +13,7 @@ import { useIdentityStore } from '@/stores/identity';
 import { useChannelsStore } from '@/stores/channels';
 import { useVoiceStore } from '@/stores/voice';
 import { DeviceLinkDialog } from '@/components/DeviceLinkDialog';
+import { DeviceAuthorityImport } from '@/components/DeviceAuthorityImport';
 import { IdentitySettings } from '@/components/IdentitySettings';
 import { SocialRecoveryDialog } from '@/components/SocialRecoveryDialog';
 import { AudioSettings } from '@/components/AudioSettings';
@@ -54,6 +55,7 @@ export function StatusBar() {
   } = useVoiceStore();
 
   const [showDeviceLink, setShowDeviceLink] = useState(false);
+  const [showEncryptionAuthority, setShowEncryptionAuthority] = useState(false);
   const [showIdentity, setShowIdentity] = useState(false);
   const [showRecovery, setShowRecovery] = useState(false);
   const [showAudioSettings, setShowAudioSettings] = useState(false);
@@ -326,6 +328,7 @@ export function StatusBar() {
           <button onClick={() => setShowIdentity(true)} title="Identity — manage your persona, color, username, and visibility">
             Identity
           </button>
+          <button onClick={() => setShowEncryptionAuthority(true)}>Encryption authority</button>
           <button onClick={logout} title="Switch identity — log out and choose or create a different identity">
             Logout
           </button>
@@ -336,6 +339,7 @@ export function StatusBar() {
         <DeviceLinkDialog onClose={() => setShowDeviceLink(false)} />
       )}
       {showUpdates && <DesktopUpdates onClose={() => setShowUpdates(false)} />}
+      {showEncryptionAuthority && <DeviceAuthorityImport onClose={() => setShowEncryptionAuthority(false)} />}
       {showIdentity && (
         <IdentitySettings onClose={() => setShowIdentity(false)} />
       )}

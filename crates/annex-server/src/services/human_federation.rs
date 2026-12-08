@@ -6,7 +6,6 @@ use crate::{
     AppState,
 };
 use authority::AuthorityError as Error;
-use ed25519_dalek::Signer;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,7 +83,7 @@ impl MembershipReceipt {
             self.expires_at
         ])
     }
-    pub fn verify(&self, request: &HumanMembership, key: &str) -> Result<(), Error> {
+    pub fn verify(&self,state:&AppState,request: &HumanMembership,key: &str) -> Result<(), Error> {
         if self.version != 1
             || self.authority_identity != request.authority_identity
             || self.request_hash != authority::digest(&request.signing_value())
@@ -96,7 +95,7 @@ impl MembershipReceipt {
                 "human membership receipt context mismatch".into(),
             ));
         }
-        authority::verify(key, &self.signature, &self.signing_value())
+        authority::verify(state,key, &self.signature, &self.signing_value())
     }
 }
 
@@ -132,7 +131,7 @@ pub fn build(
         ));
     }
     let certificate = channel_manifest::require_certified_device(conn, state, pid, device)?;
-    device_certificates::validate_publication(conn, state, pid, &certificate)?;
+    device_certificates::verify_published_certificate(conn,state,&certificate,pid)?;
     let now = annex_types::clock::Timestamp::now().timestamp();
     let mut request = HumanMembership {
         version: 1,
@@ -152,12 +151,7 @@ pub fn build(
         expires_at: now + LIFETIME,
         signature: String::new(),
     };
-    request.signature = hex::encode(
-        state
-            .signing_key
-            .sign(authority::canonical_json(&request.signing_value()).as_bytes())
-            .to_bytes(),
-    );
+    request.signature=authority::sign(state,&request.signing_value())?;
     Ok(request)
 }
 
@@ -209,7 +203,7 @@ pub fn accept(
             "human origin differs from pinned peer".into(),
         ));
     }
-    authority::verify(&key, &request.signature, &request.signing_value())?;
+    authority::verify(state,&key, &request.signature, &request.signing_value())?;
     if bound.deleted_seq.is_some() {
         let prior_replica:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_authority_replicas WHERE server_id=?1 AND channel_id=?2 AND peer_instance_id=?3 AND revoked_at IS NULL)",params![state.server_id,request.channel_id,peer],|r|r.get(0))?;
         if !prior_replica {
@@ -219,16 +213,7 @@ pub fn accept(
         }
     }
     let cert = &request.certificate;
-    let verifier = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| Error::Forbidden("membership verifier is unavailable".into()))?;
-    let certificate_hash = device_certificates::verify_certificate(
-        cert,
-        &request.originating_identity,
-        &cert.pseudonym_id,
-        verifier,
-    )?;
+    let certificate_hash=device_certificates::verify_published_certificate(tx,state,cert,&cert.pseudonym_id)?;
     let local: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM zk_nullifiers WHERE pseudonym_id=?1)",
         [&cert.pseudonym_id],
@@ -296,12 +281,7 @@ pub fn accept(
         expires_at: request.expires_at,
         signature: String::new(),
     };
-    receipt.signature = hex::encode(
-        state
-            .signing_key
-            .sign(authority::canonical_json(&receipt.signing_value()).as_bytes())
-            .to_bytes(),
-    );
+    receipt.signature=authority::sign(state,&receipt.signing_value())?;
     Ok(receipt)
 }
 
@@ -309,14 +289,21 @@ pub async fn receive(
     state: Arc<AppState>,
     request: HumanMembership,
 ) -> Result<MembershipReceipt, Error> {
-    tokio::task::spawn_blocking(move || {
+    let peer=crate::federation_application::admitted_peer(&state)?;
+    if request.originating_identity!=peer.identity||request.originating_server!=peer.url{
+        return Err(Error::Forbidden("human proof source differs from the admitted native peer".into()));
+    }
+    authority::verify(&state,&peer.routing_key,&request.signature,&request.signing_value())?;
+    crate::device_proof_transfer::retain_payload_proofs(state.clone(),peer.id,
+        &serde_json::to_value(&request).map_err(|e|Error::BadRequest(e.to_string()))?).await?;
+    crate::federation_application::spawn_transaction(state.clone(), move || {
         let mut conn = state
             .pool
             .get()
             .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let receipt = accept(&tx, &state, &request)?;
-        tx.commit()?;
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;
         Ok(receipt)
     })
     .await

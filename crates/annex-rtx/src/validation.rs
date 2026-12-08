@@ -147,8 +147,8 @@ fn contains_word_ci(haystack: &str, needle: &str) -> bool {
 /// cryptographic signature here (that requires the sender's public key). The
 /// per-agent **author** signature IS verified in the publish path
 /// (`annex_server::services::rtx_service::verify_bundle_author_signature`)
-/// against the agent's `signing_pubkey` captured at VRP handshake, over
-/// [`author_signing_payload`], whenever the agent has advertised a key.
+/// against its independently enrolled dual author keys and current protected
+/// generation. This parser never grants authority from envelope-carried keys.
 ///
 /// Size bounds are enforced consistently across the publish path
 /// (`RtxService::publish_bundle`) and the federation receive path
@@ -202,11 +202,8 @@ pub fn validate_bundle_structure(bundle: &ReflectionSummaryBundle) -> Result<(),
     if bundle.signature.is_empty() {
         return Err(RtxError::InvalidBundle("signature is empty".to_string()));
     }
-    if bundle.signature.len() > MAX_IDENTIFIER_BYTES {
-        return Err(RtxError::InvalidBundle(format!(
-            "signature exceeds maximum length of {MAX_IDENTIFIER_BYTES} bytes"
-        )));
-    }
+    crate::author::AuthorEnvelope::decode(&bundle.signature)
+        .map_err(|error| RtxError::InvalidBundle(error.to_string()))?;
     if bundle.vrp_handshake_ref.is_empty() {
         return Err(RtxError::InvalidBundle(
             "vrp_handshake_ref is empty".to_string(),
@@ -549,6 +546,19 @@ pub fn hop_payloads(
     payloads
 }
 
+fn native_provenance_token(value:&str)->Result<(),RtxError> {
+    if value.len()>16384 {return Err(RtxError::InvalidBundle("native provenance token exceeds its bound".into()));}
+    let token:serde_json::Value=serde_json::from_str(value)
+        .map_err(|_|RtxError::InvalidBundle("current dual provenance authority is required".into()))?;
+    if token.get("version").and_then(|v|v.as_u64())!=Some(3)
+        || token.get("suite").and_then(|v|v.as_str())!=Some("ed25519+ml-dsa87")
+        || token.get("purpose").and_then(|v|v.as_str())!=Some("annex-federation")
+        || token.get("signature_hex").and_then(|v|v.as_str()).is_none_or(|v|!crate::author::canonical_hex(v,4691)) {
+        return Err(RtxError::InvalidBundle("current dual provenance authority is required".into()));
+    }
+    Ok(())
+}
+
 /// Structural checks on a provenance chain, before any Ed25519 work.
 ///
 /// Called FIRST on receive. A 500-hop envelope from an unauthenticated caller
@@ -557,6 +567,9 @@ pub fn hop_payloads(
 /// rejection is the one that matters.
 pub fn validate_provenance_structure(provenance: &BundleProvenance) -> Result<(), RtxError> {
     crate::provenance_contract(provenance).map_err(RtxError::InvalidBundle)?;
+    let origin=provenance.origin.as_ref().ok_or_else(||RtxError::InvalidBundle("current origin provenance is required".into()))?;
+    if origin.version!=3 {return Err(RtxError::InvalidBundle("legacy origin provenance requires explicit recovery".into()));}
+    native_provenance_token(&origin.signature)?;
     if provenance.origin_server.is_empty() {
         return Err(RtxError::InvalidBundle(
             "provenance names no origin server".to_string(),
@@ -575,6 +588,7 @@ pub fn validate_provenance_structure(provenance: &BundleProvenance) -> Result<()
     }
     let mut seen: Vec<&str> = Vec::with_capacity(provenance.hops.len());
     for hop in &provenance.hops {
+        native_provenance_token(&hop.signature)?;
         if hop.server.is_empty() {
             return Err(RtxError::InvalidBundle(
                 "a relay hop names no server".to_string(),
@@ -583,7 +597,6 @@ pub fn validate_provenance_structure(provenance: &BundleProvenance) -> Result<()
         for (label, value) in [
             ("hop server", &hop.server),
             ("hop content_hash", &hop.content_hash),
-            ("hop signature", &hop.signature),
         ] {
             if value.len() > MAX_IDENTIFIER_BYTES {
                 return Err(RtxError::InvalidBundle(format!(

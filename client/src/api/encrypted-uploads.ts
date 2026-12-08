@@ -3,7 +3,7 @@ import { checkUploadPolicy, getUploadPolicy } from './uploads';
 import { transportFetch } from './hosted-fetch';
 import { getE2eChannelManager } from '@/lib/e2e-store';
 import { beginLiveOperation } from '@/lib/session-ownership';
-import { parsePrivateAttachment, preparePrivateAttachment, openPrivateAttachment, type PrivateAttachment } from '@/lib/encrypted-attachments';
+import { parsePrivateAttachment, type PrivateAttachment } from '@/lib/encrypted-attachments';
 import { E2eError } from '@/lib/e2e';
 import { rememberUnpublishedUpload, releaseUnpublishedUpload, removeUnpublishedUpload, type UploadCleanup } from '@/lib/upload-cleanup';
 
@@ -28,8 +28,10 @@ export async function uploadEncryptedAttachment(pseudonym: string, channelId: st
     const policy = await getUploadPolicy(pseudonym, channelId, joinedSignal); check(); joinedSignal.throwIfAborted();
     await checkUploadPolicy(file, policy); check(); joinedSignal.throwIfAborted();
     const bytes = new Uint8Array(await file.arrayBuffer()); check(); joinedSignal.throwIfAborted();
-    const key = await getE2eChannelManager(pseudonym).resolveChannelKey(channelId); check(); joinedSignal.throwIfAborted();
-    const prepared = preparePrivateAttachment(bytes, file.name, file.type, policy, key);
+    let prepared: Awaited<ReturnType<ReturnType<typeof getE2eChannelManager>['prepareAttachment']>>;
+    try { prepared = await getE2eChannelManager(pseudonym).prepareAttachment(channelId, bytes, file.name, file.type, policy); }
+    finally { bytes.fill(0); }
+    check(); joinedSignal.throwIfAborted();
     const a = prepared.descriptor;
     const form = new FormData();
     form.append('attachment_id', a.id); form.append('epoch', String(a.epoch)); form.append('key_id', a.keyId); form.append('category', a.category);
@@ -111,8 +113,9 @@ export async function readEncryptedAttachment(pseudonym: string, channelId: stri
     }
   } finally { await reader.cancel().catch(() => {}); }
   if (offset !== expected) throw new E2eError('Encrypted attachment is incomplete.');
-  const plaintext = openPrivateAttachment(ciphertext, a, channelId); check();
-  return new Blob([plaintext.slice().buffer], { type: a.category === 'file' ? 'application/octet-stream' : a.contentType });
+  const plaintext = await getE2eChannelManager(pseudonym).openAttachment(channelId, ciphertext, a);
+  try { check(); return new Blob([plaintext.slice().buffer], { type: a.category === 'file' ? 'application/octet-stream' : a.contentType }); }
+  finally { plaintext.fill(0); ciphertext.fill(0); }
 }
 export async function retryEncryptedAttachment(pseudonym: string, channelId: string, attachmentId: string): Promise<void> {
   const { check } = capture(pseudonym);

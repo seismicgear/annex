@@ -1,0 +1,46 @@
+[package]
+name = "annex-membership-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "annex-membership-proof"
+path = "src/bin/annex-membership-proof.rs"
+
+[dependencies]
+# The complete maintained backend is pinned together. Parallel traces are not
+# enabled: the source-derived browser memory bound requires serial scheduling.
+p3-air = { version = "=0.8.0", default-features = false }
+p3-batch-stark = { version = "=0.8.0", default-features = false }
+p3-challenger = { version = "=0.8.0", default-features = false }
+p3-commit = { version = "=0.8.0", default-features = false }
+p3-dft = { version = "=0.8.0", default-features = false }
+p3-field = { version = "=0.8.0", default-features = false }
+p3-fri = { version = "=0.8.0", default-features = false }
+p3-goldilocks = { version = "=0.8.0", default-features = false }
+p3-lookup = { version = "=0.8.0", default-features = false }
+p3-matrix = { version = "=0.8.0", default-features = false }
+p3-merkle-tree = { version = "=0.8.0", default-features = false }
+p3-symmetric = { version = "=0.8.0", default-features = false }
+p3-uni-stark = { version = "=0.8.0", default-features = false }
+ark-bn254 = { version = "=0.5.0", default-features = false, features = ["scalar_field"] }
+ark-ff = { version = "=0.5.0", default-features = false, features = ["std"] }
+light-poseidon = "=0.4.0"
+num-bigint = "=0.4.6"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize = "=1.8.2"
+base64 = "=0.22.1"
+postcard = { version = "=1.1.3", features = ["alloc"] }
+rand = { version = "=0.10.3", default-features = false, features = ["std", "std_rng"] }
+getrandom = "=0.4.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "=0.4.1", features = ["wasm_js"] }
+wasm-bindgen = "=0.2.108"

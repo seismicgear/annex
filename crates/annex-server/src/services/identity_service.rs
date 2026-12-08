@@ -32,7 +32,7 @@ use annex_identity::{
     insert_nullifier, register_identity,
     zk::{
         fr_to_canonical_hex, parse_fr_from_hex, parse_proof, parse_public_signals,
-        topic_hash_for_v2, verify_proof,
+        topic_hash_for_v2,
     },
     RegistrationResult, RoleCode,
 };
@@ -582,26 +582,17 @@ impl IdentityService {
         // against 0 would hand a returning member whose sessions had been
         // revoked a token that verifies — re-authentication would silently undo
         // the revocation.
-        let (pseudonym_id, token_epoch) = tokio::task::spawn_blocking(
-            move || -> Result<(String, i64), IdentityServiceError> {
-            let protocol_version = payload.protocol_version.as_deref().unwrap_or("v1");
-            let (vkey_for_proof, expected_signals_len) = match protocol_version {
-                "v1" => (state.membership_vkey.clone(), 2usize),
-                "v2" => {
-                    let v2_key = state.membership_vkey_v2.clone().ok_or_else(|| {
-                        IdentityServiceError::Conflict(
-                            "membership v2 is not enabled on this server (security.enabled_zk_versions \
-                             does not include \"v2\")".to_string(),
-                        )
-                    })?;
-                    (v2_key, 5usize)
-                }
-                other => {
-                    return Err(IdentityServiceError::BadRequest(format!(
-                        "unsupported protocol_version '{other}' (expected \"v1\" or \"v2\")"
-                    )));
-                }
-            };
+        let (pseudonym_id, token_epoch, assertion_ref) = tokio::task::spawn_blocking(
+            move || -> Result<(String, i64, String), IdentityServiceError> {
+            let protocol_version = payload.protocol_version.as_deref().unwrap_or("");
+            if protocol_version != "v2" {
+                return Err(IdentityServiceError::BadRequest(
+                    "current post-quantum membership v2 proof required; legacy proofs are migration-only".into(),
+                ));
+            }
+            let _verifier = state.membership_vkey_v2.clone().ok_or_else(||
+                IdentityServiceError::Conflict("current membership verifier unavailable".into()))?;
+            let expected_signals_len = 5usize;
 
             let mut conn = state
                 .pool
@@ -630,7 +621,7 @@ impl IdentityService {
                 )));
             }
 
-            // 3. Parse + verify Groth16 proof.
+            // 3. Parse the versioned maintained STARK proof envelope.
             let proof = parse_proof(&payload.proof.to_string())
                 .map_err(|e| IdentityServiceError::BadRequest(format!("invalid proof format: {e}")))?;
 
@@ -652,9 +643,9 @@ impl IdentityService {
 
             // v2-specific: the single-use challenge.
             //
-            // Checked BEFORE the pairing check, because a request with no
+            // Checked BEFORE the hiding STARK verification, because a request with no
             // challenge cannot succeed however good its proof is, and a
-            // Groth16 verification is the most expensive thing on this path —
+            // STARK verification is the most expensive thing on this path —
             // an unauthenticated caller should not be able to spend it by
             // sending a structurally incomplete body.
             //
@@ -692,12 +683,11 @@ impl IdentityService {
                 None
             };
 
-            let valid = verify_proof(&vkey_for_proof, &proof, &public_signals).map_err(|e| {
-                IdentityServiceError::Unauthorized(format!("proof verification failed: {e}"))
-            })?;
-            if !valid {
-                return Err(IdentityServiceError::Unauthorized("invalid proof".to_string()));
-            }
+            let assertion = crate::proof_assertions::verify(&crate::proof_assertions::AssertionInput {
+                version: 3, protocol_version: "v2".into(),
+                root_hex: payload.root.clone(), commitment_hex: payload.commitment.clone(),
+                topic: payload.topic.clone(), public_signals: payload.public_signals.clone(), proof,
+            }).map_err(|_| IdentityServiceError::Unauthorized("membership proof rejected".into()))?;
 
             // Cross-check public signals against the claimed root + commitment.
             let claimed_root = parse_fr_from_hex(&payload.root)
@@ -780,20 +770,8 @@ impl IdentityService {
                 &state.signing_key,
             );
 
-            // 4. Resolve canonical nullifier_hex per protocol version.
-            let nullifier_hex = match protocol_version {
-                "v1" => derive_nullifier_hex(&payload.commitment, &payload.topic).map_err(|e| {
-                    IdentityServiceError::BadRequest(format!("failed to derive nullifier: {e}"))
-                })?,
-                "v2" => nullifier_v2_hex
-                    .clone()
-                    .expect("v2 path always populates nullifier_v2_hex"),
-                other => {
-                    return Err(IdentityServiceError::BadRequest(format!(
-                        "unsupported protocol_version '{other}'"
-                    )));
-                }
-            };
+            let nullifier_hex = nullifier_v2_hex
+                .ok_or_else(|| IdentityServiceError::Unauthorized("membership nullifier absent".into()))?;
 
             // 5. Derive pseudonym id.
             let pseudonym_id = derive_pseudonym_id(&payload.topic, &nullifier_hex).map_err(|e| {
@@ -1133,6 +1111,14 @@ impl IdentityService {
                 );
             }
 
+            // Retain the mathematical receipt under the same transaction and
+            // exact epoch as the consumed challenge and accepted identity.
+            let token_epoch = annex_identity::get_platform_identity(&tx, state.server_id, &pseudonym_id)
+                .map_err(|_| IdentityServiceError::Unauthorized("identity retired".into()))?.token_epoch;
+            crate::proof_assertions::retain(&tx, &state, &pseudonym_id, &assertion, token_epoch)
+                .map_err(|_| IdentityServiceError::Unauthorized("membership assertion rejected".into()))?;
+            let assertion_ref = crate::proof_assertions::prepared_reference(&assertion).to_owned();
+
             tx.commit().map_err(|e| {
                 IdentityServiceError::Internal(format!("failed to commit transaction: {e}"))
             })?;
@@ -1144,12 +1130,7 @@ impl IdentityService {
             };
             let _ = state.presence_tx.send(event);
 
-            let token_epoch =
-                annex_identity::get_platform_identity(&conn, state.server_id, &pseudonym_id)
-                    .map(|i| i.token_epoch)
-                    .unwrap_or(0);
-
-            Ok((pseudonym_id, token_epoch))
+            Ok((pseudonym_id, token_epoch, assertion_ref))
             },
         )
         .await
@@ -1168,6 +1149,7 @@ impl IdentityService {
             ok: true,
             pseudonym_id,
             session_token,
+            assertion_ref,
         })
     }
 

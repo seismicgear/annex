@@ -28,6 +28,7 @@ mod keyring;
 #[cfg(target_os = "macos")]
 mod macos_installer;
 mod media;
+mod native_http;
 mod profile;
 mod public_endpoint;
 mod public_transport;
@@ -226,101 +227,8 @@ fn main() {
     let client_dir = resource_base.join("client").join("dist");
     let upload_dir = data_dir.join("uploads");
 
-    // Resolve the ZK verification key from multiple candidate locations.
-    // Priority:
-    //   1. Tauri bundle resource directory (platform-specific, set by bundle.resources)
-    //   2. Alongside the executable (flat layout)
-    //   3. Workspace root (development builds)
-    //
-    // Behaviour when no candidate exists depends on the embedded server's
-    // `security.enforce_zk_proofs`:
-    //   - Default (enforce_zk_proofs = true, the production posture): the
-    //     embedded server will refuse to start with a `StartupError`. We
-    //     surface a clear stderr line up-front so the user doesn't have to
-    //     fish the error out of the server log.
-    //   - Dev override (enforce_zk_proofs = false in the user's config): the
-    //     server falls back to the in-memory dummy vkey and accepts no real
-    //     proofs. That's documented and only meaningful for local dev.
-    let vkey_candidates = resource_candidates(
-        &exe_dir,
-        &resource_base,
-        &["zk", "keys", "membership_vkey.json"],
-        &[
-            &["membership_vkey.json"],
-            &["zk", "keys", "membership_vkey.json"],
-        ],
-    );
-    let zk_vkey = vkey_candidates.iter().find(|p| p.is_file());
-    if zk_vkey.is_none() {
-        eprintln!(
-            "[annex-desktop] WARNING: no membership_vkey.json found in any of: {}",
-            vkey_candidates
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        eprintln!(
-            "[annex-desktop] If security.enforce_zk_proofs is true (the default), \
-             the embedded server will refuse to start. Reinstall the app or copy \
-             the vkey file to one of the locations above."
-        );
-    }
-
-    // Resolve the v2 membership vkey the same way. With the default
-    // `enabled_zk_versions = ["v1","v2"]`, the embedded server loads this at
-    // startup; under `enforce_zk_proofs=true` a missing v2 vkey is a hard
-    // StartupError, so it must be bundled (see tauri.conf.json bundle.resources)
-    // and resolved here just like v1.
-    let vkey_v2_candidates = resource_candidates(
-        &exe_dir,
-        &resource_base,
-        &["zk", "keys", "membership_v2_vkey.json"],
-        &[
-            &["membership_v2_vkey.json"],
-            &["zk", "keys", "membership_v2_vkey.json"],
-        ],
-    );
-    let zk_vkey_v2 = vkey_v2_candidates.iter().find(|p| p.is_file());
-    if zk_vkey_v2.is_none() {
-        eprintln!(
-            "[annex-desktop] WARNING: no membership_v2_vkey.json found; v2 ZK proofs \
-             will be unavailable and the embedded server will refuse to start if \
-             v2 is enabled under enforce_zk_proofs."
-        );
-    }
-
-    // Resolve the capability / linkage / federation circuit vkeys (AUDIT
-    // P4-ID-1) exactly like the membership keys, and set the per-circuit env
-    // override the embedded server reads. Under `enforce_zk_proofs=true` a
-    // missing one is a hard StartupError, so each must be bundled
-    // (tauri.conf.json bundle.resources) and resolvable here.
-    let resolve_circuit_vkey = |file: &str| -> Option<PathBuf> {
-        resource_candidates(
-            &exe_dir,
-            &resource_base,
-            &["zk", "keys", file],
-            &[&[file], &["zk", "keys", file]],
-        )
-        .into_iter()
-        .find(|p| p.is_file())
-    };
-    let zk_vkey_channel_eligibility = resolve_circuit_vkey("channel_eligibility_vkey.json");
-    let zk_vkey_link_pseudonyms = resolve_circuit_vkey("link_pseudonyms_vkey.json");
-    let zk_vkey_federation_attestation = resolve_circuit_vkey("federation_attestation_vkey.json");
-    for (label, found) in [
-        ("channel_eligibility", &zk_vkey_channel_eligibility),
-        ("link_pseudonyms", &zk_vkey_link_pseudonyms),
-        ("federation_attestation", &zk_vkey_federation_attestation),
-    ] {
-        if found.is_none() {
-            eprintln!(
-                "[annex-desktop] WARNING: no {label}_vkey.json found; that ZK circuit's \
-                 endpoint will be unavailable (503) and the embedded server will refuse \
-                 to start under enforce_zk_proofs."
-            );
-        }
-    }
+    // Active proof relations and descriptors are compiled into annex-membership-proof.
+    // Runtime files cannot replace the independently shipped verifier program.
 
     // Resolve Piper TTS binary from bundled resources or dev workspace.
     let piper_bin_name = if cfg!(target_os = "windows") {
@@ -384,21 +292,6 @@ fn main() {
     // has run yet. All process environment writes finish before those start.
     unsafe {
         std::env::set_var("ANNEX_CLIENT_DIR", &client_dir);
-        if let Some(vkey_path) = zk_vkey {
-            std::env::set_var("ANNEX_ZK_KEY_PATH", vkey_path);
-        }
-        if let Some(vkey_path_v2) = zk_vkey_v2 {
-            std::env::set_var("ANNEX_ZK_KEY_PATH_V2", vkey_path_v2);
-        }
-        if let Some(p) = zk_vkey_channel_eligibility {
-            std::env::set_var("ANNEX_ZK_KEY_PATH_CHANNEL_ELIGIBILITY", p);
-        }
-        if let Some(p) = zk_vkey_link_pseudonyms {
-            std::env::set_var("ANNEX_ZK_KEY_PATH_LINK_PSEUDONYMS", p);
-        }
-        if let Some(p) = zk_vkey_federation_attestation {
-            std::env::set_var("ANNEX_ZK_KEY_PATH_FEDERATION_ATTESTATION", p);
-        }
         if let Some(piper_path) = piper_binary {
             std::env::set_var("ANNEX_TTS_BINARY_PATH", piper_path);
         }
@@ -556,6 +449,7 @@ fn main() {
     builder
         .manage(restart_environment)
         .manage(updates)
+        .manage(native_http::NativeHttpState::default())
         .manage(array_wallet::ArrayWallet::from_environment(&data_dir))
         .manage(AppManagedState {
             data_dir,
@@ -649,6 +543,12 @@ fn main() {
             media::media_keepalive_on_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            native_http::native_http_open,
+            native_http::native_http_write,
+            native_http::native_http_finish,
+            native_http::native_http_headers,
+            native_http::native_http_read,
+            native_http::native_http_cancel,
             updates::get_update_status,
             updates::check_for_updates,
             updates::download_update,
@@ -687,6 +587,7 @@ fn main() {
             // about to exit. `RunEvent::Exit` fires on every normal shutdown
             // (last window closed, quit, OS terminate) after the loop stops.
             if let tauri::RunEvent::Exit = event {
+                app_handle.state::<native_http::NativeHttpState>().shutdown();
                 let state = app_handle.state::<AppManagedState>();
                 // The spawned webrtc-server is a `std::process::Child`, whose
                 // Drop does NOT terminate the process — without this it orphans

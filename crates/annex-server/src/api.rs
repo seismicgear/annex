@@ -115,7 +115,7 @@ pub struct VerifyMembershipRequest {
     pub commitment: String,
     /// The topic for which the pseudonym is being derived.
     pub topic: String,
-    /// The Groth16 proof (JSON object).
+    /// Strict current hiding STARK proof envelope.
     pub proof: serde_json::Value,
     /// The public signals (array of strings).
     ///
@@ -180,6 +180,9 @@ pub struct VerifyMembershipResponse {
     /// Clients must send this as `Authorization: Bearer <token>`.
     #[serde(rename = "sessionToken")]
     pub session_token: String,
+    /// Content-addressed current membership assertion; used with the bearer.
+    #[serde(rename = "assertionRef")]
+    pub assertion_ref: String,
 }
 
 /// Response body for identity query.

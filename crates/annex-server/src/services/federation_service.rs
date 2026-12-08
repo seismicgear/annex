@@ -9,12 +9,11 @@
 //!     unknown / non-`ACTIVE` peers.
 //!   * Verify the active `federation_agreements` row exists (and, for
 //!     RTX, that its `transfer_scope` clears `ReflectionSummariesOnly`).
-//!   * Verify the Ed25519 signature on the wire payload (canonical
-//!     newline-delimited message). The verifier is centralised in
-//!     [`verify_ed25519`] so all three call sites share one
-//!     implementation; signature checks are NEVER skipped on any path.
-//!   * For attestation: fetch the remote VRP root and verify the
-//!     Groth16 proof against `(root, commitment)` public inputs.
+//!   * Verify the current independently enrolled dual issuer over the exact
+//!     existing canonical payload. Historical RTX provenance additionally
+//!     requires the original issuer to remain accepted by its current root.
+//!   * For attestation: fetch the authenticated remote VRP root and verify
+//!     the maintained hiding STARK over all five membership public inputs.
 //!   * For received messages: stale-attestation check (compare the
 //!     remote's current root against the one recorded at attestation
 //!     time), channel federation_scope check, local membership check,
@@ -45,15 +44,16 @@ use annex_graph::{ensure_graph_node, GraphError};
 use annex_identity::{
     derive_nullifier_hex, derive_pseudonym_id,
     zk::{
-        fr_to_canonical_hex, parse_fr_from_hex, parse_proof, parse_public_signals,
-        topic_hash_for_v2, verify_proof, Bn254, VerifyingKey,
+        fr_to_canonical_hex, parse_fr_from_hex, parse_public_signals,
+        topic_hash_for_v2, verify_stark_proof,
     },
 };
 use annex_observe::EventPayload;
 use annex_rtx::{check_redacted_topics, enforce_transfer_scope, validate_bundle_structure};
 use annex_types::NodeType;
 use annex_vrp::{VrpTransferScope, VrpValidationReport};
-use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey as EdVerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signature, Verifier, VerifyingKey as EdVerifyingKey};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
 
@@ -131,7 +131,7 @@ pub fn federation_http_client() -> Result<reqwest::Client, reqwest::Error> {
 pub struct HandshakeRequest {
     /// Base URL of the requesting server (to identify the instance).
     pub base_url: String,
-    /// Ed25519 signature (hex) over the canonical handshake JSON.
+    /// Current independently enrolled dual-authority token over the canonical handshake JSON.
     /// Binds the handshake to the claimed server identity.
     pub signature: String,
     /// The VRP handshake payload.
@@ -178,6 +178,12 @@ pub enum FederationError {
     Forbidden(String),
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+}
+
+impl From<crate::federation_application::AdmissionError> for FederationError {
+    fn from(_: crate::federation_application::AdmissionError) -> Self {
+        Self::Forbidden("federation request authority is no longer current".into())
+    }
 }
 
 impl axum::response::IntoResponse for FederationError {
@@ -239,6 +245,7 @@ fn pool_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> FederationErr
 /// signature-bearing endpoints (handshake, attestation, message,
 /// channel-join, RTX) go through this helper so the hex/length/verify
 /// chain is implemented once.
+#[cfg(test)]
 pub(crate) fn verify_ed25519(
     public_key_hex: &str,
     signature_hex: &str,
@@ -263,6 +270,55 @@ pub(crate) fn verify_ed25519(
     public_key
         .verify(message, &signature)
         .map_err(|e| FederationError::InvalidSignature(e.to_string()))
+}
+
+/// The routing key selects the independently installed issuer identity. It is
+/// not the rotating online issuer key and cannot install a trust root.
+pub(crate) fn federation_identity(public_key_hex: &str) -> Result<String, FederationError> {
+    use sha2::{Digest, Sha256};
+    let bytes = hex::decode(public_key_hex)
+        .map_err(|_| FederationError::InvalidSignature("invalid peer routing identity".into()))?;
+    if bytes.len() != 32 || hex::encode(&bytes) != public_key_hex {
+        return Err(FederationError::InvalidSignature("invalid peer routing identity".into()));
+    }
+    Ok(format!("annex-server:{}", hex::encode(Sha256::digest(&bytes))))
+}
+
+fn verify_federation_signature(
+    state: &AppState, public_key_hex: &str, signature: &str, message: &[u8],
+) -> Result<(), FederationError> {
+    crate::federation_authority::verify_current(
+        state, &federation_identity(public_key_hex)?, "annex-federation", message, signature,
+    ).map_err(|_| FederationError::InvalidSignature("current federation authority rejected the payload".into()))
+}
+
+fn verify_federation_history(
+    state: &AppState, public_key_hex: &str, signature: &str, message: &[u8],
+) -> Result<(), FederationError> {
+    crate::federation_authority::verify(
+        state, &federation_identity(public_key_hex)?, "annex-federation", message, signature,
+    ).map_err(|_| FederationError::InvalidSignature("original federation issuer is not accepted by its current authority".into()))
+}
+
+fn authority_transaction<T>(state: &AppState, effect: impl FnOnce() -> Result<T, FederationError>) -> Result<T, FederationError> {
+    crate::federation_authority::with_transaction(state, || effect().map_err(anyhow::Error::new))
+        .map_err(|error| match error.downcast::<FederationError>() {
+            Ok(error) => error,
+            Err(_) => FederationError::InvalidSignature("federation authority changed before the effect".into()),
+        })
+}
+
+pub(crate) fn attestation_signing_bytes(payload: &AttestationRequest) -> Result<Vec<u8>, FederationError> {
+    if payload.protocol_version.as_deref() != Some("v2") {
+        return Err(FederationError::ZkVerification("current federation membership requires v2".into()));
+    }
+    let nullifier = payload.nullifier_hex.as_deref().ok_or_else(|| FederationError::ZkVerification("v2 attestation must include nullifierHex".into()))?;
+    let topic_hash = payload.topic_hash_hex.as_deref().ok_or_else(|| FederationError::ZkVerification("v2 attestation must include topicHashHex".into()))?;
+    Ok(format!("{}\n{}\n{}\nv2\n{}\n{}", payload.topic, payload.commitment, payload.participant_type, nullifier, topic_hash).into_bytes())
+}
+
+pub(crate) fn join_signing_bytes(channel_id: &str, payload: &JoinFederatedChannelRequest) -> Vec<u8> {
+    format!("{}\n{}", channel_id, payload.pseudonym_id).into_bytes()
 }
 
 /// Canonical newline-delimited signing input for a federated message.
@@ -502,7 +558,7 @@ impl FederationService {
     ) -> Result<VrpValidationReport, FederationError> {
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking(move || {
+        crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let mut conn = state.pool.get().map_err(pool_err)?;
 
             // 1. Resolve remote instance ID and public key from base_url
@@ -518,7 +574,7 @@ impl FederationService {
             // 1b. Verify Ed25519 signature over the handshake payload.
             let handshake_json = serde_json::to_string(&payload.handshake)?;
             let signing_payload = format!("{}\n{}", payload.base_url, handshake_json);
-            verify_ed25519(
+            verify_federation_signature(&state, 
                 &public_key_hex,
                 &payload.signature,
                 signing_payload.as_bytes(),
@@ -561,7 +617,7 @@ impl FederationService {
             );
 
             Ok::<_, FederationError>(report)
-        })
+        }))
         .await
         .map_err(pool_err)?
     }
@@ -569,7 +625,7 @@ impl FederationService {
     /// `GET /api/federation/vrp-root` orchestration.
     pub async fn current_vrp_root(&self) -> Result<GetRootResponse, FederationError> {
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let (root_hex, leaf_count) = {
                 let tree = state
                     .merkle_tree
@@ -586,7 +642,7 @@ impl FederationService {
                 leaf_count,
                 updated_at,
             })
-        })
+        }))
         .await
         .map_err(pool_err)?
     }
@@ -620,21 +676,9 @@ impl FederationService {
         // Resolve protocol version up-front so the wire-format check fires
         // before any DB or network I/O.
         let protocol_version = payload.protocol_version.as_deref().unwrap_or("v1");
-        let vkey_for_proof: Arc<VerifyingKey<Bn254>> = match protocol_version {
-            "v1" => self.state.membership_vkey.clone(),
-            "v2" => self.state.membership_vkey_v2.clone().ok_or_else(|| {
-                FederationError::Forbidden(
-                    "membership v2 is not enabled on this server (security.enabled_zk_versions \
-                     does not include \"v2\")"
-                        .to_string(),
-                )
-            })?,
-            other => {
-                return Err(FederationError::ZkVerification(format!(
-                    "unsupported protocol_version '{other}' (expected \"v1\" or \"v2\")"
-                )));
-            }
-        };
+        if protocol_version != "v2" {
+            return Err(FederationError::ZkVerification("legacy federation membership proofs require explicit migration; current attestation requires v2".into()));
+        }
 
         // v2 input-shape validation runs BEFORE the network round-trip so
         // a malformed v2 envelope is rejected deterministically without
@@ -725,14 +769,14 @@ impl FederationService {
         // 1. Verify Request Origin (Resolve Instance)
         let originating_server = payload.originating_server.clone();
         let state = self.state.clone();
-        let (remote_instance_id, public_key_hex) = tokio::task::spawn_blocking({
+        let (remote_instance_id, public_key_hex) = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
-            move || {
+            move || authority_transaction(&state, || {
                 let conn = state.pool.get().map_err(pool_err)?;
                 repo::find_instance_id_and_key(&conn, &originating_server)
                     .map_err(FederationError::DbError)?
                     .ok_or_else(|| FederationError::UnknownRemote(originating_server.clone()))
-            }
+            })
         })
         .await
         .map_err(pool_err)??;
@@ -741,38 +785,8 @@ impl FederationService {
         // and the v2-specific scalars when v2 is declared, so a peer cannot
         // tamper with the version field on the wire — flipping v2 → v1 (or
         // stripping the field entirely) breaks the signature.
-        let signing_message = if protocol_version == "v2" {
-            let nullifier_hex_for_signing = payload.nullifier_hex.as_deref().ok_or_else(|| {
-                FederationError::ZkVerification(
-                    "v2 attestation must include nullifierHex".to_string(),
-                )
-            })?;
-            let topic_hash_hex_for_signing =
-                payload.topic_hash_hex.as_deref().ok_or_else(|| {
-                    FederationError::ZkVerification(
-                        "v2 attestation must include topicHashHex".to_string(),
-                    )
-                })?;
-            format!(
-                "{}\n{}\n{}\n{}\n{}\n{}",
-                payload.topic,
-                payload.commitment,
-                payload.participant_type,
-                "v2",
-                nullifier_hex_for_signing,
-                topic_hash_hex_for_signing,
-            )
-        } else {
-            format!(
-                "{}\n{}\n{}",
-                payload.topic, payload.commitment, payload.participant_type
-            )
-        };
-        verify_ed25519(
-            &public_key_hex,
-            &payload.signature,
-            signing_message.as_bytes(),
-        )?;
+        let signing_message = attestation_signing_bytes(&payload)?;
+        verify_federation_signature(&state, &public_key_hex, &payload.signature, &signing_message)?;
 
         // 2. Fetch Remote Root (with timeout and redirect protection against SSRF)
         // Defence-in-depth: even though the originating_server matches a
@@ -791,42 +805,11 @@ impl FederationService {
                 payload.originating_server
             )));
         }
-        let root_url = format!("{}/api/federation/vrp-root", payload.originating_server);
-        let root_response: GetRootResponse =
-            if let Some(route) = annex_federation::public_host::HostedRoute::parse(&root_url) {
-                let response = annex_federation::public_host::request(
-                    &route,
-                    "GET",
-                    Default::default(),
-                    &[],
-                    1024 * 1024,
-                )
-                .await
-                .map_err(FederationError::RemoteServer)?;
-                if !(200..300).contains(&response.status) {
-                    return Err(FederationError::RemoteServer(format!(
-                        "Failed to fetch root: {}",
-                        response.status
-                    )));
-                }
-                serde_json::from_slice(&response.body)
-                    .map_err(|e| FederationError::RemoteServer(e.to_string()))?
-            } else {
-                let resp = federation_http_client()?.get(&root_url).send().await?;
-                if !resp.status().is_success() {
-                    return Err(FederationError::RemoteServer(format!(
-                        "Failed to fetch root: {}",
-                        resp.status()
-                    )));
-                }
-                resp.json().await?
-            };
+        let root_response = crate::services::federation_delivery::request_root(state.clone(), remote_instance_id)
+            .await.map_err(FederationError::RemoteServer)?;
         let remote_root_hex = root_response.root_hex;
 
         // 3. Verify ZK Proof
-        let proof = parse_proof(&payload.proof.to_string())
-            .map_err(|e| FederationError::ZkVerification(format!("Invalid proof format: {e}")))?;
-
         let remote_root_fr = parse_fr_from_hex(&remote_root_hex)
             .map_err(|e| FederationError::ZkVerification(format!("Invalid root hex: {e}")))?;
         let commitment_fr = parse_fr_from_hex(&payload.commitment)
@@ -840,7 +823,7 @@ impl FederationService {
         // cross-checks it against the peer's claim. The
         // `publicSignals[0]` (root) check requires the network round-trip
         // result, so it fires here.
-        let (public_inputs, nullifier_hex) = if let Some(v2) = v2_inputs {
+        let (_public_inputs, nullifier_hex) = if let Some(v2) = v2_inputs {
             if v2.public_signals[0] != remote_root_fr {
                 return Err(FederationError::ZkVerification(
                     "v2 publicSignals[0] does not match remote root_hex".to_string(),
@@ -867,7 +850,11 @@ impl FederationService {
             (v1_inputs, v1_nullifier)
         };
 
-        let valid = verify_proof(&vkey_for_proof, &proof, &public_inputs).map_err(|e| {
+        let valid = verify_stark_proof(
+            &payload.proof,
+            payload.public_signals.as_deref().ok_or_else(|| FederationError::ZkVerification("membership public signals are missing".into()))?,
+            annex_membership_proof::Circuit::MembershipV2,
+        ).map_err(|e| {
             FederationError::ZkVerification(format!("Proof verification error: {e}"))
         })?;
 
@@ -877,8 +864,10 @@ impl FederationService {
 
         // 4. Persist Attestation (federated_identities + platform_identities + graph node)
         //    in a single transaction.
-        tokio::task::spawn_blocking(move || {
+        crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let mut conn = state.pool.get().map_err(pool_err)?;
+
+            verify_federation_signature(&state, &public_key_hex, &payload.signature, &attestation_signing_bytes(&payload)?)?;
 
             // Derive local identifiers from the version-correct nullifier.
             let pseudonym_id =
@@ -943,10 +932,12 @@ impl FederationService {
                 _ => FederationError::DbError(rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
             })?;
 
+            crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+
             tx.commit().map_err(FederationError::DbError)?;
 
             Ok::<_, FederationError>(pseudonym_id)
-        })
+        }))
         .await
         .map_err(pool_err)?
     }
@@ -954,10 +945,10 @@ impl FederationService {
     /// `GET /api/federation/channels` orchestration.
     pub async fn list_federated_channels(&self) -> Result<Vec<Channel>, FederationError> {
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let conn = state.pool.get().map_err(pool_err)?;
             list_federated_channels(&conn, state.server_id).map_err(FederationError::Channel)
-        })
+        }))
         .await
         .map_err(pool_err)?
     }
@@ -970,7 +961,7 @@ impl FederationService {
     ) -> Result<(), FederationError> {
         let state = self.state.clone();
 
-        tokio::task::spawn_blocking(move || {
+        crate::federation_application::spawn_blocking(state.clone(), move || authority_transaction(&state, || {
             let conn = state.pool.get().map_err(pool_err)?;
 
             // 1. Verify Originating Server is known + ACTIVE
@@ -1005,7 +996,7 @@ impl FederationService {
 
             // 2. Verify Signature (newline-delimited to prevent field-boundary ambiguity)
             let message = format!("{}\n{}", channel_id, payload.pseudonym_id);
-            verify_ed25519(
+            verify_federation_signature(&state, 
                 &instance.public_key_hex,
                 &payload.signature,
                 message.as_bytes(),
@@ -1099,7 +1090,7 @@ impl FederationService {
                 .map_err(FederationError::Channel)?;
 
             Ok::<(), FederationError>(())
-        })
+        }))
         .await
         .map_err(pool_err)?
     }
@@ -1135,9 +1126,9 @@ impl FederationService {
         let state = self.state.clone();
         let channel_id_for_broadcast = envelope.channel_id.clone();
 
-        let inserted = tokio::task::spawn_blocking({
+        let inserted = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
-            move || {
+            move || authority_transaction(&state, || {
                 let conn = state.pool.get().map_err(pool_err)?;
 
                 // 1. Resolve Remote Instance
@@ -1211,7 +1202,7 @@ impl FederationService {
 
                 // 2. Verify Signature
                 let signing_input = message_signing_input(&envelope);
-                verify_ed25519(
+                verify_federation_signature(&state, 
                     &instance.public_key_hex,
                     &envelope.signature,
                     signing_input.as_bytes(),
@@ -1447,9 +1438,11 @@ impl FederationService {
                     Err(e) => return Err(FederationError::Channel(e)),
                 };
 
+                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(inserted)
-            }
+            })
         })
         .await
         .map_err(pool_err)??;
@@ -1550,9 +1543,9 @@ impl FederationService {
         }
 
         let state = self.state.clone();
-        let applied_channel = tokio::task::spawn_blocking({
+        let applied_channel = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
-            move || {
+            move || authority_transaction(&state, || {
                 let conn = state.pool.get().map_err(pool_err)?;
 
                 // 2. Resolve + gate the originating instance.
@@ -1612,7 +1605,7 @@ impl FederationService {
                 }
 
                 // 4. Signature.
-                verify_ed25519(
+                verify_federation_signature(&state, 
                     &instance.public_key_hex,
                     &envelope.signature,
                     redaction_signing_input(&envelope).as_bytes(),
@@ -1724,9 +1717,11 @@ impl FederationService {
                     None
                 };
 
+                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(applied)
-            }
+            })
         })
         .await
         .map_err(pool_err)??;
@@ -1828,9 +1823,9 @@ impl FederationService {
         }
 
         let state = self.state.clone();
-        let applied_channel = tokio::task::spawn_blocking({
+        let applied_channel = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
-            move || {
+            move || authority_transaction(&state, || {
                 let conn = state.pool.get().map_err(pool_err)?;
 
                 // 2. Resolve + gate the originating instance.
@@ -1890,7 +1885,7 @@ impl FederationService {
                 }
 
                 // 4. Signature.
-                verify_ed25519(
+                verify_federation_signature(&state, 
                     &instance.public_key_hex,
                     &envelope.signature,
                     edit_signing_input(&envelope).as_bytes(),
@@ -2031,9 +2026,11 @@ impl FederationService {
                     }
                 };
 
+                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(applied)
-            }
+            })
         })
         .await
         .map_err(pool_err)??;
@@ -2069,13 +2066,26 @@ impl FederationService {
         let state = self.state.clone();
         let bundle_id_for_response = envelope.bundle.bundle_id.clone();
 
+        let origin_peer_id = {
+            let state = state.clone();
+            let origin = envelope.provenance.origin_server.clone();
+            crate::federation_application::spawn_blocking(state.clone(), move || {
+                let conn = state.pool.get().map_err(pool_err)?;
+                let peer = repo::find_instance_by_base_url(&conn, &origin)?.ok_or_else(|| FederationError::UnknownRemote(origin))?;
+                if peer.status != "ACTIVE" { return Err(FederationError::Forbidden("RTX origin is not active".into())); }
+                Ok::<_, FederationError>(peer.id)
+            }).await.map_err(pool_err)??
+        };
+        crate::rtx_authority::refresh_remote_bundle(state.clone(), origin_peer_id, &envelope.bundle).await
+            .map_err(|_| FederationError::InvalidSignature("current original author authority could not be admitted".into()))?;
+
         // Onward obligations commit with the bundle and authenticated receipt.
         let (delivered_count, deliveries): (
             usize,
             Vec<(String, String)>,
-        ) = tokio::task::spawn_blocking({
+        ) = crate::federation_application::spawn_blocking(state.clone(), {
             let state = state.clone();
-            move || {
+            move || authority_transaction(&state, || {
                 let mut conn = state.pool.get().map_err(pool_err)?;
 
                 // 1. Resolve relaying server instance
@@ -2171,7 +2181,6 @@ impl FederationService {
                     )));
                 }
 
-                let require_chain = state.federation_config.rtx_require_hop_chain;
                 match envelope.provenance.origin.as_ref() {
                     Some(attestation) => {
                         // The digest the origin signed omits `reasoning_chain`,
@@ -2199,7 +2208,7 @@ impl FederationService {
                             _ => return Err(FederationError::Forbidden("unsupported RTX origin attestation version".into())),
                         };
                         let digest = <sha2::Sha256 as sha2::Digest>::digest(payload.as_bytes());
-                        verify_ed25519(
+                        verify_federation_history(&state, 
                             &origin_instance.public_key_hex,
                             &attestation.signature,
                             digest.as_slice(),
@@ -2284,7 +2293,7 @@ impl FederationService {
                                     let digest = <sha2::Sha256 as sha2::Digest>::digest(
                                         payload.as_bytes(),
                                     );
-                                    verify_ed25519(&pk, &hop.signature, digest.as_slice())
+                                    verify_federation_history(&state, &pk, &hop.signature, digest.as_slice())
                                         .map_err(|e| {
                                             FederationError::InvalidSignature(format!(
                                                 "relay hop {i} ({}) does not verify: {e}",
@@ -2335,28 +2344,7 @@ impl FederationService {
                             ));
                         }
                     }
-                    None if require_chain => {
-                        return Err(FederationError::Forbidden(
-                            "this server requires a signed relay chain \
-                             (federation.rtx_require_hop_chain)"
-                                .to_string(),
-                        ));
-                    }
-                    None => {
-                        if envelope.relaying_server != envelope.provenance.origin_server {
-                            return Err(FederationError::Forbidden("legacy RTX without an origin attestation is accepted only directly from the origin; origin must upgrade to attestation v2 for relaying".into()));
-                        }
-                        // A peer on an older build. Accepted on the legacy
-                        // single-hop path below, delivered locally, and NOT
-                        // re-relayed: an unsigned chain is not something to
-                        // extend.
-                        tracing::debug!(
-                            bundle_id = %envelope.bundle.bundle_id,
-                            relayer = %envelope.relaying_server,
-                            "RTX envelope carries no origin attestation; accepting on the \
-                             legacy single-hop path"
-                        );
-                    }
+                    None => return Err(FederationError::InvalidSignature("RTX requires independently verified origin provenance; legacy records require explicit recovery".into())),
                 }
 
                 // 2. Verify active federation agreement and check transfer scope
@@ -2403,7 +2391,7 @@ impl FederationService {
                     &envelope.provenance.relay_path,
                     &content_hash,
                 );
-                verify_ed25519(
+                verify_federation_signature(&state, 
                     &instance.public_key_hex,
                     &envelope.signature,
                     signing_payload.as_bytes(),
@@ -2413,6 +2401,9 @@ impl FederationService {
                 validate_bundle_structure(&envelope.bundle).map_err(|e| {
                     FederationError::Forbidden(format!("Invalid bundle structure: {e}"))
                 })?;
+
+                crate::rtx_authority::verify_remote_bundle(&conn, &state, &envelope.bundle)
+                    .map_err(|_| FederationError::InvalidSignature("current original author authority rejected the RTX bundle".into()))?;
 
                 // 4b. Enforce redacted topics from the federation agreement.
                 //
@@ -2504,6 +2495,7 @@ impl FederationService {
                 if !inserted {
                     // An exact retry or a separately authenticated path to the
                     // same origin never repeats fanout or onward relay.
+                    crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
                     tx.commit().map_err(FederationError::DbError)?;
                     return Ok((0_usize, Vec::<(String, String)>::new()));
                 }
@@ -2653,9 +2645,10 @@ impl FederationService {
                     &tx, &state, &scoped_bundle, &envelope.provenance,
                 ).map_err(|e| FederationError::DbError(rusqlite::Error::InvalidParameterName(e)))?;
                 let count = deliveries.len();
+                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok::<_, FederationError>((count, deliveries))
-            }
+            })
         })
         .await
         .map_err(pool_err)??;
@@ -2784,11 +2777,10 @@ pub fn enqueue_message_envelope(
         signature: String::new(), // placeholder for signing input only
         created_at: outbound_message_timestamp(&message.created_at)?,
     };
-    let signature = state
-        .signing_key
-        .sign(message_signing_input(&envelope_for_signing).as_bytes());
+    let signature = crate::federation_authority::sign(state, "annex-federation", message_signing_input(&envelope_for_signing).as_bytes())
+        .map_err(|_| "current federation issuer rejected message publication".to_string())?;
     let envelope = FederatedMessageEnvelope {
-        signature: hex::encode(signature.to_bytes()),
+        signature,
         ..envelope_for_signing
     };
 
@@ -2873,7 +2865,7 @@ pub async fn relay_message(
     message: annex_channels::Message,
 ) {
     let for_log = channel_id.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+    let result = crate::federation_application::spawn_blocking(state.clone(), move || -> Result<usize, String> {
         let mut conn = state.pool.get().map_err(|e| e.to_string())?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -2915,7 +2907,7 @@ pub async fn relay_redaction(
     redacted_by: String,
     redaction_reason: &'static str,
 ) {
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let result = crate::federation_application::spawn_blocking(state.clone(), move || -> Result<(), String> {
         let mut conn = state.pool.get().map_err(|e| e.to_string())?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2968,12 +2960,8 @@ pub fn enqueue_redaction_envelope(
         created_at: annex_types::clock::Timestamp::now().to_rfc3339_seconds(),
         signature: String::new(),
     };
-    envelope.signature = hex::encode(
-        state
-            .signing_key
-            .sign(redaction_signing_input(&envelope).as_bytes())
-            .to_bytes(),
-    );
+    envelope.signature = crate::federation_authority::sign(state, "annex-federation", redaction_signing_input(&envelope).as_bytes())
+        .map_err(|_| "current federation issuer rejected redaction publication".to_string())?;
     let stored = state
         .message_cipher()
         .encrypt(&serde_json::to_string(&envelope).map_err(|e| e.to_string())?)
@@ -3020,7 +3008,7 @@ pub async fn relay_edit(
     // Compatibility entry point for callers that already persisted their edit.
     // The normal message service calls enqueue_edit_envelope inside its own
     // edit transaction, before returning success to the WebSocket handler.
-    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let result = crate::federation_application::spawn_blocking(state.clone(), move || -> Result<(), String> {
         let mut conn = state.pool.get().map_err(|e| e.to_string())?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3073,11 +3061,10 @@ pub fn enqueue_edit_envelope(
         signature: String::new(), // placeholder for signing input only
         created_at: annex_types::clock::Timestamp::now().to_rfc3339_seconds(),
     };
-    let signature = state
-        .signing_key
-        .sign(edit_signing_input(&envelope_for_signing).as_bytes());
+    let signature = crate::federation_authority::sign(state, "annex-federation", edit_signing_input(&envelope_for_signing).as_bytes())
+        .map_err(|_| "current federation issuer rejected edit publication".to_string())?;
     let envelope = FederatedEditEnvelope {
-        signature: hex::encode(signature.to_bytes()),
+        signature,
         ..envelope_for_signing
     };
 

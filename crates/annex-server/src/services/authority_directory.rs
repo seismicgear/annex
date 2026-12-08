@@ -9,7 +9,6 @@ use axum::{
     extract::{Path, Query},
     Extension, Json,
 };
-use ed25519_dalek::Signer;
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -87,7 +86,7 @@ impl DirectoryResponse {
             self.next_after_channel_id
         ])
     }
-    fn verify(&self, request: &DirectoryRequest, key: &str) -> Result<(), Error> {
+    fn verify(&self, state:&AppState, request: &DirectoryRequest, key: &str) -> Result<(), Error> {
         if self.version != 1
             || self.authority_identity != request.authority_identity
             || authority::server_identity(key)? != self.authority_identity
@@ -98,7 +97,7 @@ impl DirectoryResponse {
                 "authority directory response binding mismatch".into(),
             ));
         }
-        authority::verify(key, &self.signature, &self.signing_value())?;
+        authority::verify(state,key, &self.signature, &self.signing_value())?;
         let mut after = request.after_channel_id.as_deref().unwrap_or("");
         for channel in &self.channels {
             if !identifier(&channel.channel_id)
@@ -133,14 +132,7 @@ fn identifier(value: &str) -> bool {
 fn internal(e: impl std::fmt::Display) -> Error {
     Error::Internal(e.to_string())
 }
-fn sign(state: &AppState, value: &Value) -> String {
-    hex::encode(
-        state
-            .signing_key
-            .sign(authority::canonical_json(value).as_bytes())
-            .to_bytes(),
-    )
-}
+fn sign(state:&AppState,value:&Value)->Result<String,Error>{authority::sign(state,value)}
 fn enabled(conn: &Connection, state: &AppState) -> Result<(), Error> {
     let raw: String = conn.query_row(
         "SELECT policy_json FROM servers WHERE id=?1",
@@ -186,7 +178,7 @@ pub async fn receive(
     state: Arc<AppState>,
     request: DirectoryRequest,
 ) -> Result<DirectoryResponse, Error> {
-    tokio::task::spawn_blocking(move||{
+    crate::federation_application::spawn_transaction(state.clone(), move||{
         let now=annex_types::clock::Timestamp::now().timestamp();
         if request.version!=1 || request.limit==0 || request.limit>MAX_PAGE
             || request.nonce.len()!=64 || !super::e2e_service::lower_hex(&request.nonce)
@@ -199,7 +191,7 @@ pub async fn receive(
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_,key)=peers(&tx,&state)?.into_iter().find(|(p,_)|p.base_url==request.originating_server&&p.authority_identity==request.requesting_identity)
             .ok_or_else(||Error::Forbidden("directory requester has no pinned active agreement".into()))?;
-        authority::verify(&key,&request.signature,&request.signing_value())?;
+        authority::verify(&state,&key,&request.signature,&request.signing_value())?;
         tx.execute("DELETE FROM channel_authority_nonces WHERE expires_at<?1",[now])?;
         let seen:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM channel_authority_nonces WHERE server_id=?1 AND requesting_identity=?2 AND nonce=?3)",params![state.server_id,request.requesting_identity,request.nonce],|r|r.get(0))?;
         if seen{return Err(Error::Forbidden("authority directory nonce was already used".into()));}
@@ -213,7 +205,7 @@ pub async fn receive(
         let more=channels.len()>request.limit;channels.truncate(request.limit);
         let next=if more{channels.last().map(|c|c.channel_id.clone())}else{None};
         let mut reply=DirectoryResponse{version:1,authority_identity:request.authority_identity.clone(),request_sha256:hash,channels,next_after_channel_id:next,signature:String::new()};
-        reply.signature=sign(&state,&reply.signing_value());tx.commit()?;Ok(reply)
+        reply.signature=sign(&state,&reply.signing_value())?;crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(reply)
     }).await.map_err(internal)?
 }
 #[derive(Debug, Deserialize)]
@@ -280,7 +272,7 @@ pub async fn http_channels(
     {
         return Err(Error::BadRequest("invalid authority directory page".into()));
     }
-    request.signature = sign(&state, &request.signing_value());
+    request.signature = sign(&state, &request.signing_value())?;
     let raw = federation_delivery::request_typed(
         state.clone(),
         peer_id,
@@ -291,7 +283,7 @@ pub async fn http_channels(
     .map_err(Error::from)?;
     let reply: DirectoryResponse = serde_json::from_str(&raw)
         .map_err(|_| Error::Forbidden("invalid signed directory response".into()))?;
-    reply.verify(&request, &key)?;
+    reply.verify(&state,&request,&key)?;
     let conn = state.pool.get().map_err(internal)?;
     human_federation::current_local_identity(
         &conn,
@@ -363,7 +355,7 @@ pub async fn http_initialize(
     Path(channel): Path<String>,
     Json(request): Json<InitializeRequest>,
 ) -> Result<Json<Value>, Error> {
-    let result=tokio::task::spawn_blocking(move||{
+    let result=crate::federation_application::spawn_transaction(state.clone(), move||{
         let mut conn=state.pool.get().map_err(internal)?;
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         human_federation::current_local_identity(&tx,&state,&identity.pseudonym_id,identity.token_epoch)?;
@@ -374,7 +366,7 @@ pub async fn http_initialize(
         let messages:i64=tx.query_row("SELECT COUNT(*) FROM channel_authority_events WHERE server_id=?1 AND channel_id=?2 AND event_kind=json_quote('history_imported')",params![state.server_id,channel],|r|r.get(0))?;
         let edits:i64=tx.query_row("SELECT COUNT(*) FROM channel_authority_events WHERE server_id=?1 AND channel_id=?2 AND event_kind=json_quote('history_edit_imported')",params![state.server_id,channel],|r|r.get(0))?;
         let response=json!({"status":"ok","authority_identity":bound.authority_identity,"channel_id":channel,"head_seq":bound.head_seq,"head_hash":bound.head_hash,"imported_messages":messages,"imported_edits":edits});
-        tx.commit()?;Ok(response)
+        crate::federation_authority::before_commit(&state)?;tx.commit()?;Ok(response)
     }).await.map_err(internal)??;
     Ok(Json(result))
 }

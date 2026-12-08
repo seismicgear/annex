@@ -5,7 +5,7 @@ import { decodeHex32, encryptAttachment, decryptAttachment, type EpochContext } 
 import { stripImageMetadata } from './image-privacy';
 import type { UploadPolicy } from '@/api/uploads';
 
-export const PRIVATE_MESSAGE_PREFIX = 'annex.message.v1:';
+export const PRIVATE_MESSAGE_PREFIX = 'annex.message.v2:';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const groups = { image: 'images', video: 'videos', file: 'files' } as const;
@@ -42,6 +42,7 @@ export function parsePrivateAttachment(value: unknown): PrivateAttachment {
     originIdentity: a.originIdentity, originatingServer: a.originatingServer };
 }
 export function parsePrivateMessage(content: string): PrivateMessage | null {
+  if (content.startsWith('annex.message.v1:')) throw new E2eError('Legacy attachments require the explicit migration operation');
   if (!content.startsWith(PRIVATE_MESSAGE_PREFIX)) return null;
   try {
     const value = JSON.parse(content.slice(PRIVATE_MESSAGE_PREFIX.length)) as PrivateMessage;
@@ -103,9 +104,11 @@ export function openPrivateAttachment(ciphertext: Uint8Array, descriptor: Privat
   const key = decodeHex32(a.fileKeyHex);
   try {
     const plaintext = decryptAttachment(ciphertext, key, { authorityServer: a.authorityNamespace, channelId, epoch: a.epoch, keyId: a.keyId }, a.id, a.ciphertextSha256, a.bytes);
-    if (toHex(sha256(plaintext)) !== a.plaintextSha256) throw new E2eError('The decrypted attachment digest does not match.');
-    const detected = detectAttachment(plaintext, a.contentType);
-    if (detected.contentType !== a.contentType || detected.category !== a.category) throw new E2eError('The decrypted file type differs from its description.');
-    return plaintext;
+    try {
+      if (toHex(sha256(plaintext)) !== a.plaintextSha256) throw new E2eError('The decrypted attachment digest does not match.');
+      const detected = detectAttachment(plaintext, a.contentType);
+      if (detected.contentType !== a.contentType || detected.category !== a.category) throw new E2eError('The decrypted file type differs from its description.');
+      return plaintext;
+    } catch (error) { plaintext.fill(0); throw error; }
   } finally { key.fill(0); }
 }

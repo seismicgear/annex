@@ -275,6 +275,26 @@ const MIGRATIONS: &[Migration] = &[
         name: "064_authority_reconciliation",
         sql: include_str!("migrations/064_authority_reconciliation.sql"),
     },
+    Migration {
+        name: "065_post_quantum_device_keys",
+        sql: include_str!("migrations/065_post_quantum_device_keys.sql"),
+    },
+    Migration {
+        name: "066_post_quantum_assertions",
+        sql: include_str!("migrations/066_post_quantum_assertions.sql"),
+    },
+    Migration {
+        name: "067_post_quantum_authority_ledger",
+        sql: include_str!("migrations/067_post_quantum_authority_ledger.sql"),
+    },
+    Migration {
+        name: "068_post_quantum_content_migration",
+        sql: include_str!("migrations/068_post_quantum_content_migration.sql"),
+    },
+    Migration {
+        name: "069_rtx_authority",
+        sql: include_str!("migrations/069_rtx_authority.sql"),
+    },
 ];
 
 /// Errors that can occur during migration execution.

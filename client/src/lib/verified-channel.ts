@@ -1,25 +1,27 @@
 /** UI observations of independently verified history. No directory response populates this store. */
 import { getCredentialContext } from '@/api/core';
 import type { ManifestHistory } from './e2e-manifest-session';
-import type { JoinPolicy } from './e2e-manifest';
+import { projectVerifiedChannel, type VerifiedChannelView } from './verified-channel-view';
+export type { VerifiedChannelView } from './verified-channel-view';
 
-export interface VerifiedChannelView {
-  authorityIdentity: string; channelId: string; genesisHash: string | null; headHash: string | null;
-  trusted: boolean; enabled: boolean; joinPolicy: JoinPolicy;
-  members: { pseudonym: string; role: 'member' | 'moderator'; devices: string[] }[];
-}
 const views = new Map<string, VerifiedChannelView>();
 const listeners = new Set<() => void>();
 function key(pseudonym: string, channelId: string): string {
   return JSON.stringify([getCredentialContext().serial, pseudonym, channelId]);
 }
 export function observeVerifiedChannel(pseudonym: string, history: ManifestHistory): void {
-  const value = history.final;
-  const snapshot: VerifiedChannelView = { authorityIdentity: value.authorityIdentity, channelId: value.channelId,
-    genesisHash: value.head?.genesisHash ?? null, headHash: value.head?.hash ?? null, trusted: history.trusted,
-    enabled: value.enabled, joinPolicy: value.joinPolicy,
-    members: [...value.members].map(([pseudonym, member]) => ({ pseudonym, role: member.role, devices: [...member.devices.keys()].sort() }))
-      .sort((left, right) => left.pseudonym.localeCompare(right.pseudonym)) };
+  observeVerifiedChannelView(pseudonym, projectVerifiedChannel(history));
+}
+export function observeVerifiedChannelView(pseudonym: string, value: VerifiedChannelView): void {
+  const validHash = (input: unknown) => typeof input === 'string' && /^[0-9a-f]{64}$/.test(input);
+  if (!value || !/^annex-server:[0-9a-f]{64}$/.test(value.authorityIdentity) || typeof value.channelId !== 'string'
+    || !value.channelId.length || value.channelId.length > 256 || typeof value.trusted !== 'boolean' || typeof value.enabled !== 'boolean'
+    || !['eligible_self_join', 'moderator_admission'].includes(value.joinPolicy)
+    || value.genesisHash !== null && !validHash(value.genesisHash) || value.headHash !== null && !validHash(value.headHash)
+    || !Array.isArray(value.members) || value.members.length > 10000
+    || value.members.some(member => !validHash(member.pseudonym) || !['member', 'moderator'].includes(member.role)
+      || !Array.isArray(member.devices) || member.devices.length > 64 || !member.devices.every(validHash))) throw new Error('Invalid verified channel display');
+  const snapshot = structuredClone(value);
   const id = key(pseudonym, value.channelId);
   if (JSON.stringify(views.get(id)) === JSON.stringify(snapshot)) return;
   views.set(id, snapshot);

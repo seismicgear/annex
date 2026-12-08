@@ -1,12 +1,14 @@
 /** Context-authenticated device wraps and epoch-addressed content envelopes. */
 import { x25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { CHANNEL_SUITE, encapsulateHybrid, decapsulateHybrid, xwingKeyPair } from './post-quantum';
 import {
-  decryptContent, E2eError, encryptContent, fromBase64, openFrom,
-  publicKeyFromSecret, sealTo, toBase64, toHex, utf8,
+  decryptContent, E2eError, encryptContent, fromBase64, toBase64, toHex, utf8,
 } from './e2e';
 
-export const E2E_V2_PREFIX = 'e2e2:';
+export const E2E_V2_PREFIX = 'e2e3:';
 const KEY_DOMAIN = utf8.encode('annex-channel-key-v2\0');
 const LOWER_HEX_32 = /^[0-9a-f]{64}$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -21,6 +23,9 @@ export interface EpochContext {
 export interface WrapContext extends EpochContext {
   recipientPseudonym: string;
   recipientDeviceId: string;
+  membershipHash: string;
+  senderCertificateSha256: string;
+  recipientCertificateSha256: string;
 }
 
 export type WrapPurpose = 'current' | 'legacy';
@@ -65,6 +70,9 @@ function requireWrapContext(context: WrapContext): void {
   requireEpochContext(context);
   requireText(context.recipientPseudonym, 512);
   decodeHex32(context.recipientDeviceId);
+  decodeHex32(context.membershipHash);
+  decodeHex32(context.senderCertificateSha256);
+  decodeHex32(context.recipientCertificateSha256);
 }
 
 /** Public identifier of immutable X25519 material; rejects low-order keys. */
@@ -88,60 +96,83 @@ function requireMatchingKey(cek: Uint8Array, context: EpochContext): void {
   if (channelKeyId(cek) !== context.keyId) throw new E2eError('Channel key fingerprint does not match the envelope');
 }
 
-function wrapFields(context: WrapContext, cek: Uint8Array, purpose: WrapPurpose): unknown[] {
-  return [purpose === 'legacy' ? 'annex-legacy-key-wrap-v2' : 'annex-key-wrap-v2',
-    context.authorityServer, context.channelId, context.epoch, context.keyId,
-    context.recipientPseudonym, context.recipientDeviceId, toBase64(cek)];
+function concatenate(...parts: Uint8Array[]): Uint8Array {
+  const result = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
+  let offset = 0;
+  for (const part of parts) { result.set(part, offset); offset += part.length; }
+  return result;
 }
 
-/** A legacy bridge uses a separate domain and can never become a live wrap. */
+function wrapHeader(): Uint8Array {
+  const header = new Uint8Array(16);
+  header.set(utf8.encode('ANXWRP3\0'));
+  new DataView(header.buffer).setUint16(8, 1, false);
+  header[10] = 1;
+  return header;
+}
+
+function wrapMetadata(context: WrapContext, publicKey: Uint8Array): Uint8Array {
+  requireWrapContext(context);
+  if (publicKey.length !== 1216 || deviceIdForPublicKey(publicKey.subarray(1184)) !== context.recipientDeviceId)
+    throw new E2eError('Recipient device does not match its hybrid public key');
+  return utf8.encode(JSON.stringify(['annex-key-wrap-v3', CHANNEL_SUITE, context.authorityServer,
+    context.channelId, context.epoch, context.keyId, context.recipientPseudonym, context.recipientDeviceId,
+    context.membershipHash, context.senderCertificateSha256, context.recipientCertificateSha256, toHex(sha256(publicKey))]));
+}
+
+/** Current XWing encapsulation; the nine context fields are covered by AEAD. */
 export function sealChannelKeyV2(
   cek: Uint8Array, recipientPublicKey: Uint8Array, context: WrapContext, purpose: WrapPurpose = 'current',
 ): string {
-  requireWrapContext(context);
+  if (purpose !== 'current') throw new E2eError('Legacy key transfer requires the explicit migration operation');
   requireMatchingKey(cek, context);
-  if (deviceIdForPublicKey(recipientPublicKey) !== context.recipientDeviceId) {
-    throw new E2eError('Recipient device does not match its public key');
-  }
-  const sealed = toBase64(sealTo(utf8.encode(JSON.stringify(wrapFields(context, cek, purpose))), recipientPublicKey));
-  if (sealed.length > 4096) throw new E2eError('Wrapped key exceeds the protocol limit');
-  return sealed;
+  const metadata = wrapMetadata(context, recipientPublicKey), metadataHash = sha256(metadata), header = wrapHeader();
+  const encapsulated = encapsulateHybrid(recipientPublicKey);
+  let key: Uint8Array | undefined;
+  try {
+    key = hkdf(sha256, encapsulated.sharedSecret, metadataHash,
+      utf8.encode('annex-channel-key-wrap-v3/' + CHANNEL_SUITE), 32);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const aad = concatenate(header, metadata, encapsulated.cipherText);
+    const ciphertext = chacha20poly1305(key, nonce, aad).encrypt(cek);
+    const wire = concatenate(header, metadataHash, encapsulated.cipherText, nonce, ciphertext);
+    if (wire.length !== 1228) throw new E2eError('Invalid hybrid wrap size');
+    return toBase64(wire);
+  } finally { encapsulated.sharedSecret.fill(0); key?.fill(0); }
 }
 
 export function openChannelKeyV2(
   sealed: string, recipientSecret: Uint8Array, context: WrapContext, purpose: WrapPurpose = 'current',
 ): Uint8Array {
-  requireWrapContext(context);
-  if (deviceIdForPublicKey(publicKeyFromSecret(recipientSecret)) !== context.recipientDeviceId) {
-    throw new E2eError('Wrapped key targets another device');
-  }
-  const bytes = decodeCanonicalBase64(sealed, 3072);
-  if (bytes.length < 60) throw new E2eError('Sealed key envelope is truncated');
-  const text = decodeUtf8Strict(openFrom(bytes, recipientSecret));
-  let fields: unknown;
-  try { fields = JSON.parse(text); }
-  catch { throw new E2eError('Wrapped key has an invalid context envelope'); }
-  if (!Array.isArray(fields) || fields.length !== 8 || typeof fields[7] !== 'string') {
-    throw new E2eError('Wrapped key has an invalid context envelope');
-  }
-  const cek = decodeCanonicalBase64(fields[7], 32);
-  requireMatchingKey(cek, context);
-  if (text !== JSON.stringify(wrapFields(context, cek, purpose))) {
-    throw new E2eError('Wrapped key context does not match this channel, epoch, or recipient');
-  }
-  return cek;
+  if (purpose !== 'current') throw new E2eError('Legacy key transfer requires the explicit migration operation');
+  const pair = xwingKeyPair(recipientSecret);
+  const bytes = decodeCanonicalBase64(sealed, 1228), header = wrapHeader();
+  let shared: Uint8Array | undefined, key: Uint8Array | undefined, cek: Uint8Array | undefined;
+  try {
+    const metadata = wrapMetadata(context, pair.publicKey), metadataHash = sha256(metadata);
+    if (bytes.length !== 1228 || !header.every((byte, index) => bytes[index] === byte) ||
+        !metadataHash.every((byte, index) => bytes[16 + index] === byte)) throw new E2eError('Invalid hybrid wrap binding');
+    const ciphertext = bytes.subarray(48, 1168);
+    shared = decapsulateHybrid(ciphertext, recipientSecret);
+    key = hkdf(sha256, shared, metadataHash, utf8.encode('annex-channel-key-wrap-v3/' + CHANNEL_SUITE), 32);
+    cek = chacha20poly1305(key, bytes.subarray(1168, 1180), concatenate(header, metadata, ciphertext))
+      .decrypt(bytes.subarray(1180));
+    requireMatchingKey(cek, context);
+    return cek;
+  } catch (error) { cek?.fill(0); throw error; }
+  finally { pair.secretKey.fill(0); shared?.fill(0); key?.fill(0); }
 }
 
 export function messageAadV2(context: EpochContext): Uint8Array {
   requireEpochContext(context);
-  return utf8.encode(JSON.stringify(['annex-message-v2', context.authorityServer,
+  return utf8.encode(JSON.stringify(['annex-message-v3', CHANNEL_SUITE, context.authorityServer,
     context.channelId, context.epoch, context.keyId]));
 }
 
 export interface ParsedMessageV2 { epoch: number; keyId: string; ciphertext: Uint8Array }
 
 export function parseMessageV2(body: string): ParsedMessageV2 {
-  const match = /^e2e2:([1-9][0-9]*):([0-9a-f]{64}):([A-Za-z0-9+/=]+)$/.exec(body);
+  const match = /^e2e3:([1-9][0-9]*):([0-9a-f]{64}):([A-Za-z0-9+/=]+)$/.exec(body);
   if (!match) throw new E2eError('Invalid encrypted message envelope');
   const epoch = requireSafeInteger(Number(match[1]), 1);
   const ciphertext = decodeCanonicalBase64(match[3]);
@@ -168,7 +199,7 @@ export function attachmentAad(context: EpochContext, attachmentId: string): Uint
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(attachmentId)) {
     throw new E2eError('Attachment ID must be a canonical UUID');
   }
-  return utf8.encode(JSON.stringify(['annex-attachment-v1', context.authorityServer,
+  return utf8.encode(JSON.stringify(['annex-attachment-v2', CHANNEL_SUITE, context.authorityServer,
     context.channelId, attachmentId, context.epoch, context.keyId]));
 }
 

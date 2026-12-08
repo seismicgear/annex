@@ -1,25 +1,8 @@
-/**
- * Client-side ZK proof generation using snarkjs and circomlibjs.
- *
- * Handles:
- * - Poseidon commitment computation
- * - Groth16 membership proof generation
- * - Witness generation via WASM circuit
- */
+/** Client proof construction preserves the original BN254/Poseidon relation. */
+import type { MembershipStarkProof, ProofCircuit } from './membership-verification-input';
+import { validateProofVerification } from './membership-verification-input';
+import { PROOF_QUEUE_TIMEOUT_MS } from './proof-memory-lease';
 
-import type * as snarkjs from 'snarkjs';
-
-const MEMBERSHIP_WASM_PATH = '/zk/membership.wasm';
-const MEMBERSHIP_ZKEY_PATH = '/zk/membership_final.zkey';
-const MEMBERSHIP_V2_WASM_PATH = '/zk/membership_v2.wasm';
-const MEMBERSHIP_V2_ZKEY_PATH = '/zk/membership_v2_final.zkey';
-// Capability / linkage / federation circuits (AUDIT P4-ID-1).
-const CHANNEL_ELIGIBILITY_WASM_PATH = '/zk/channel_eligibility.wasm';
-const CHANNEL_ELIGIBILITY_ZKEY_PATH = '/zk/channel_eligibility_final.zkey';
-const LINK_PSEUDONYMS_WASM_PATH = '/zk/link_pseudonyms.wasm';
-const LINK_PSEUDONYMS_ZKEY_PATH = '/zk/link_pseudonyms_final.zkey';
-const FEDERATION_ATTESTATION_WASM_PATH = '/zk/federation_attestation.wasm';
-const FEDERATION_ATTESTATION_ZKEY_PATH = '/zk/federation_attestation_final.zkey';
 const DEFAULT_PROOF_TIMEOUT_MS = 120_000;
 
 /** BN254 scalar field order (Fr). */
@@ -67,13 +50,13 @@ export function getProofTimeoutMs(): number {
     .__ANNEX_CONFIG__;
   const runtimeValue = parseTimeoutMs(runtimeConfig?.zkProofTimeoutMs);
   if (runtimeValue !== null) {
-    return runtimeValue;
+    return Math.min(600_000, runtimeValue);
   }
 
   const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
   const envValue = parseTimeoutMs(env?.VITE_ZK_PROOF_TIMEOUT_MS);
   if (envValue !== null) {
-    return envValue;
+    return Math.min(600_000, envValue);
   }
 
   return DEFAULT_PROOF_TIMEOUT_MS;
@@ -167,8 +150,9 @@ export function generateSecretKey(): bigint {
   for (const b of bytes) {
     sk = (sk << BigInt(8)) | BigInt(b);
   }
-  // Reduce mod p to ensure valid field element
+  // Preserve the existing identity generation mapping.
   sk = sk % p;
+  bytes.fill(0);
   // Ensure non-zero
   if (sk === BigInt(0)) sk = BigInt(1);
   return sk;
@@ -191,7 +175,7 @@ export interface MembershipProofInput {
 }
 
 export interface MembershipProofOutput {
-  proof: snarkjs.Groth16Proof;
+  proof: MembershipStarkProof;
   publicSignals: string[];
 }
 
@@ -238,7 +222,7 @@ export async function cancelMembershipProofGeneration(reason = 'Proof generation
 function runProofInWorker(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   circuitInput: any,
-  paths: { wasmPath: string; zkeyPath: string },
+  circuit: ProofCircuit,
   options?: GenerateMembershipProofOptions,
 ): Promise<MembershipProofOutput> {
   if (activeProofJob) {
@@ -257,6 +241,7 @@ function runProofInWorker(
     if (timeoutHandle) clearTimeout(timeoutHandle);
     worker.onmessage = null;
     worker.onerror = null;
+    worker.onmessageerror = null;
     worker.terminate();
     activeProofJob = null;
   };
@@ -278,20 +263,22 @@ function runProofInWorker(
       resolve(result);
     };
 
-    timeoutHandle = setTimeout(() => {
-      fail(new ZkProofTimeoutError(
-        `Proof generation timed out after ${Math.round(timeoutMs / 1000)}s (configured timeout: ${timeoutMs}ms).`,
-      ));
-    }, timeoutMs);
+    timeoutHandle = setTimeout(() => fail(new ZkProofTimeoutError('The proof memory lease timed out.')), PROOF_QUEUE_TIMEOUT_MS + 1000);
 
     worker.onmessage = (event: MessageEvent) => {
       const message = event.data as
+        | { kind: 'lease'; jobId: string }
         | { kind: 'status'; jobId: string; stage: ProofGenerationStage }
-        | { kind: 'result'; jobId: string; proof: snarkjs.Groth16Proof; publicSignals: string[] }
+        | { kind: 'result'; jobId: string; proof: MembershipStarkProof; publicSignals: string[] }
         | { kind: 'error'; jobId: string; error: { name?: string; message?: string } };
 
       if (!message || message.jobId !== jobId) return;
 
+      if (message.kind === 'lease') {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        timeoutHandle = setTimeout(() => fail(new ZkProofTimeoutError('The proof computation timed out.')), timeoutMs);
+        return;
+      }
       if (message.kind === 'status') {
         options?.onStage?.(message.stage);
         return;
@@ -307,20 +294,22 @@ function runProofInWorker(
         return;
       }
 
-      succeed({ proof: message.proof, publicSignals: message.publicSignals });
+      try {
+        validateProofVerification(message.publicSignals, message.proof, circuit);
+        succeed({ proof: message.proof, publicSignals: message.publicSignals });
+      } catch { fail(new Error('The proof worker returned an invalid statement.')); }
     };
 
     worker.onerror = () => {
       fail(new Error('Proof worker crashed.'));
     };
 
-    worker.postMessage({
+    try { worker.postMessage({
       kind: 'start',
       jobId,
       input: circuitInput,
-      wasmPath: paths.wasmPath,
-      zkeyPath: paths.zkeyPath,
-    });
+      circuit,
+    }); } catch { fail(new Error('Proof worker input could not be transferred.')); }
   });
 
   activeProofJob = {
@@ -336,27 +325,12 @@ function runProofInWorker(
   return proofPromise;
 }
 
-/**
- * Generate a Groth16 membership proof.
- */
+/** The retired v1 relation cannot authorize a fresh session. */
 export async function generateMembershipProof(
-  input: MembershipProofInput,
-  options?: GenerateMembershipProofOptions,
+  _input: MembershipProofInput,
+  _options?: GenerateMembershipProofOptions,
 ): Promise<MembershipProofOutput> {
-  const circuitInput = {
-    sk: input.sk.toString(),
-    roleCode: input.roleCode.toString(),
-    nodeId: input.nodeId.toString(),
-    leafIndex: input.leafIndex.toString(),
-    pathElements: input.pathElements.map((s) => '0x' + s),
-    pathIndexBits: input.pathIndexBits.map(String),
-  };
-
-  return runProofInWorker(
-    circuitInput,
-    { wasmPath: MEMBERSHIP_WASM_PATH, zkeyPath: MEMBERSHIP_ZKEY_PATH },
-    options,
-  );
+  throw new Error('Legacy membership proving is available only through explicit migration tooling.');
 }
 
 /** Result of a v2 proof: the standard output plus the extracted nullifier /
@@ -377,7 +351,7 @@ function fieldDecToCanonicalHex(dec: string): string {
 }
 
 /** The inverse: canonical hex (as the server issues it) to the decimal string
- *  snarkjs wants for a circuit input. Rejects anything that is not exactly the
+ *  the maintained relation accepts for a circuit input. Rejects anything that is not exactly the
  *  canonical encoding, so a malformed challenge fails here rather than after a
  *  minute of proving. */
 function canonicalHexToFieldDec(hex: string): string {
@@ -386,11 +360,13 @@ function canonicalHexToFieldDec(hex: string): string {
       'challenge must be 64 lowercase hex characters (the server\'s canonical field-element encoding)',
     );
   }
-  return BigInt('0x' + hex).toString();
+  const value = BigInt('0x' + hex);
+  if (value >= BN254_FR) throw new Error('Field input exceeds the BN254 modulus');
+  return value.toString();
 }
 
 /**
- * Generate a v2 Groth16 membership proof with a secret-derived nullifier.
+ * Generate the current hiding STARK membership proof with a secret-derived nullifier.
  *
  * Unlike v1 (where the per-topic nullifier is `sha256(commitment + topic)` and
  * thus publicly derivable from the Merkle leaf), v2 computes the nullifier as
@@ -404,7 +380,7 @@ function canonicalHexToFieldDec(hex: string): string {
  * authentication rather than a bearer credential: every other field is stable
  * for a given member and topic, so without it a captured verify-membership
  * body could be replayed — after revocation, by someone who never held `sk` —
- * and the server would mint a fresh session. Because Groth16 commits to every
+ * and the server would mint a fresh session. Because the maintained hiding STARK commits to every
  * public input, this proof is rejected if presented with any other challenge.
  *
  * publicSignals ordering is
@@ -431,7 +407,7 @@ export async function generateMembershipProofV2(
 
   const out = await runProofInWorker(
     circuitInput,
-    { wasmPath: MEMBERSHIP_V2_WASM_PATH, zkeyPath: MEMBERSHIP_V2_ZKEY_PATH },
+    'membership_v2',
     options,
   );
 
@@ -498,7 +474,7 @@ export async function generateChannelEligibilityProof(
   };
   const out = await runProofInWorker(
     circuitInput,
-    { wasmPath: CHANNEL_ELIGIBILITY_WASM_PATH, zkeyPath: CHANNEL_ELIGIBILITY_ZKEY_PATH },
+    'channel_eligibility',
     options,
   );
   if (out.publicSignals.length < 4) {
@@ -539,7 +515,7 @@ export async function generateLinkPseudonymsProof(
   };
   const out = await runProofInWorker(
     circuitInput,
-    { wasmPath: LINK_PSEUDONYMS_WASM_PATH, zkeyPath: LINK_PSEUDONYMS_ZKEY_PATH },
+    'link_pseudonyms',
     options,
   );
   if (out.publicSignals.length < 4) {
@@ -582,7 +558,7 @@ export async function generateFederationAttestationProof(
   };
   const out = await runProofInWorker(
     circuitInput,
-    { wasmPath: FEDERATION_ATTESTATION_WASM_PATH, zkeyPath: FEDERATION_ATTESTATION_ZKEY_PATH },
+    'federation_attestation',
     options,
   );
   if (out.publicSignals.length < 3) {

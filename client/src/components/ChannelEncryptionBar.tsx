@@ -7,6 +7,8 @@ import { getChannelTrustPrompt } from '@/lib/message-crypto';
 import { getE2eControls } from '@/lib/e2e-store';
 import { EncryptionDevices } from './EncryptionDevices';
 import { EncryptionAccess } from './EncryptionAccess';
+import { DeviceAuthorityImport } from './DeviceAuthorityImport';
+import { ManifestMigrationImport } from './ManifestMigrationImport';
 import { getVerifiedChannel, subscribeVerifiedChannels } from '@/lib/verified-channel';
 
 export function ChannelEncryptionBar() {
@@ -35,6 +37,8 @@ function ChannelEncryptionControls() {
   const [recoverOpen, setRecoverOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [accessOpen, setAccessOpen] = useState(false);
+  const [authorityOpen, setAuthorityOpen] = useState(false);
+  const [migrationOpen, setMigrationOpen] = useState(false);
   const trust = keyState === 'unverified' ? getChannelTrustPrompt(channelId) : null;
   const blocked = busy || session === 'taken_over' || session === 'revoked' || !pseudonym;
 
@@ -74,24 +78,38 @@ function ChannelEncryptionControls() {
         {canEnable && <button type="button" disabled={blocked} onClick={() => void perform(enable)}>{busy ? 'Enabling…' : '🔒 Enable encryption'}</button>}
       </>}
       {verified?.trusted && verified.genesisHash && <button type="button" disabled={blocked} onClick={() => setAccessOpen(true)}>Encryption access</button>}
+      <button type="button" disabled={blocked} onClick={() => setAuthorityOpen(true)}>Encryption authority</button>
+      {(moderator || serverModerator || keyState === 'failed') && <button type="button" disabled={blocked}
+        onClick={() => setMigrationOpen(true)}>Migrate encryption history</button>}
       {error && !confirmDisable && !verifyOpen && !recoverOpen && <span className="channel-encryption-error" role="alert">{error}</span>}
     </div>
     {devicesOpen && pseudonym && <EncryptionDevices channelId={channelId} pseudonym={pseudonym} onClose={() => setDevicesOpen(false)} />}
     {accessOpen && pseudonym && <EncryptionAccess channelId={channelId} pseudonym={pseudonym} onClose={() => setAccessOpen(false)} />}
+    {authorityOpen && <DeviceAuthorityImport onClose={() => setAuthorityOpen(false)} onImported={async () => { if (pseudonym) await retry(pseudonym); }} />}
+    {migrationOpen && pseudonym && <ManifestMigrationImport channelId={channelId} pseudonym={pseudonym}
+      onClose={() => setMigrationOpen(false)} onMigrated={() => retry(pseudonym)} />}
     {verifyOpen && trust && <Modal label="Verify encryption" onClose={() => { if (!busy) setVerifyOpen(false); }}>
-      <h2>Verify encryption</h2>
-      <p>Confirm these fingerprints with a channel member you trust. This device will remember the channel’s original signed membership history and refuse a replacement or rollback.</p>
+      <h2>{trust.migration ? 'Confirm channel migration' : 'Verify encryption'}</h2>
+      <p>{trust.migration ? 'Confirm the owner-approved migration from the saved channel history to this new hybrid encryption history. Your original fingerprint remains archived on this device.'
+        : 'Confirm these fingerprints with a channel member you trust. This device will remember the channel’s original signed membership history and refuse a replacement or rollback.'}</p>
       <dl className="encryption-fingerprints">
         <dt>Authority</dt><dd><code>{trust.authorityIdentity}</code></dd>
         <dt>Channel fingerprint</dt><dd><code>{trust.genesisHash}</code></dd>
+        {trust.migration && <>
+          <dt>Previously trusted fingerprint</dt><dd><code>{trust.migration.previousPin.genesisHash}</code></dd>
+          <dt>Previously retained head</dt><dd><code>{trust.migration.previousPin.hash}</code></dd>
+          <dt>Approved archive head</dt><dd><code>{trust.migration.legacyHeadHash}</code></dd>
+          <dt>Archived history digest</dt><dd><code>{trust.migration.archivedRecordsSha256}</code></dd>
+        </>}
       </dl>
       {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">
         <button type="button" disabled={busy} onClick={() => setVerifyOpen(false)}>Cancel</button>
         <button type="button" disabled={blocked} onClick={() => void perform(async id => {
-          await getE2eControls(id).trustChannel(channelId, trust.authorityIdentity, trust.genesisHash);
+          if (trust.migration) await getE2eControls(id).trustManifestMigration(channelId, trust.authorityIdentity, trust.migration.previousPin, trust.genesisHash);
+          else await getE2eControls(id).trustChannel(channelId, trust.authorityIdentity, trust.genesisHash);
           await retry(id); setVerifyOpen(false);
-        })}>{busy ? 'Verifying…' : 'Trust this channel'}</button>
+        })}>{busy ? 'Verifying…' : trust.migration ? 'Accept channel migration' : 'Trust this channel'}</button>
       </div>
     </Modal>}
     {recoverOpen && <Modal label="Recover encryption access" onClose={() => { if (!busy) setRecoverOpen(false); }}>

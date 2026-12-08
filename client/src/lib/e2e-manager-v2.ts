@@ -1,8 +1,13 @@
 /** Device-aware key distribution. No uncommitted candidate is ever usable. */
-import { E2eError, decryptContent, generateChannelKey, openFrom, toHex, utf8 } from './e2e';
+import { E2eError, generateChannelKey, toHex } from './e2e';
+import { hybridPublicKey } from './post-quantum';
+import { certificateDigest } from './device-certificate';
+import type { ManifestProjection } from './e2e-manifest';
+import { preparePrivateAttachment, openPrivateAttachment, type PrivateAttachment } from './encrypted-attachments';
+import type { UploadPolicy } from '@/api/uploads';
 import { E2eKeyPendingError } from './e2e-channel';
 import {
-  channelKeyId, decodeCanonicalBase64, decodeHex32, decodeUtf8Strict,
+  channelKeyId, decodeHex32,
   decryptMessageV2, encryptMessageV2, openChannelKeyV2, parseMessageV2, sealChannelKeyV2,
 } from './e2e-v2';
 import type {
@@ -26,6 +31,7 @@ interface Operation {
 }
 interface ChannelContext {
   state: ChannelKeyState;
+  manifest?: ManifestProjection;
   keys: Map<string, RetainedChannelKey>;
   loaded: boolean;
   ownedCurrent: Set<string>;
@@ -206,61 +212,37 @@ export class E2eChannelManagerV2 {
     wrap: DeviceKeyWrap, purpose: 'current' | 'legacy', op: Operation,
   ): Promise<void> {
     if (wrap.recipient_device_id !== device.deviceId) throw new E2eError('A key wrap targets another device');
+    if (purpose !== 'current' || !wrap.authorization) throw new E2eError('Legacy key transfer requires explicit migration');
+    const recipient = wrap.authorization.wrap_digests.find(tuple => tuple[0] === this.pseudonym && tuple[1] === device.deviceId);
+    if (!recipient) throw new E2eError('Recipient is absent from the signed key authorization');
     const cek = openChannelKeyV2(wrap.wrapped_key_b64, device.secret, {
       authorityServer: wrap.authority_namespace, channelId, epoch: wrap.epoch,
       keyId: wrap.key_id, recipientPseudonym: this.pseudonym, recipientDeviceId: device.deviceId,
+      membershipHash: wrap.authorization.manifest_hash,
+      senderCertificateSha256: wrap.authorization.sender_certificate_sha256,
+      recipientCertificateSha256: recipient[2],
     }, purpose);
-    await this.retain(channelId, context, { authorityServer: wrap.authority_namespace,
-      epoch: wrap.epoch, keyId: wrap.key_id, cek, purpose, verifiedLegacy: false }, op);
+    try { await this.retain(channelId, context, { authorityServer: wrap.authority_namespace,
+      epoch: wrap.epoch, keyId: wrap.key_id, cek, purpose, verifiedLegacy: false }, op); }
+    finally { cek.fill(0); }
   }
 
   private async readOwnWraps(channelId: string, context: ChannelContext, device: LocalEncryptionDevice, op: Operation): Promise<void> {
-    const secrets = await op.wait(this.keyring.getLegacyDeviceSecrets(context.state.server_identity, this.pseudonym));
-    let epoch = 0;
-    let legacy: LegacyCursor = { epoch: 0, key_id: '' };
-    let rawEpoch = 0;
-    let revision: number | null = null;
+    let epoch = 0, revision: number | null = null;
     const ownedCurrent = new Set<string>();
-    const ownedLegacy = new Set<string>();
-    const ownedRawLegacyEpochs = new Set<number>();
     for (let pageNumber = 0; pageNumber < MAX_PAGES; pageNumber++) {
-      const page = await op.wait(this.api.getWraps(channelId, device.deviceId, {
-        limit: PAGE_LIMIT, after_epoch: epoch, legacy_after_epoch: legacy.epoch,
-        ...(legacy.key_id ? { legacy_after_key_id: legacy.key_id } : {}), legacy_wrap_after_epoch: rawEpoch,
-      }));
+      const page = await op.wait(this.api.getWraps(channelId, device.deviceId, { limit: PAGE_LIMIT, after_epoch: epoch }));
       this.observe(channelId, page.state);
       if (revision !== null && revision !== page.state.revision) throw new SnapshotChanged();
       revision = page.state.revision;
       epoch = nextEpoch(epoch, page.wraps, page.next_after_epoch);
-      legacy = nextLegacy(legacy, page.legacy_device_wraps, page.next_legacy_cursor);
-      rawEpoch = nextEpoch(rawEpoch, page.legacy_wraps, page.next_legacy_wrap_after_epoch);
       for (const wrap of page.wraps) {
         await this.adoptWrap(channelId, context, device, wrap, 'current', op);
         ownedCurrent.add(keyReference({ purpose: 'current', epoch: wrap.epoch, keyId: wrap.key_id }));
       }
-      for (const wrap of page.legacy_device_wraps) {
-        await this.adoptWrap(channelId, context, device, wrap, 'legacy', op);
-        ownedLegacy.add(keyReference({ purpose: 'legacy', epoch: wrap.epoch, keyId: wrap.key_id }));
-      }
-      for (const wrap of page.legacy_wraps) {
-        ownedRawLegacyEpochs.add(wrap.epoch);
-        const blob = decodeCanonicalBase64(wrap.wrapped_key_b64, 3072);
-        for (const secret of secrets) {
-          let cek: Uint8Array;
-          try { cek = openFrom(blob, secret); }
-          catch { continue; } // An older linked device may own this raw wrap.
-          if (cek.length !== 32) throw new E2eError('Legacy sealed key has an invalid length');
-          const prior = context.unscopedLegacy;
-          await this.retain(channelId, context, { authorityServer: wrap.authority_namespace,
-            epoch: wrap.epoch, keyId: channelKeyId(cek), cek, purpose: 'legacy',
-            verifiedLegacy: prior?.verified === true && channelKeyId(prior.cek) === channelKeyId(cek) }, op);
-          break;
-        }
-      }
-      if (page.next_after_epoch === null && page.next_legacy_cursor === null && page.next_legacy_wrap_after_epoch === null) {
+      if (page.next_after_epoch === null) {
         context.ownedCurrent = ownedCurrent;
-        context.ownedLegacy = ownedLegacy;
-        context.ownedRawLegacyEpochs = ownedRawLegacyEpochs;
+        context.ownedLegacy.clear(); context.ownedRawLegacyEpochs.clear();
         return;
       }
     }
@@ -277,7 +259,7 @@ export class E2eChannelManagerV2 {
       const page: KeyPage = { limit: PAGE_LIMIT, history_after_epoch: history, legacy_after_epoch: legacy.epoch,
         ...(legacy.key_id ? { legacy_after_key_id: legacy.key_id } : {}) };
       const value = await op.wait(this.api.getDirectory(channelId, page));
-      this.observe(channelId, value);
+      this.observe(channelId, value).manifest = value.manifest;
       if (directory && directory.revision !== value.revision) throw new SnapshotChanged();
       directory ??= value;
       history = nextEpoch(history, value.historical_epochs, value.next_history_after_epoch);
@@ -291,14 +273,29 @@ export class E2eChannelManagerV2 {
     throw new E2eError('Device history exceeds the synchronization limit');
   }
 
-  private sealRecipients(channelId: string, key: RetainedChannelKey, recipients: MemberDeviceKey[]) {
-    return recipients.map(recipient => ({
-      recipient_pseudonym_id: recipient.pseudonym_id, recipient_device_id: recipient.device_id,
-      wrapped_key_b64: sealChannelKeyV2(key.cek, decodeHex32(recipient.x25519_pub_hex), {
-        authorityServer: key.authorityServer, channelId, epoch: key.epoch, keyId: key.keyId,
-        recipientPseudonym: recipient.pseudonym_id, recipientDeviceId: recipient.device_id,
-      }, key.purpose),
-    }));
+  private async sealRecipients(channelId: string, context: ChannelContext, device: LocalEncryptionDevice,
+    key: RetainedChannelKey, recipients: MemberDeviceKey[], op: Operation) {
+    if (key.purpose !== 'current' || !context.manifest) throw new E2eError('Current membership is required for hybrid wrapping');
+    const certificate = await op.wait(this.keyring.getDeviceCertificate(context.state.server_identity, this.pseudonym, device.deviceId));
+    if (!certificate) throw new E2eError('The current device has not been certified');
+    const membershipHash = context.manifest.head_hash, senderCertificateSha256 = certificateDigest(certificate);
+    return recipients.map(recipient => {
+      op.check();
+      if (!recipient.device_certificate || certificateDigest(recipient.device_certificate) !== recipient.certificate_sha256 ||
+          recipient.ml_kem768_pub_hex !== recipient.device_certificate.ml_kem768_pub_hex ||
+          recipient.x25519_pub_hex !== recipient.device_certificate.x25519_pub_hex)
+        throw new E2eError('The recipient hybrid key differs from its admitted certificate');
+      const mlKem = recipient.ml_kem768_pub_hex;
+      if (!/^[0-9a-f]{2368}$/.test(mlKem)) throw new E2eError('Invalid hybrid recipient key');
+      const publicKey = hybridPublicKey(Uint8Array.from({ length: 1184 }, (_, index) => Number.parseInt(mlKem.slice(index * 2, index * 2 + 2), 16)),
+        decodeHex32(recipient.x25519_pub_hex));
+      return { recipient_pseudonym_id: recipient.pseudonym_id, recipient_device_id: recipient.device_id,
+        wrapped_key_b64: sealChannelKeyV2(key.cek, publicKey, {
+          authorityServer: key.authorityServer, channelId, epoch: key.epoch, keyId: key.keyId,
+          recipientPseudonym: recipient.pseudonym_id, recipientDeviceId: recipient.device_id,
+          membershipHash, senderCertificateSha256, recipientCertificateSha256: recipient.certificate_sha256,
+        }) };
+    });
   }
 
   private async distribute(
@@ -309,7 +306,7 @@ export class E2eChannelManagerV2 {
     if (!recipients.length) return revision;
     const response = await op.wait(this.api.postWraps(channelId, {
       version: 2, operation, expected_revision: revision, epoch: key.epoch, key_id: key.keyId,
-      sender_device_id: device.deviceId, wraps: this.sealRecipients(channelId, key, recipients),
+      sender_device_id: device.deviceId, wraps: await this.sealRecipients(channelId, context, device, key, recipients, op),
     }));
     this.observe(channelId, response.state);
     return context.state.revision;
@@ -367,14 +364,6 @@ export class E2eChannelManagerV2 {
           if (key && context.ownedCurrent.has(keyReference(key))) revision = await this.distribute(channelId, context, device, 'admit_history_devices', revision,
             key, history.missing_devices, op);
         }
-        for (const key of context.keys.values()) {
-          if (key.purpose !== 'legacy' || !key.verifiedLegacy) continue;
-          if (!context.ownedLegacy.has(keyReference(key)) && !context.ownedRawLegacyEpochs.has(key.epoch)) continue;
-          const known = directory.legacy_candidates.find(candidate => candidate.epoch === key.epoch && candidate.key_id === key.keyId);
-          if (known && known.authority_namespace !== key.authorityServer) throw new E2eError('Legacy key namespace changed');
-          revision = await this.distribute(channelId, context, device, 'admit_legacy_devices', revision,
-            key, known ? known.missing_devices : directory.member_keys, op);
-        }
         const final = await this.readState(channelId, op);
         if (final.state.current_epoch !== directory.current_epoch || final.state.required_epoch !== directory.required_epoch
           || final.state.current_key_id !== directory.current_key_id || final.state.e2e_enabled !== directory.e2e_enabled) {
@@ -400,6 +389,21 @@ export class E2eChannelManagerV2 {
   /** Refresh membership and seal only missing tuples in the captured snapshot. */
   async reconcile(channelId: string): Promise<void> { await this.synchronize(channelId); }
 
+  async prepareAttachment(channelId: string, bytes: Uint8Array, name: string, contentType: string, policy: UploadPolicy) {
+    const op = this.operation();
+    const key = await op.wait(this.resolveChannelKey(channelId));
+    op.check();
+    return preparePrivateAttachment(bytes, name, contentType, policy, key);
+  }
+
+  async openAttachment(channelId: string, ciphertext: Uint8Array, descriptor: PrivateAttachment): Promise<Uint8Array> {
+    const op = this.operation();
+    const context = await this.readState(channelId, op);
+    await this.enroll(context, op);
+    op.check();
+    return openPrivateAttachment(ciphertext, descriptor, channelId);
+  }
+
   async encrypt(channelId: string, plaintext: string): Promise<string> {
     const op = this.operation();
     const key = await op.wait(this.resolveChannelKey(channelId));
@@ -420,49 +424,16 @@ export class E2eChannelManagerV2 {
 
   async decrypt(channelId: string, body: string): Promise<string> {
     const op = this.operation();
-    const context = this.channels.get(channelId) ?? await this.readState(channelId, op);
+    const context = await this.readState(channelId, op);
     await this.loadKeys(channelId, context, op);
-    if (body.startsWith('e2e2:')) {
-      const parsed = parseMessageV2(body);
-      const reference = keyReference({ purpose: 'current', epoch: parsed.epoch, keyId: parsed.keyId });
-      if (!context.keys.has(reference)) await op.wait(this.synchronize(channelId));
-      const key = context.keys.get(reference);
-      if (!key) throw new E2eKeyPendingError(channelId);
-      return decryptMessageV2(body, key.cek, { ...key, channelId });
-    }
-    if (!body.startsWith('e2e1:')) throw new E2eError('Not an encrypted message');
-    const ciphertext = decodeCanonicalBase64(body.slice(5));
-    const tryLegacy = async (): Promise<string | null> => {
-      for (const candidate of context.keys.values()) {
-        if (candidate.purpose !== 'legacy') continue;
-        let plaintext: Uint8Array;
-        try { plaintext = decryptContent(candidate.cek, ciphertext, utf8.encode(channelId)); }
-        catch { continue; }
-        const text = decodeUtf8Strict(plaintext);
-        if (!candidate.verifiedLegacy) {
-          await this.retain(channelId, context, { ...candidate, verifiedLegacy: true }, op);
-        }
-        return text;
-      }
-      if (context.unscopedLegacy) {
-        let plaintext: Uint8Array;
-        try { plaintext = decryptContent(context.unscopedLegacy.cek, ciphertext, utf8.encode(channelId)); }
-        catch { return null; }
-        const text = decodeUtf8Strict(plaintext);
-        // A legacy local key can authenticate history, but its absent origin
-        // namespace must never be guessed from today's routing URL or sealed
-        // to another device until an original server wrap establishes it.
-        context.unscopedLegacy.verified = true;
-        return text;
-      }
-      return null;
-    };
-    const cached = await tryLegacy();
-    if (cached !== null) return cached;
-    await op.wait(this.synchronize(channelId));
-    const fetched = await tryLegacy();
-    if (fetched === null) throw new E2eKeyPendingError(channelId);
-    return fetched;
+    if (!body.startsWith('e2e3:')) throw new E2eError('Legacy content requires the explicit migration operation');
+    const parsed = parseMessageV2(body);
+    const reference = keyReference({ purpose: 'current', epoch: parsed.epoch, keyId: parsed.keyId });
+    if (!context.keys.has(reference)) await op.wait(this.synchronize(channelId));
+    const key = context.keys.get(reference);
+    if (!key) throw new E2eKeyPendingError(channelId);
+    op.check();
+    return decryptMessageV2(body, key.cek, { ...key, channelId });
   }
 
   /** Durable historical material is retained; in-flight work cannot resurrect it in memory. */

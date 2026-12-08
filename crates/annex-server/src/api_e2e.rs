@@ -28,14 +28,17 @@ where
         + Send
         + 'static,
 {
-    tokio::task::spawn_blocking(move||{
+    tokio::task::spawn_blocking(move||crate::federation_authority::with_transaction(&state,||{
         let mut conn=state.pool.get().map_err(|e|E2eError::Internal(e.to_string()))?;
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let epoch:Option<i64>=tx.query_row("SELECT token_epoch FROM platform_identities WHERE server_id=?1 AND pseudonym_id=?2 AND active=1",params![state.server_id,identity.pseudonym_id],|r|r.get(0)).optional()?;
-        if epoch!=Some(identity.token_epoch) {return Err(E2eError::Forbidden("session is inactive or revoked".into()));}
+        if epoch!=Some(identity.token_epoch) {return Err(E2eError::Forbidden("session is inactive or revoked".into()).into());}
         let value=operation(&tx,&state,&identity.pseudonym_id)?;
+        crate::federation_authority::before_commit(&state)?;
+        crate::rtx_authority::before_commit(&state)?;
         tx.commit()?;Ok(value)
-    }).await.map_err(|e|E2eError::Internal(e.to_string()))?
+    }).map_err(|error|match error.downcast::<E2eError>(){Ok(error)=>error,Err(error)=>E2eError::Forbidden(error.to_string())}))
+      .await.map_err(|e|E2eError::Internal(e.to_string()))?
 }
 fn affected(conn: &Connection, state: &AppState, pid: &str) -> Result<Vec<Value>, E2eError> {
     let channels = {
@@ -70,7 +73,9 @@ async fn notify_affected(state: Arc<AppState>, value: &Value) {
 pub struct PutMyKeyRequest {
     pub version: u8,
     pub x25519_pub_hex: String,
+    pub ml_kem768_pub_hex: String,
     pub device_certificate: Option<Value>,
+    pub membership_proof: Option<Value>,
 }
 pub async fn get_certificate_context_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -83,6 +88,36 @@ pub async fn get_certificate_context_handler(
         .await?,
     )
     .into_response())
+}
+/// Public evidence never installs an owner root on the receiver.
+pub async fn get_device_authority_handler(
+    Extension(state):Extension<Arc<AppState>>,Path(server_identity):Path<String>,
+)->Result<Response,E2eError>{
+    let value=tokio::task::spawn_blocking(move||crate::federation_authority::with_transaction(&state,||{
+        let local=crate::device_authority::current(&state)?;
+        let value=if local.server_identity()==server_identity{
+            local.with_current(|lease|{lease.require_purpose("annex-device-ownership")?;
+                Ok(json!({"version":2,"server_identity":lease.server_identity(),"root_public_hex":lease.root_public_hex(),"authority":lease.chain()}))})?
+        }else{
+            crate::device_authority_peer::for_identity(&state,&server_identity,"annex-device-ownership")?.with_current(|lease|{
+                lease.require_purpose("annex-device-ownership")?;
+                Ok(json!({"version":2,"server_identity":lease.server_identity(),"root_public_hex":lease.root_public_hex(),"authority":lease.chain()}))})?
+        };
+        crate::federation_authority::before_commit(&state)?;Ok(value)
+    })).await.map_err(|_|E2eError::Internal("authority evidence task failed".into()))?
+        .map_err(|_|E2eError::Forbidden("independently installed current authority required".into()))?;
+    Ok(Json(value).into_response())
+}
+pub async fn get_device_proof_handler(
+    Extension(state):Extension<Arc<AppState>>,Path(digest):Path<String>,
+)->Result<Response,E2eError>{
+    if !e2e::lower_hex(&digest){return Err(E2eError::BadRequest("invalid proof reference".into()));}
+    let value=tokio::task::spawn_blocking(move||->Result<Value,E2eError>{
+        let conn=state.pool.get().map_err(|_|E2eError::Internal("proof store unavailable".into()))?;
+        let wire=crate::device_proof_transfer::proof_wire(&conn,&state,&digest)?;
+        serde_json::from_slice(&wire).map_err(|_|E2eError::Internal("proof store is corrupt".into()))
+    }).await.map_err(|_|E2eError::Internal("proof read task failed".into()))??;
+    Ok(Json(value).into_response())
 }
 pub async fn put_my_key_handler(
     Extension(state): Extension<Arc<AppState>>,
@@ -100,17 +135,33 @@ pub async fn put_my_key_handler(
             E2eError::BadRequest("a verified device certificate is required".into())
         })?)
         .map_err(|_| E2eError::BadRequest("malformed device certificate".into()))?;
-    if certificate.device_id != id || certificate.x25519_pub_hex != req.x25519_pub_hex {
+    if certificate.device_id != id || certificate.x25519_pub_hex != req.x25519_pub_hex
+        || certificate.ml_kem768_pub_hex != req.ml_kem768_pub_hex {
         return Err(E2eError::BadRequest(
             "certificate must bind the published device key".into(),
         ));
     }
+    if certificate.issuer_signature_hex.is_empty(){
+        let proof=req.membership_proof.as_ref().ok_or_else(||E2eError::BadRequest("a fresh membership proof is required".into()))?.clone();
+        let draft=certificate.clone();let proof_state=state.clone();
+        tokio::task::spawn_blocking(move||crate::device_certificates::prepare_issuance_proof(&proof_state,&draft,&proof))
+            .await.map_err(|_|E2eError::Internal("device enrollment proof task failed".into()))??;
+    }
     let result = transaction(state.clone(), identity, move |conn, state, pid| {
-        let created = crate::device_certificates::publish(conn, state, pid, &certificate)?;
-        Ok(json!({"device_id":id,"created":created,"affected_channels":affected(conn,state,pid)?}))
+        let (issued,created) = crate::device_certificates::issue_and_publish(conn, state, pid, &certificate,req.membership_proof.as_ref())?;
+        Ok(json!({"device_id":id,"created":created,"device_certificate":issued,"affected_channels":affected(conn,state,pid)?}))
     })
     .await?;
     notify_affected(state, &result).await;
+    Ok(Json(result).into_response())
+}
+pub async fn migrate_channel_manifest_handler(
+    Extension(state):Extension<Arc<AppState>>,
+    Extension(IdentityContext(identity)):Extension<IdentityContext>,
+    Path(channel):Path<String>,Json(request):Json<crate::services::manifest_migration::Request>,
+)->Result<Response,E2eError>{
+    let result=crate::services::manifest_migration::submit(state.clone(),identity,channel.clone(),request).await?;
+    if let Err(error)=e2e::notify_channel(state,channel).await{tracing::warn!(%error,"manifest migration notification deferred");}
     Ok(Json(result).into_response())
 }
 pub async fn revoke_my_device_handler(
@@ -125,6 +176,7 @@ pub async fn revoke_my_device_handler(
         let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3)",params![state.server_id,pid,id],|r|r.get(0))?;
         if !exists {return Err(E2eError::NotFound("device not found".into()));}
         crate::services::channel_manifest::require_signed_device_departure(conn,state,pid,&id)?;
+        crate::rtx_authority::retire_device(conn,state,pid,&id).map_err(|e|E2eError::Forbidden(e.to_string()))?;
         conn.execute("UPDATE member_device_keys SET revoked_at=datetime('now') WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND revoked_at IS NULL",params![state.server_id,pid,id])?;
         Ok(json!({"device_id":id,"revoked":true,"affected_channels":affected(conn,state,pid)?}))
     }).await?;
@@ -137,13 +189,14 @@ pub async fn get_member_key_handler(
     Path(pid): Path<String>,
 ) -> Result<Response, E2eError> {
     let result=transaction(state,identity,move|conn,state,_|{
-        e2e::import_legacy_devices(conn,state.server_id)?;
-        let mut stmt=conn.prepare("SELECT d.device_id,d.x25519_pub_hex,d.device_certificate FROM member_device_keys d JOIN platform_identities p ON p.server_id=d.server_id AND p.pseudonym_id=d.pseudonym_id WHERE d.server_id=?1 AND d.pseudonym_id=?2 AND p.active=1 AND d.revoked_at IS NULL ORDER BY d.device_id")?;
+        let mut stmt=conn.prepare("SELECT d.device_id,d.x25519_pub_hex,d.device_certificate FROM member_device_keys d JOIN platform_identities p ON p.server_id=d.server_id AND p.pseudonym_id=d.pseudonym_id WHERE d.server_id=?1 AND d.pseudonym_id=?2 AND p.active=1 AND d.revoked_at IS NULL AND d.crypto_version=2 AND d.device_certificate IS NOT NULL ORDER BY d.device_id LIMIT 65")?;
         let raw=stmt.query_map(params![state.server_id,pid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+        if raw.len()>64{return Err(E2eError::Forbidden("device directory exceeds its bound".into()));}
         let rows=raw.into_iter().map(|(id,key,certificate)| {
-            let certificate=certificate.map(|value|serde_json::from_str::<crate::device_certificates::DeviceCertificate>(&value)
-                .map_err(|_|E2eError::Internal("stored device certificate is corrupt".into()))).transpose()?;
-            Ok(json!({"device_id":id,"x25519_pub_hex":key,"device_certificate":certificate}))
+            let certificate=serde_json::from_str::<crate::device_certificates::DeviceCertificate>(&certificate.ok_or_else(||E2eError::Forbidden("issued hybrid device certificate required".into()))?)
+                .map_err(|_|E2eError::Forbidden("current device enrollment requires explicit migration".into()))?;
+            crate::device_certificates::verify_published_certificate(conn,state,&certificate,&pid)?;
+            Ok(json!({"device_id":id,"x25519_pub_hex":key,"ml_kem768_pub_hex":certificate.ml_kem768_pub_hex,"device_certificate":certificate}))
         }).collect::<Result<Vec<Value>,E2eError>>()?;
         Ok(json!({"pseudonym_id":pid,"devices":rows}))
     }).await?;

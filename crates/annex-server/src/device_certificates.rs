@@ -1,496 +1,284 @@
-//! Independent identity-to-device ownership. The actual membership_v2 proof
-//! commits to the certificate digest through its constrained challenge signal.
-//! This static proof is never an authentication challenge or group admission.
-
-use annex_identity::zk::{self, Bn254, Fr, VerifyingKey};
-use ed25519_dalek::{Signature, VerifyingKey as DeviceVerifyingKey};
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-
-use crate::{
-    services::e2e_service::{self, E2eError},
-    AppState,
-};
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+//! Current dual device certificates backed by the original maintained membership relation.
+use annex_identity::zk::{self,Fr};
+use annex_membership_proof::Circuit;
+use annex_pq::signatures::DualPublic;
+use rusqlite::{params,Connection,OptionalExtension};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use sha2::{Digest,Sha256};
+use std::{collections::VecDeque,sync::{Mutex,OnceLock}};
+use crate::{AppState,device_authority as authority,services::e2e_service::{self,E2eError}};
+pub const SUITE:&str="x25519+ml-kem768/ed25519+ml-dsa87";
+pub const PURPOSE:&str="annex-device-ownership";
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProofReference {pub protocol:String,pub suite:String,pub circuit:String,pub program_sha256:String,pub sha256:String}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCertificate {
-    pub version: u8,
-    pub server_identity: String,
-    pub topic: String,
-    pub pseudonym_id: String,
-    pub device_id: String,
-    pub x25519_pub_hex: String,
-    pub ed25519_pub_hex: String,
-    pub root_hex: String,
-    pub commitment_hex: String,
-    pub nullifier_hex: String,
-    pub generation: u64,
-    pub previous_certificate_sha256: Option<String>,
-    pub proof: Value,
-    pub public_signals: Vec<String>,
-    pub signature_hex: String,
+    pub version:u8,pub suite:String,pub server_identity:String,pub tenant:String,pub audience:String,pub purpose:String,
+    pub trust_epoch:u64,pub issuer_key_id:String,pub authority_checkpoint_sha256:String,pub topic:String,pub pseudonym_id:String,
+    pub device_id:String,pub x25519_pub_hex:String,pub ml_kem768_pub_hex:String,pub ed25519_pub_hex:String,pub ml_dsa87_pub_hex:String,
+    pub root_hex:String,pub commitment_hex:String,pub nullifier_hex:String,pub generation:u64,pub previous_certificate_sha256:Option<String>,
+    pub proof:ProofReference,pub public_signals:Vec<String>,pub signature_hex:String,pub ml_dsa87_signature_hex:String,pub issuer_signature_hex:String,
 }
-
-fn invalid() -> E2eError {
-    E2eError::BadRequest("device certificate context or proof is invalid".into())
+fn invalid()->E2eError{E2eError::Forbidden("device ownership, current issuer, or membership proof was not admitted".into())}
+fn mapped(_:impl std::fmt::Display)->E2eError{invalid()}
+pub fn server_identity(state:&AppState)->String{format!("annex-server:{}",hex::encode(Sha256::digest(state.signing_key.verifying_key().to_bytes())))}
+pub fn canonical_body(c:&DeviceCertificate)->Vec<u8>{
+    json!(["annex-device-certificate-v2",c.version,c.suite,c.server_identity,c.tenant,c.audience,c.purpose,c.trust_epoch,c.issuer_key_id,
+        c.authority_checkpoint_sha256,c.topic,c.pseudonym_id,c.device_id,c.x25519_pub_hex,c.ml_kem768_pub_hex,c.ed25519_pub_hex,c.ml_dsa87_pub_hex,
+        c.root_hex,c.commitment_hex,c.nullifier_hex,c.generation,c.previous_certificate_sha256]).to_string().into_bytes()
 }
-
-fn canonical_proof(proof: &Value) -> bool {
-    const FQ: &str =
-        "21888242871839275222246405745257275088696311157297823662689037894645226208583";
-    let coordinate = |value: &Value| {
-        value.as_str().is_some_and(|value| {
-            !value.is_empty()
-                && value.len() <= FQ.len()
-                && value.bytes().all(|b| b.is_ascii_digit())
-                && (value == "0" || !value.starts_with('0'))
-                && (value.len() < FQ.len() || value < FQ)
+pub fn body_digest(c:&DeviceCertificate)->String{hex::encode(Sha256::digest(canonical_body(c)))}
+pub fn certificate_digest(c:&DeviceCertificate)->String{
+    hex::encode(Sha256::digest(json!(["annex-device-certificate-digest-v2",body_digest(c),c.proof.sha256,c.signature_hex,c.ml_dsa87_signature_hex,c.issuer_signature_hex]).to_string().as_bytes()))
+}
+pub fn certificate_challenge(c:&DeviceCertificate)->Fr{
+    Sha256::digest(canonical_body(c)).iter().fold(Fr::from(0u64),|value,byte|value*Fr::from(256u64)+Fr::from(u64::from(*byte)))
+}
+pub fn possession_payload(c:&DeviceCertificate)->Vec<u8>{json!(["annex-device-possession-v2",body_digest(c),c.proof.sha256]).to_string().into_bytes()}
+pub fn issuance_payload(c:&DeviceCertificate)->Vec<u8>{json!(["annex-device-issuance-v2",body_digest(c),c.proof.sha256,c.signature_hex,c.ml_dsa87_signature_hex]).to_string().into_bytes()}
+pub fn proof_digest(value:&Value)->Result<String,E2eError>{
+    let proof:annex_membership_proof::Proof=serde_json::from_value(value.clone()).map_err(mapped)?;
+    if serde_json::to_vec(value).map_err(mapped)?.len()>zk::MAX_PROOF_WIRE_BYTES{return Err(invalid());}
+    Ok(hex::encode(Sha256::digest(json!(["annex-device-membership-proof-v3",proof.protocol,proof.suite,proof.circuit,proof.program_sha256,proof.proof]).to_string().as_bytes())))
+}
+fn structural(c:&DeviceCertificate,pid:&str)->Result<(),E2eError>{
+    let descriptor=annex_membership_proof::descriptor(Circuit::MembershipV2).map_err(mapped)?;
+    if c.version!=2||c.suite!=SUITE||c.purpose!=PURPOSE||c.audience!=c.server_identity||c.pseudonym_id!=pid
+        ||c.topic.is_empty()||c.topic.len()>2048||c.topic.chars().any(char::is_control)||c.tenant.is_empty()||c.tenant.len()>256
+        ||c.trust_epoch==0||c.trust_epoch>9_007_199_254_740_991||c.generation==0||c.generation>9_007_199_254_740_991
+        ||(c.generation==1)!=c.previous_certificate_sha256.is_none()||c.public_signals.len()!=5
+        ||c.proof.protocol!=descriptor.protocol||c.proof.suite!=descriptor.suite||c.proof.circuit!=descriptor.circuit
+        ||c.proof.program_sha256!=descriptor.program_sha256||serde_json::to_vec(c).map_err(mapped)?.len()>64*1024
+    {return Err(invalid());}
+    for(value,length)in [(&c.issuer_key_id,32),(&c.authority_checkpoint_sha256,32),(&c.device_id,32),(&c.pseudonym_id,32),
+        (&c.x25519_pub_hex,32),(&c.ml_kem768_pub_hex,1184),(&c.ed25519_pub_hex,32),(&c.ml_dsa87_pub_hex,2592),
+        (&c.signature_hex,64),(&c.ml_dsa87_signature_hex,4627),(&c.proof.sha256,32)]{authority::decode_hex(value,length).map_err(mapped)?;}
+    if let Some(previous)=&c.previous_certificate_sha256{authority::decode_hex(previous,32).map_err(mapped)?;}
+    if e2e_service::device_id(&c.x25519_pub_hex)?!=c.device_id
+        ||annex_identity::derive_pseudonym_id(&c.topic,&c.nullifier_hex).map_err(mapped)?!=c.pseudonym_id{return Err(invalid());}
+    let actual:Vec<Fr>=c.public_signals.iter().map(|value|zk::parse_canonical_fr_hex(value).map_err(mapped)).collect::<Result<_,_>>()?;
+    let expected=[zk::parse_canonical_fr_hex(&c.root_hex).map_err(mapped)?,zk::parse_canonical_fr_hex(&c.commitment_hex).map_err(mapped)?,
+        zk::parse_canonical_fr_hex(&c.nullifier_hex).map_err(mapped)?,zk::topic_hash_for_v2(&c.topic).map_err(mapped)?,certificate_challenge(c)];
+    if actual.as_slice()!=expected{return Err(invalid());}
+    let public=authority::decode_hex(&(c.ed25519_pub_hex.clone()+&c.ml_dsa87_pub_hex),2624).map_err(mapped)?;
+    let signature=authority::decode_hex(&(c.signature_hex.clone()+&c.ml_dsa87_signature_hex),4691).map_err(mapped)?;
+    DualPublic::from_bytes(&public).and_then(|key|key.verify(&possession_payload(c),&signature)).map_err(mapped)
+}
+// Only the immutable mathematical statement is cached. Current issuer/root,
+// revocation, published-row and historical-capability admission remain outside
+// this cache and are repeated at every use. The body digest binds the challenge;
+// structural() independently binds all five public inputs before this function.
+const PROOF_CACHE_ENTRIES:usize=256;
+static PROOF_MATH:OnceLock<Mutex<VecDeque<(String,String)>>>=OnceLock::new();
+fn verify_full(c:&DeviceCertificate,value:&Value)->Result<(),E2eError>{
+    if proof_digest(value)?!=c.proof.sha256{return Err(invalid());}
+    let key=(body_digest(c),c.proof.sha256.clone());
+    let cache=PROOF_MATH.get_or_init(||Mutex::new(VecDeque::new()));
+    if cache.lock().map_err(mapped)?.contains(&key){return Ok(());}
+    let signals=c.public_signals.iter().map(|value|zk::parse_canonical_fr_hex(value).map(|field|field.to_string()).map_err(mapped)).collect::<Result<Vec<_>,_>>()?;
+    if !zk::verify_stark_proof(value,&signals,Circuit::MembershipV2).map_err(mapped)?{return Err(invalid());}
+    let mut cache=cache.lock().map_err(mapped)?;
+    if !cache.contains(&key){if cache.len()==PROOF_CACHE_ENTRIES{cache.pop_front();}cache.push_back(key);}
+    Ok(())
+}
+fn stored_proof(conn:&Connection,state:&AppState,c:&DeviceCertificate)->Result<Value,E2eError>{
+    let value:Option<String>=conn.query_row("SELECT proof_json FROM pq_device_proofs WHERE server_id=?1 AND proof_sha256=?2",
+        params![state.server_id,c.proof.sha256],|row|row.get(0)).optional()?;
+    let value=value.ok_or_else(invalid)?;
+    if value.len()>zk::MAX_PROOF_WIRE_BYTES{return Err(invalid());}
+    serde_json::from_str(&value).map_err(mapped)
+}
+fn issuer_math(c:&DeviceCertificate,issuer:&authority::DeviceCheckpoint)->Result<(),E2eError>{
+    if issuer.server_identity!=c.server_identity||issuer.tenant!=c.tenant||issuer.audience!=c.audience||issuer.trust_epoch!=c.trust_epoch
+        ||issuer.issuer_key_id!=c.issuer_key_id||authority::checkpoint_digest(issuer)!=c.authority_checkpoint_sha256
+        ||!issuer.authorized_purposes.iter().any(|p|p==PURPOSE){return Err(invalid());}
+    let public=authority::decode_hex(&issuer.issuer_public_hex,2624).map_err(mapped)?;
+    let signature=authority::decode_hex(&c.issuer_signature_hex,4691).map_err(mapped)?;
+    DualPublic::from_bytes(&public).and_then(|key|key.verify(&issuance_payload(c),&signature)).map_err(mapped)
+}
+fn admitted_issuer(state:&AppState,c:&DeviceCertificate,historical:bool)->Result<(),E2eError>{
+    let local=authority::current(state).map_err(mapped)?;
+    if local.server_identity()==c.server_identity {
+        local.with_current(|lease|{
+            lease.require_purpose(PURPOSE)?;
+            let current=lease.checkpoint();
+            if !historical&&(!current.accepted_epochs.contains(&c.trust_epoch)||current.revoked_certificates.contains(&certificate_digest(c))){anyhow::bail!("certificate is currently revoked");}
+            let issuer=lease.chain().checkpoints.iter().find(|item|item.trust_epoch==c.trust_epoch)
+                .ok_or_else(||anyhow::anyhow!("original issuer checkpoint is not retained"))?;
+            issuer_math(c,issuer).map_err(anyhow::Error::from)?;lease.check()
+        }).map_err(mapped)
+    }else{
+        crate::device_authority_peer::for_identity(state,&c.server_identity,PURPOSE).map_err(mapped)?.with_current(|lease|{
+            if !historical&&(!lease.checkpoint().accepted_epochs.contains(&c.trust_epoch)
+                ||lease.checkpoint().revoked_certificates.contains(&certificate_digest(c))){anyhow::bail!("remote certificate is currently revoked");}
+            let issuer=lease.chain().checkpoints.iter().find(|item|item.trust_epoch==c.trust_epoch)
+                .ok_or_else(||anyhow::anyhow!("original remote issuer checkpoint is not retained"))?;
+            issuer_math(c,issuer).map_err(anyhow::Error::from)?;lease.check()
+        }).map_err(mapped)
+    }
+}
+/// Verify an immutable transferred proof before taking a database writer.
+/// The subsequent cache publication still repeats current issuer/capability
+/// admission and retains those leases through its actual COMMIT.
+pub fn verify_transfer_proof(state:&AppState,c:&DeviceCertificate,proof:&Value,
+    historical:Option<&crate::authority_history::HistoricalRecord>)->Result<(),E2eError>{
+    if let Some(history)=historical{
+        history.check_current(state).map_err(mapped)?;
+        if !history.contains_certificate(c){return Err(invalid());}
+    }
+    structural(c,&c.pseudonym_id)?;
+    admitted_issuer(state,c,historical.is_some())?;
+    verify_full(c,proof)?;
+    admitted_issuer(state,c,historical.is_some())?;
+    if let Some(history)=historical{history.check_current(state).map_err(mapped)?;}
+    Ok(())
+}
+/// A new local issuance draft has no issuer signature yet. This prepares only
+/// its proof mathematics under the exact current issuer scope; authenticated
+/// publication and the original registration/row checks remain transactional.
+pub fn prepare_issuance_proof(state:&AppState,c:&DeviceCertificate,proof:&Value)->Result<(),E2eError>{
+    structural(c,&c.pseudonym_id)?;
+    if !c.issuer_signature_hex.is_empty(){return verify_transfer_proof(state,c,proof,None);}
+    let local=authority::current(state).map_err(mapped)?;
+    let current=||local.with_current(|lease|{
+        lease.require_purpose(PURPOSE)?;let issuer=lease.checkpoint();
+        if c.server_identity!=lease.server_identity()||c.trust_epoch!=issuer.trust_epoch||c.issuer_key_id!=issuer.issuer_key_id
+            ||c.authority_checkpoint_sha256!=authority::checkpoint_digest(issuer)||c.tenant!=issuer.tenant||c.audience!=issuer.audience{
+            anyhow::bail!("device draft issuer scope changed");
+        }
+        lease.check()
+    }).map_err(mapped);
+    current()?;verify_full(c,proof)?;current()
+}
+pub fn verify_published_certificate(conn:&Connection,state:&AppState,c:&DeviceCertificate,pid:&str)->Result<String,E2eError>{
+    structural(c,pid)?;admitted_issuer(state,c,false)?;verify_full(c,&stored_proof(conn,state,c)?)?;
+    let digest=certificate_digest(c);
+    current_row(conn,state,c,&digest)?;
+    admitted_issuer(state,c,false)?;Ok(digest)
+}
+fn current_row(conn:&Connection,state:&AppState,c:&DeviceCertificate,digest:&str)->Result<(),E2eError>{
+    if c.server_identity==server_identity(state){
+        let row:Option<(String,Option<String>)>=conn.query_row("SELECT certificate_sha256,revoked_at FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND crypto_version=2 AND x25519_pub_hex=?4 AND ml_kem768_pub_hex=?5 AND device_certificate IS NOT NULL",
+            params![state.server_id,c.pseudonym_id,c.device_id,c.x25519_pub_hex,c.ml_kem768_pub_hex],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if row.as_ref().is_none_or(|(current,revoked)|current!=digest||revoked.is_some()){return Err(invalid());}
+    }else{
+        let row:Option<(Option<String>,Option<String>)>=conn.query_row("SELECT certificate_sha256,revoked_at FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3",
+            params![state.server_id,c.pseudonym_id,c.device_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if row.as_ref().is_some_and(|(current,revoked)|current.as_deref()!=Some(digest)||revoked.is_some()){return Err(invalid());}
+    }
+    Ok(())
+}
+/// Immutable proof mathematics plus its exact certificate. The constructor is
+/// the only path into this type; current authority is never cached in it.
+#[derive(Clone)]
+pub struct VerifiedDeviceOwnership{certificate:DeviceCertificate,digest:String}
+impl std::fmt::Debug for VerifiedDeviceOwnership{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("VerifiedDeviceOwnership").field("certificate_sha256",&self.digest).finish_non_exhaustive()
+    }
+}
+pub fn admit_device_ownership(state:&AppState,c:&DeviceCertificate)->Result<VerifiedDeviceOwnership,E2eError>{
+    let conn=state.pool.get().map_err(mapped)?;
+    let digest=verify_published_certificate(&conn,state,c,&c.pseudonym_id)?;
+    Ok(VerifiedDeviceOwnership{certificate:c.clone(),digest})
+}
+impl VerifiedDeviceOwnership{
+    pub fn certificate_sha256(&self)->&str{&self.digest}
+    pub fn certificate(&self)->&DeviceCertificate{&self.certificate}
+    pub fn with_current<T>(&self,state:&AppState,effect:impl FnOnce(&Connection)->anyhow::Result<T>)->anyhow::Result<T>{
+        crate::device_authority_peer::with_transaction(state,||{
+            if state.shutdown.is_cancelled(){anyhow::bail!("device ownership was stopped");}
+            // Capture every independent issuer lease before the SQL writer.
+            admitted_issuer(state,&self.certificate,false)?;
+            let mut conn=state.pool.get()?;
+            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            current_row(&tx,state,&self.certificate,&self.digest)?;
+            let value=effect(&tx)?;
+            current_row(&tx,state,&self.certificate,&self.digest)?;
+            admitted_issuer(state,&self.certificate,false)?;
+            crate::device_authority_peer::check_transaction()?;
+            if state.shutdown.is_cancelled(){anyhow::bail!("device ownership was stopped");}
+            tx.commit()?;Ok(value)
         })
-    };
-    let g1 = |value: &Value| {
-        value
-            .as_array()
-            .is_some_and(|v| v.len() == 3 && coordinate(&v[0]) && coordinate(&v[1]) && v[2] == "1")
-    };
-    let pair = |value: &Value| {
-        value
-            .as_array()
-            .is_some_and(|v| v.len() == 2 && coordinate(&v[0]) && coordinate(&v[1]))
-    };
-    proof["protocol"] == "groth16"
-        && proof["curve"] == "bn128"
-        && g1(&proof["pi_a"])
-        && g1(&proof["pi_c"])
-        && proof["pi_b"].as_array().is_some_and(|v| {
-            v.len() == 3 && pair(&v[0]) && pair(&v[1]) && v[2] == json!(["1", "0"])
-        })
+    }
 }
-
-pub fn server_identity(state: &AppState) -> String {
-    format!(
-        "annex-server:{}",
-        hex::encode(Sha256::digest(state.signing_key.verifying_key().to_bytes()))
-    )
+pub(crate) fn verify_historical_certificate_proof(conn:&Connection,state:&AppState,c:&DeviceCertificate,pid:&str,
+    history:&crate::authority_history::HistoricalRecord)->Result<String,E2eError>{
+    history.check_current(state).map_err(mapped)?;
+    if !history.contains_certificate(c){return Err(invalid());}
+    structural(c,pid)?;admitted_issuer(state,c,true)?;verify_full(c,&stored_proof(conn,state,c)?)?;
+    history.check_current(state).map_err(mapped)?;Ok(certificate_digest(c))
 }
-
-pub fn canonical_body(certificate: &DeviceCertificate) -> Vec<u8> {
-    // Values are JSON scalars/arrays only; serialization cannot fail.
-    json!([
-        "annex-device-certificate-v1",
-        certificate.server_identity,
-        certificate.topic,
-        certificate.pseudonym_id,
-        certificate.device_id,
-        certificate.x25519_pub_hex,
-        certificate.ed25519_pub_hex,
-        certificate.root_hex,
-        certificate.commitment_hex,
-        certificate.nullifier_hex,
-        certificate.generation,
-        certificate.previous_certificate_sha256,
-    ])
-    .to_string()
-    .into_bytes()
+pub fn retain_proof(conn:&Connection,state:&AppState,c:&DeviceCertificate,proof:&Value)->Result<(),E2eError>{
+    structural(c,&c.pseudonym_id)?;verify_full(c,proof)?;
+    let encoded=serde_json::to_string(proof).map_err(mapped)?;
+    let prior:Option<String>=conn.query_row("SELECT proof_json FROM pq_device_proofs WHERE server_id=?1 AND proof_sha256=?2",params![state.server_id,c.proof.sha256],|r|r.get(0)).optional()?;
+    if let Some(prior)=prior{if proof_digest(&serde_json::from_str(&prior).map_err(mapped)?)?!=c.proof.sha256{return Err(invalid());}return Ok(());}
+    conn.execute("INSERT INTO pq_device_proofs(server_id,proof_sha256,proof_json) VALUES(?1,?2,?3)",params![state.server_id,c.proof.sha256,encoded])?;
+    Ok(())
 }
-
-pub fn certificate_digest(certificate: &DeviceCertificate) -> String {
-    hex::encode(Sha256::digest(canonical_body(certificate)))
+fn publication_subject(conn:&Connection,state:&AppState,pid:&str,c:&DeviceCertificate)->Result<(),E2eError>{
+    let registered:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM zk_nullifiers WHERE topic=?1 AND nullifier_hex=?2 AND pseudonym_id=?3 AND commitment_hex=?4)",
+        params![c.topic,c.nullifier_hex,pid,c.commitment_hex],|r|r.get(0))?;
+    let root:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM vrp_roots WHERE root_hex=?1)",[&c.root_hex],|r|r.get(0))?;
+    if c.server_identity!=server_identity(state)||!registered||!root{return Err(invalid());}
+    if let Some(previous)=&c.previous_certificate_sha256{
+        let prior:Option<String>=conn.query_row("SELECT device_certificate FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND certificate_sha256=?3",
+            params![state.server_id,pid,previous],|r|r.get(0)).optional()?;
+        let prior:DeviceCertificate=serde_json::from_str(&prior.ok_or_else(invalid)?).map_err(mapped)?;
+        if prior.generation.checked_add(1)!=Some(c.generation)||prior.device_id==c.device_id{return Err(invalid());}
+    }
+    Ok(())
 }
-
-pub fn certificate_challenge(certificate: &DeviceCertificate) -> Fr {
-    // Field arithmetic implements big-endian SHA256 reduction without adding
-    // an alternate integer parser or accepting noncanonical wire encodings.
-    Sha256::digest(canonical_body(certificate))
-        .iter()
-        .fold(Fr::from(0u64), |value, byte| {
-            value * Fr::from(256u64) + Fr::from(u64::from(*byte))
-        })
+/// The caller holds the actual authenticated writer transaction and current authority through COMMIT.
+pub fn issue_and_publish(conn:&Connection,state:&AppState,pid:&str,draft:&DeviceCertificate,proof:Option<&Value>)->Result<(DeviceCertificate,bool),E2eError>{
+    structural(draft,pid)?;publication_subject(conn,state,pid,draft)?;
+    let existing:Option<(String,Option<String>)>=conn.query_row("SELECT device_certificate,revoked_at FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND device_certificate IS NOT NULL",
+        params![state.server_id,pid,draft.device_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((raw,revoked))=existing{
+        if revoked.is_some(){return Err(invalid());}
+        let c:DeviceCertificate=serde_json::from_str(&raw).map_err(mapped)?;
+        let mut a=c.clone();let mut b=draft.clone();a.issuer_signature_hex.clear();b.issuer_signature_hex.clear();
+        if a!=b{return Err(E2eError::Conflict{message:"certified device is immutable; explicitly replace it".into(),state:None});}
+        verify_published_certificate(conn,state,&c,pid)?;return Ok((c,false));
+    }
+    let proof=proof.ok_or_else(invalid)?;retain_proof(conn,state,draft,proof)?;
+    let local=authority::current(state).map_err(mapped)?;
+    let mut c=draft.clone();
+    if c.issuer_signature_hex.is_empty(){
+        c.issuer_signature_hex=local.with_current(|lease|{
+            lease.require_purpose(PURPOSE)?;let issuer=lease.checkpoint();
+            if draft.trust_epoch!=issuer.trust_epoch||draft.issuer_key_id!=issuer.issuer_key_id||draft.authority_checkpoint_sha256!=authority::checkpoint_digest(issuer)
+                ||draft.tenant!=issuer.tenant||draft.audience!=issuer.audience{anyhow::bail!("device request issuer scope changed");}
+            Ok(hex::encode(lease.sign_for(PURPOSE,&issuance_payload(draft))?))
+        }).map_err(mapped)?;
+    }
+    admitted_issuer(state,&c,false)?;
+    let digest=certificate_digest(&c);
+    let count:i64=conn.query_row("SELECT COUNT(*) FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND revoked_at IS NULL",params![state.server_id,pid],|r|r.get(0))?;
+    if count>=64{return Err(E2eError::BadRequest("identity has reached the active device bound".into()));}
+    let collision:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3)",params![state.server_id,pid,c.device_id],|r|r.get(0))?;
+    if collision{return Err(invalid());}
+    conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256,crypto_version,ml_kem768_pub_hex) VALUES(?1,?2,?3,?4,?5,?6,2,?7)",
+        params![state.server_id,pid,c.device_id,c.x25519_pub_hex,serde_json::to_string(&c).map_err(mapped)?,digest,c.ml_kem768_pub_hex])?;
+    Ok((c,true))
 }
-
-pub fn possession_payload(certificate: &DeviceCertificate) -> Vec<u8> {
-    json!([
-        "annex-device-possession-v1",
-        certificate_digest(certificate)
-    ])
-    .to_string()
-    .into_bytes()
-}
-
-/// Fingerprint the actual loaded key, not a potentially changed file on disk.
-/// JavaScript computes the same canonical point arrays from its shipped vkey.
-pub fn verifier_fingerprint(key: &VerifyingKey<Bn254>) -> String {
-    let g1 = |point: &zk::G1Affine| json!([point.x.to_string(), point.y.to_string()]);
-    let g2 = |point: &zk::G2Affine| {
-        json!([
-            [point.x.c0.to_string(), point.x.c1.to_string()],
-            [point.y.c0.to_string(), point.y.c1.to_string()],
-        ])
-    };
-    let body = json!([
-        "annex-membership-v2-verifier-v1",
-        g1(&key.alpha_g1),
-        g2(&key.beta_g2),
-        g2(&key.gamma_g2),
-        g2(&key.delta_g2),
-        key.gamma_abc_g1.iter().map(g1).collect::<Vec<_>>(),
-    ]);
-    hex::encode(Sha256::digest(body.to_string().as_bytes()))
-}
-
-pub fn verify_certificate(
-    certificate: &DeviceCertificate,
-    expected_server_identity: &str,
-    expected_pseudonym: &str,
-    vkey: &VerifyingKey<Bn254>,
-) -> Result<String, E2eError> {
-    if certificate.version != 1
-        || certificate.server_identity != expected_server_identity
-        || certificate.pseudonym_id != expected_pseudonym
-        || certificate.topic.is_empty()
-        || certificate.topic.len() > 2048
-        || certificate.generation == 0
-        || certificate.generation > 9_007_199_254_740_991
-        || (certificate.generation == 1) != certificate.previous_certificate_sha256.is_none()
-        || certificate
-            .previous_certificate_sha256
-            .as_ref()
-            .is_some_and(|digest| !e2e_service::lower_hex(digest))
-        || certificate.public_signals.len() != 5
-        || vkey.gamma_abc_g1.len() != 6
-        || !canonical_proof(&certificate.proof)
-        || serde_json::to_vec(certificate)
-            .map_err(|_| invalid())?
-            .len()
-            > 16 * 1024
-    {
-        return Err(invalid());
-    }
-    if e2e_service::device_id(&certificate.x25519_pub_hex)? != certificate.device_id
-        || annex_identity::derive_pseudonym_id(&certificate.topic, &certificate.nullifier_hex)
-            .map_err(|_| invalid())?
-            != certificate.pseudonym_id
-        || !e2e_service::lower_hex(&certificate.ed25519_pub_hex)
-        || certificate.signature_hex.len() != 128
-        || certificate
-            .signature_hex
-            .bytes()
-            .any(|byte| !matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(invalid());
-    }
-    let signals: Vec<Fr> = certificate
-        .public_signals
-        .iter()
-        .map(|value| zk::parse_canonical_fr_hex(value).map_err(|_| invalid()))
-        .collect::<Result<_, _>>()?;
-    let expected = [
-        zk::parse_canonical_fr_hex(&certificate.root_hex).map_err(|_| invalid())?,
-        zk::parse_canonical_fr_hex(&certificate.commitment_hex).map_err(|_| invalid())?,
-        zk::parse_canonical_fr_hex(&certificate.nullifier_hex).map_err(|_| invalid())?,
-        zk::topic_hash_for_v2(&certificate.topic).map_err(|_| invalid())?,
-        certificate_challenge(certificate),
-    ];
-    if signals.as_slice() != expected {
-        return Err(invalid());
-    }
-    let public_bytes: [u8; 32] = hex::decode(&certificate.ed25519_pub_hex)
-        .map_err(|_| invalid())?
-        .try_into()
-        .map_err(|_| invalid())?;
-    let key = DeviceVerifyingKey::from_bytes(&public_bytes).map_err(|_| invalid())?;
-    if key.is_weak() {
-        return Err(invalid());
-    }
-    let signature =
-        Signature::from_slice(&hex::decode(&certificate.signature_hex).map_err(|_| invalid())?)
-            .map_err(|_| invalid())?;
-    key.verify_strict(&possession_payload(certificate), &signature)
-        .map_err(|_| invalid())?;
-    let proof = zk::parse_proof(&certificate.proof.to_string()).map_err(|_| invalid())?;
-    if !zk::verify_proof(vkey, &proof, &signals).map_err(|_| invalid())? {
-        return Err(invalid());
-    }
-    Ok(certificate_digest(certificate))
-}
-
-/// Call within the key publication's authenticated IMMEDIATE transaction.
-/// Registered identity/root/lineage checks are admission policy, separate from
-/// the pure verifier that independently trusted clients also implement.
-pub fn validate_publication(
-    conn: &Connection,
-    state: &AppState,
-    pseudonym: &str,
-    certificate: &DeviceCertificate,
-) -> Result<String, E2eError> {
-    let vkey = state.membership_vkey_v2.as_ref().ok_or_else(|| {
-        E2eError::Forbidden("device certificates require the real membership_v2 verifier".into())
-    })?;
-    let digest = verify_certificate(certificate, &server_identity(state), pseudonym, vkey)?;
-    let registered: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM zk_nullifiers WHERE topic=?1 AND nullifier_hex=?2 AND pseudonym_id=?3 AND commitment_hex=?4)",
-        params![certificate.topic, certificate.nullifier_hex, pseudonym, certificate.commitment_hex], |row| row.get(0),
-    )?;
-    let known_root: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM vrp_roots WHERE root_hex=?1)",
-        [&certificate.root_hex],
-        |row| row.get(0),
-    )?;
-    if !registered || !known_root {
-        return Err(E2eError::Forbidden(
-            "certificate is not bound to this registered identity and registry".into(),
-        ));
-    }
-    if let Some(previous) = &certificate.previous_certificate_sha256 {
-        let prior: Option<String> = conn.query_row(
-            "SELECT device_certificate FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND certificate_sha256=?3",
-            params![state.server_id, pseudonym, previous], |row| row.get(0),
-        ).optional()?;
-        let prior: DeviceCertificate =
-            serde_json::from_str(&prior.ok_or_else(invalid)?).map_err(|_| invalid())?;
-        if prior.generation.checked_add(1) != Some(certificate.generation) {
-            return Err(invalid());
-        }
-    }
-    Ok(digest)
-}
-
-pub fn context(conn: &Connection, state: &AppState, pseudonym: &str) -> Result<Value, E2eError> {
-    let vkey = state
-        .membership_vkey_v2
-        .as_ref()
-        .ok_or_else(|| E2eError::Forbidden("membership_v2 verifier unavailable".into()))?;
-    let registration: Option<(String, String, String)> = conn.query_row(
-        "SELECT topic,commitment_hex,nullifier_hex FROM zk_nullifiers WHERE pseudonym_id=?1 AND commitment_hex IS NOT NULL",
-        [pseudonym], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional()?;
-    let (topic, commitment, nullifier) = registration
-        .ok_or_else(|| E2eError::Forbidden("a fresh membership_v2 sign-in is required".into()))?;
-    Ok(json!({"version":1,"server_identity":server_identity(state),
-        "server_ed25519_pub_hex":hex::encode(state.signing_key.verifying_key().to_bytes()),
-        "topic":topic,"commitment_hex":commitment,"nullifier_hex":nullifier,
-        "verifier_sha256":verifier_fingerprint(vkey)}))
-}
-
-/// Publish only verified ownership. Caller holds the authenticated IMMEDIATE
-/// transaction; proof admission and immutable-row checks share the same state.
-/// Legacy null-certificate rows remain stored until their owner upgrades them.
-pub fn publish(
-    conn: &Connection,
-    state: &AppState,
-    pseudonym: &str,
-    certificate: &DeviceCertificate,
-) -> Result<bool, E2eError> {
-    let digest = validate_publication(conn, state, pseudonym, certificate)?;
-    let prior: Option<(Option<String>, Option<String>, String)> = conn.query_row(
-        "SELECT revoked_at,certificate_sha256,x25519_pub_hex FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3",
-        params![state.server_id,pseudonym,certificate.device_id],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional()?;
-    if let Some((revoked, existing_digest, public_key)) = prior {
-        if revoked.is_some() {
-            return Err(E2eError::Forbidden(
-                "revoked device cannot be restored; register a fresh device key".into(),
-            ));
-        }
-        if public_key != certificate.x25519_pub_hex {
-            return Err(invalid());
-        }
-        if let Some(existing) = existing_digest {
-            if existing != digest {
-                return Err(E2eError::Conflict { message: "certified device is immutable; use an explicitly admitted replacement device".into(), state: None });
-            }
-            // Valid randomized Groth16 proofs for the identical body are
-            // idempotent; preserve the already admitted proof bytes.
-            return Ok(false);
-        }
-        conn.execute(
-            "UPDATE member_device_keys SET device_certificate=?4,certificate_sha256=?5 WHERE server_id=?1 AND pseudonym_id=?2 AND device_id=?3 AND device_certificate IS NULL AND revoked_at IS NULL",
-            params![state.server_id,pseudonym,certificate.device_id,serde_json::to_string(certificate).map_err(|_| invalid())?,digest],
-        )?;
-        return Ok(false);
-    }
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM member_device_keys WHERE server_id=?1 AND pseudonym_id=?2 AND revoked_at IS NULL",
-        params![state.server_id,pseudonym], |row| row.get(0),
-    )?;
-    if count >= 64 {
-        return Err(E2eError::BadRequest(
-            "identity has reached the 64 active device limit".into(),
-        ));
-    }
-    conn.execute(
-        "INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![state.server_id,pseudonym,certificate.device_id,certificate.x25519_pub_hex,serde_json::to_string(certificate).map_err(|_| invalid())?,digest],
-    )?;
-    Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture() -> (DeviceCertificate, VerifyingKey<Bn254>, Value) {
-        // Public result of a real live registration and actual membership_v2
-        // proof. No identity/device private material is in this fixture.
-        let value: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/device-certificate-public.json"
-        ))
-        .unwrap();
-        (
-            serde_json::from_value(value["certificate"].clone()).unwrap(),
-            zk::parse_verification_key(&value["vkey"].to_string()).unwrap(),
-            value["context"].clone(),
-        )
-    }
-
-    #[test]
-    fn actual_membership_proof_and_possession_verify_with_independent_key() {
-        let (certificate, key, context) = fixture();
-        assert_eq!(verifier_fingerprint(&key), context["verifier_sha256"]);
-        assert_eq!(
-            verify_certificate(
-                &certificate,
-                &certificate.server_identity,
-                &certificate.pseudonym_id,
-                &key
-            )
-            .unwrap(),
-            certificate_digest(&certificate)
-        );
-        assert_eq!(
-            zk::fr_to_canonical_hex(certificate_challenge(&certificate)),
-            certificate.public_signals[4]
-        );
-    }
-
-    #[test]
-    fn each_bound_body_field_refuses_substitution_even_with_matching_expected_context() {
-        let (certificate, key, _) = fixture();
-        let base = serde_json::to_value(&certificate).unwrap();
-        for field in [
-            "server_identity",
-            "topic",
-            "pseudonym_id",
-            "device_id",
-            "x25519_pub_hex",
-            "ed25519_pub_hex",
-            "root_hex",
-            "commitment_hex",
-            "nullifier_hex",
-            "generation",
-            "previous_certificate_sha256",
-        ] {
-            let mut value = base.clone();
-            value[field] = match field {
-                "server_identity" => json!(format!("annex-server:{}", "b".repeat(64))),
-                "topic" => json!("annex:different-context"),
-                "generation" => json!(2),
-                "previous_certificate_sha256" => json!("b".repeat(64)),
-                _ => json!("0".repeat(64)),
-            };
-            let changed: DeviceCertificate = serde_json::from_value(value).unwrap();
-            assert!(
-                verify_certificate(
-                    &changed,
-                    &changed.server_identity,
-                    &changed.pseudonym_id,
-                    &key
-                )
-                .is_err(),
-                "{field}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_proof_signature_verifier_or_login_challenge_is_rejected() {
-        let (certificate, key, _) = fixture();
-        let mut changed = certificate.clone();
-        changed.proof["pi_a"][0] = json!("1");
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-        let mut changed = certificate.clone();
-        changed.signature_hex = "0".repeat(128);
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-        let mut changed = certificate.clone();
-        changed.public_signals[4] = "0".repeat(64);
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-        let mut wrong_key = key.clone();
-        wrong_key.gamma_abc_g1[0] = wrong_key.alpha_g1;
-        assert!(verify_certificate(
-            &certificate,
-            &certificate.server_identity,
-            &certificate.pseudonym_id,
-            &wrong_key
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn proof_wire_coordinates_and_signal_fields_are_canonical() {
-        let (certificate, key, _) = fixture();
-        for value in [
-            json!("01"),
-            json!("-1"),
-            json!(1),
-            json!("21888242871839275222246405745257275088696311157297823662689037894645226208583"),
-        ] {
-            let mut changed = certificate.clone();
-            changed.proof["pi_a"][0] = value;
-            assert!(verify_certificate(
-                &changed,
-                &changed.server_identity,
-                &changed.pseudonym_id,
-                &key
-            )
-            .is_err());
-        }
-        let mut changed = certificate.clone();
-        changed.proof["pi_b"][2] = json!(["0", "0"]);
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-        let mut changed = certificate.clone();
-        changed.public_signals.push("0".repeat(64));
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-        let mut changed = certificate.clone();
-        changed.public_signals[0] = changed.public_signals[0].to_uppercase();
-        assert!(verify_certificate(
-            &changed,
-            &changed.server_identity,
-            &changed.pseudonym_id,
-            &key
-        )
-        .is_err());
-    }
+pub fn context(conn:&Connection,state:&AppState,pseudonym:&str)->Result<Value,E2eError>{
+    let registration:Option<(String,String,String)>=conn.query_row("SELECT topic,commitment_hex,nullifier_hex FROM zk_nullifiers WHERE pseudonym_id=?1 AND commitment_hex IS NOT NULL",
+        [pseudonym],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+    let(topic,commitment,nullifier)=registration.ok_or_else(invalid)?;
+    let verifier=annex_membership_proof::descriptor(Circuit::MembershipV2).map_err(mapped)?;
+    authority::current(state).map_err(mapped)?.with_current(|lease|{
+        lease.require_purpose(PURPOSE)?;let checkpoint=lease.checkpoint();
+        let server_key=hex::encode(state.signing_key.verifying_key().to_bytes());let checkpoint_sha256=authority::checkpoint_digest(checkpoint);
+        let input=json!(["annex-device-context-v2",2,lease.server_identity(),server_key,topic,commitment,nullifier,lease.epoch(),
+            checkpoint.issuer_key_id,checkpoint_sha256,[verifier.protocol,verifier.suite,verifier.circuit,verifier.program_sha256],lease.root_public_hex()]).to_string().into_bytes();
+        Ok(json!({"version":2,"server_identity":lease.server_identity(),"server_ed25519_pub_hex":server_key,"topic":topic,
+            "commitment_hex":commitment,"nullifier_hex":nullifier,"trust_epoch":lease.epoch(),"issuer_key_id":checkpoint.issuer_key_id,
+            "authority_checkpoint_sha256":checkpoint_sha256,"verifier":verifier,"root_public_hex":lease.root_public_hex(),
+            "authority":lease.chain(),"signature_hex":hex::encode(lease.sign_for(PURPOSE,&input)?)}))
+    }).map_err(mapped)
 }

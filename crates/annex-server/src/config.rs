@@ -905,28 +905,12 @@ fn validate_config(config: &Config) -> Result<(), ConfigError> {
 fn validate_zk_protocol_versions_for_build_profile(
     security: &SecurityConfig,
 ) -> Result<(), ConfigError> {
-    let profile = crate::build_profile::current();
-    if !profile.requires_multi_tenant_gates() {
-        return Ok(());
-    }
-    if !security
-        .enabled_zk_versions
-        .iter()
-        .any(|v| v.eq_ignore_ascii_case("v1"))
-    {
+    if security.enabled_zk_versions.as_slice() == ["v2"] {
         return Ok(());
     }
     Err(ConfigError::InvalidValue {
         field: "security.enabled_zk_versions",
-        reason: format!(
-            "must not include \"v1\" under the {} build profile. v1 derives its per-topic \
-             nullifier from the PUBLIC identity commitment, so anyone holding a registry \
-             snapshot can compute every member's pseudonym; and a v1 proof carries no \
-             authentication challenge, so a captured sign-in can be replayed indefinitely to \
-             mint fresh sessions. Set security.enabled_zk_versions = [\"v2\"] (or unset it — \
-             that is the default).",
-            profile.as_str()
-        ),
+        reason: "runtime authentication requires exactly [\"v2\"] with the maintained post-quantum proof provider; legacy proof decoding is confined to the explicit offline migration feature".into(),
     })
 }
 

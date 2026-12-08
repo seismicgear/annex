@@ -6,10 +6,10 @@ import { readFileSync, writeFileSync, readdirSync, existsSync, realpathSync } fr
 import { join, dirname, basename, relative, isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
-import { hkdfSync, createDecipheriv } from 'node:crypto';
-import { register, request, prove, hex, socket, handshake, signingIdentity, signingIdentityFromSeed, createChannel, joinChannel, history, until } from './protocol.mjs';
+import WebSocket from 'ws';
+import { register, request, prove, socket, handshake, verifiedServerIdentityKey, closeIdentity, createChannel, joinChannel, history, until } from './protocol.mjs';
 import { runRtxAcceptance } from './rtx.mjs';
-import { contractV2, runRtxContractAcceptance } from './rtx-contract.mjs';
+import { runRtxContractAcceptance } from './rtx-contract.mjs';
 import { runChannelAuthorityAcceptance } from './channel-authority.mjs';
 import { runEncryptedAuthorityAcceptance } from './encrypted-authority.mjs';
 
@@ -26,10 +26,8 @@ const vm = JSON.parse(readFileSync(vmRecord, 'utf8').replace(/^\uFEFF/, ''));
 const guestIsLinux = vm.data.startsWith('/');
 const dataChannelRequired = Boolean(host.signal_base_url && vm.signal_base_url);
 assert.equal(Boolean(host.signal_base_url), Boolean(vm.signal_base_url), 'Both peers must select the same acceptance transport');
-const hostKey = signingIdentity(join(host.data, 'signing.key'));
-// Read this disposable peer's operator-owned seed inside its VM. Never log or
-// persist it in acceptance evidence; Windows UNC access uses a different user.
-const vmKey = guestIsLinux ? signingIdentityFromSeed(execFileSync('wsl.exe', ['-d', 'Ubuntu', '-u', 'root', '--exec', 'cat', `${vm.data}/signing.key`], { encoding: 'utf8' })) : signingIdentity(join(vm.data, 'signing.key'));
+let hostPublicKey, vmPublicKey;
+const founders = new Map(), identities = [];
 const receipts = [];
 const connections = [];
 const guestWork = '/mnt/c/Users/monty/Documents/Codex/2026-10-12/i-need-you-to-take-annex/work';
@@ -89,106 +87,96 @@ function readUploadBytes(serverUrl, id, retainedPath = null) {
   return readFileSync(path);
 }
 
-// Read-only duplicate-delivery proof: open the already committed outbox body
-// using its operator-owned test-node key. Never log the seed or plaintext
-// envelope; only the unchanged signed object is returned to the live sender.
-function readStoredOutboxEnvelope(serverUrl, rowId) {
+// The native retry path retains current issuer, agreement, privacy and expiry
+// authority. Neither a server seed nor saved outbox plaintext is exported.
+async function retryStoredOutbox(serverUrl, rowId, { expected = 200 } = {}) {
   assert(Number.isSafeInteger(rowId) && rowId > 0);
-  let row;
-  let seed;
-  if (serverUrl === vm.url) {
-    row = guestRead('SELECT envelope_json FROM federation_outbox WHERE id = ?', [rowId])[0];
-    seed = guestIsLinux ? execFileSync('wsl.exe', ['-d', 'Ubuntu', '-u', 'root', '--exec', 'cat', `${vm.data}/signing.key`], { encoding: 'utf8' }) : readFileSync(join(vm.data, 'signing.key'), 'utf8');
-  } else {
-    assert.equal(serverUrl, host.url);
-    const db = new DatabaseSync(join(host.data, 'annex.db'), { readOnly: true });
-    try { row = db.prepare('SELECT envelope_json FROM federation_outbox WHERE id = ?').get(rowId); }
-    finally { db.close(); }
-    seed = readFileSync(join(host.data, 'signing.key'), 'utf8');
-  }
-  assert(row?.envelope_json.startsWith('\x01ar1:'), 'RTX outbox must be encrypted at rest');
-  const key = Buffer.from(hkdfSync('sha256', Buffer.from(seed.trim(), 'hex'),
-    Buffer.from('annex-message-at-rest'), Buffer.from('annex-message-at-rest-v1'), 32));
-  const blob = Buffer.from(row.envelope_json.slice(5), 'base64');
-  assert(blob.length > 28);
-  const decipher = createDecipheriv('chacha20-poly1305', key, blob.subarray(0, 12), { authTagLength: 16 });
-  decipher.setAuthTag(blob.subarray(-16));
-  try { return JSON.parse(Buffer.concat([decipher.update(blob.subarray(12, -16)), decipher.final()]).toString('utf8')); }
-  finally { key.fill(0); }
+  const founder = founders.get(serverUrl);
+  assert(founder, 'The outbox must belong to one of the admitted source servers');
+  return request(serverUrl, `/api/admin/federation/outbox/${rowId}/retry`, {
+    method: 'POST', body: {}, token: founder.token, expected,
+  });
 }
-
-async function federate(receiver, originUrl, key, policy, explicitContract = false) {
-  const payload = handshake(policy);
-  if (explicitContract) payload.capability_contract = contractV2(policy);
-  const body = { base_url: originUrl, ...payload, signature: key.sign(`${originUrl}\n${JSON.stringify(payload)}`) };
-  const accepted = await request(receiver, '/api/federation/handshake', { method: 'POST', body });
-  assert.equal(accepted.alignment_status, 'Aligned');
-  assert.notEqual(accepted.transfer_scope, 'NoTransfer');
-  const altered = { ...body, signature: '00'.repeat(64) };
-  await request(receiver, '/api/federation/handshake', { method: 'POST', body: altered, expected: 401 });
-  record('Signed handshake accepted; forged signature refused', { receiver, alignment: accepted.alignment_status });
+function peerId(source, destination) {
+  const rows = readRows(source, "SELECT id FROM instances WHERE base_url=? AND status='ACTIVE'", [destination]);
+  assert.equal(rows.length, 1, 'Select the exact independently provisioned peer');
+  assert(Number.isSafeInteger(rows[0].id) && rows[0].id > 0);
+  return rows[0].id;
 }
-async function attest(receiver, identity, originUrl, key) {
+async function federate(receiver, founder, policy) {
+  const accepted = await request(founder.url, `/api/admin/federation/instances/${peerId(founder.url, receiver)}/handshake`, {
+    method: 'POST', body: {}, token: founder.token,
+  });
+  assert.equal(accepted.status, 'ok');
+  assert.equal(accepted.report.alignment_status, 'Aligned');
+  assert.notEqual(accepted.report.transfer_scope, 'NoTransfer');
+  // Preserve the old unsigned/forged input as a downgrade rejection. It has
+  // no current application admission and cannot reach the native signer.
+  await request(receiver, '/api/federation/handshake', { method: 'POST',
+    body: { base_url: founder.url, ...handshake(policy), signature: '00'.repeat(64) }, expected: 403 });
+  record('Native dual handshake accepted; unadmitted legacy handshake refused', {
+    receiver, alignment: accepted.report.alignment_status,
+  });
+}
+async function attest(receiver, identity) {
   const proof = await prove(identity);
-  const nullifierHex = hex(proof.publicSignals[2]);
-  const topicHashHex = proof.topicHash;
-  const signing = [identity.topic, identity.commitment, 'BRIDGE', 'v2', nullifierHex, topicHashHex].join('\n');
-  const body = {
-    originating_server: originUrl, topic: identity.topic, commitment: identity.commitment,
-    proof: proof.proof, participant_type: 'BRIDGE', signature: key.sign(signing), protocolVersion: 'v2',
-    publicSignals: proof.publicSignals, nullifierHex, topicHashHex,
-  };
-  const accepted = await request(receiver, '/api/federation/attest-membership', { method: 'POST', body });
+  const body = { peer_id: peerId(identity.url, receiver), topic: identity.topic,
+    proof: proof.proof, public_signals: proof.publicSignals };
+  const accepted = await request(identity.url, '/api/identity/federation/attest', {
+    method: 'POST', body, token: identity.token,
+  });
   assert.equal(accepted.ok, true);
   assert.equal(accepted.pseudonymId, identity.pseudonym);
-  const tampered = { ...body, publicSignals: [...proof.publicSignals.slice(0, 4), '1'] };
-  await request(receiver, '/api/federation/attest-membership', { method: 'POST', body: tampered, expected: 400 });
-  record('Pinned v2 proof accepted; changed challenge signal refused', { receiver, publicSignals: proof.publicSignals.length });
+  const tampered = { ...body, public_signals: [...proof.publicSignals.slice(0, 4),
+    proof.publicSignals[4] === '0' ? '1' : '0'] };
+  await request(identity.url, '/api/identity/federation/attest', {
+    method: 'POST', body: tampered, token: identity.token, expected: 400,
+  });
+  record('Native current membership attestation accepted; changed challenge signal refused', {
+    receiver, publicSignals: proof.publicSignals.length,
+  });
 }
-async function remoteJoin(receiver, identity, originUrl, key, channelId) {
-  await request(receiver, `/api/federation/channels/${channelId}/join`, { method: 'POST', body: {
-    originating_server: originUrl, pseudonym_id: identity.pseudonym,
-    signature: key.sign(`${channelId}\n${identity.pseudonym}`),
-  } });
+async function remoteJoin(receiver, identity, channelId) {
+  await request(identity.url, `/api/channels/${channelId}/federation/join`, {
+    method: 'POST', body: { peer_id: peerId(identity.url, receiver) }, token: identity.token,
+  });
 }
 async function main() {
   await request(host.url, '/health'); await request(vm.url, '/health');
-  // The VM resolves the host's published URL itself; this is not a loopback alias.
-  if (guestIsLinux) {
-    const guestHealth = JSON.parse(execFileSync('wsl.exe', ['-d', 'Ubuntu', '--exec', 'curl', '--fail', '--silent', '--max-time', '10', `${host.url}/health`], { encoding: 'utf8' }));
-    assert.equal(guestHealth.status, 'ok');
-  }
   record('Actual server endpoints are reachable', { platforms: ['Windows', guestIsLinux ? 'Ubuntu' : 'Windows'], host: host.url, vm: vm.url, hostBinary: host.binary_sha256, vmBinary: vm.binary_sha256 });
+  const a = await register(host.url); const b = await register(vm.url);
+  identities.push(a, b); founders.set(host.url, a); founders.set(vm.url, b);
+  hostPublicKey = await verifiedServerIdentityKey(a); vmPublicKey = await verifiedServerIdentityKey(b);
   const db = new DatabaseSync(join(host.data, 'annex.db'));
   db.exec('PRAGMA busy_timeout=5000');
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM federation_agreements').get().count, 0, 'Fresh agreement state required');
-  db.prepare("INSERT INTO instances(base_url, public_key, label) VALUES (?, ?, 'Acceptance peer')").run(vm.url, vmKey.publicKey);
+  db.prepare("INSERT INTO instances(base_url, public_key, label) VALUES (?, ?, 'Acceptance peer')").run(vm.url, vmPublicKey);
   db.close();
   const python = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('SELECT COUNT(*) FROM federation_agreements').fetchone()[0]==0; c.execute('INSERT INTO instances(base_url, public_key, label) VALUES (?, ?, ?)', (sys.argv[2],sys.argv[3],'Windows acceptance peer')); c.commit()";
-  if (guestIsLinux) execFileSync('wsl.exe', ['-d', 'Ubuntu', '-u', 'root', '--exec', 'python3', '-c', python, `${vm.data}/annex.db`, host.url, hostKey.publicKey]);
+  if (guestIsLinux) execFileSync('wsl.exe', ['-d', 'Ubuntu', '-u', 'root', '--exec', 'python3', '-c', python, `${vm.data}/annex.db`, host.url, hostPublicKey]);
   else {
     const peerDb = new DatabaseSync(join(vm.data, 'annex.db'));
     try {
       assert.equal(peerDb.prepare('SELECT COUNT(*) AS count FROM federation_agreements').get().count, 0, 'Fresh peer agreement state required');
-      peerDb.prepare("INSERT INTO instances(base_url, public_key, label) VALUES (?, ?, 'Windows acceptance peer')").run(host.url, hostKey.publicKey);
+      peerDb.prepare("INSERT INTO instances(base_url, public_key, label) VALUES (?, ?, 'Windows acceptance peer')").run(host.url, hostPublicKey);
     } finally { peerDb.close(); }
   }
-  record('Operator peer keys provisioned; no agreement or membership fixtures');
-  const a = await register(host.url); const b = await register(vm.url);
+  record('Owner-pinned public routing identities provisioned; native roots remain independently installed');
   const policyA = await request(host.url, '/api/admin/policy', { token: a.token });
   const policyB = await request(vm.url, '/api/admin/policy', { token: b.token });
-  await federate(vm.url, host.url, hostKey, policyA);
-  await federate(host.url, vm.url, vmKey, policyB);
+  await federate(vm.url, a, policyA);
+  await federate(host.url, b, policyB);
   if (!authorityOnly) {
   const bridgeA = await register(host.url, 4); const bridgeB = await register(vm.url, 4);
-  await attest(vm.url, bridgeA, host.url, hostKey);
-  await attest(host.url, bridgeB, vm.url, vmKey);
+  identities.push(bridgeA, bridgeB);
+  await attest(vm.url, bridgeA);
+  await attest(host.url, bridgeB);
   const channelId = `federation-live-${Date.now()}`;
   await createChannel(a, channelId); await createChannel(b, channelId);
   await joinChannel(a, channelId); await joinChannel(b, channelId);
   await joinChannel(bridgeA, channelId); await joinChannel(bridgeB, channelId);
-  await remoteJoin(vm.url, bridgeA, host.url, hostKey, channelId);
-  await remoteJoin(host.url, bridgeB, vm.url, vmKey, channelId);
+  await remoteJoin(vm.url, bridgeA, channelId);
+  await remoteJoin(host.url, bridgeB, channelId);
   const sa = await socket(bridgeA); const sb = await socket(bridgeB);
   connections.push(sa, sb);
   sa.send({ type: 'subscribe', channelId }); sb.send({ type: 'subscribe', channelId });
@@ -258,15 +246,14 @@ async function main() {
   }
   const rtxControls = {
     hostFounder: a, vmFounder: b, record,
-    readStoredOutboxEnvelope,
+    retryStoredOutbox,
     async setPeerOnline(serverUrl, online) {
       assert(serverUrl === vm.url || serverUrl === host.url);
       // Ensure-online is idempotent. Restarting an already recovered peer in a
       // finally block would itself disconnect the sessions being verified.
       if (online) {
         try {
-          const response = await fetch(`${serverUrl}/health`, { signal: AbortSignal.timeout(2_000) });
-          if (response.ok && (await response.json()).status === 'ok') return;
+          if ((await request(serverUrl, '/health')).status === 'ok') return;
         } catch { /* The real peer is offline; reopen its captured disk state. */ }
       }
       if (serverUrl === vm.url) controlGuest(online ? 'restart' : 'stop');
@@ -277,13 +264,12 @@ async function main() {
       else { assert.equal(serverUrl, host.url); controlHost('restart'); }
     },
     async renegotiatePeers() {
-      // Read current operator policy, construct explicit version 2 contracts,
-      // and sign each fresh actual handshake with the corresponding persisted
-      // peer key. No agreement rows or negotiation outcomes are injected.
+      // The native producer reads its current policy and contract, signs with
+      // its enrolled issuer, and retains moderator authority through I/O.
       const currentA = await request(host.url, '/api/admin/policy', { token: a.token });
       const currentB = await request(vm.url, '/api/admin/policy', { token: b.token });
-      await federate(vm.url, host.url, hostKey, currentA, true);
-      await federate(host.url, vm.url, vmKey, currentB, true);
+      await federate(vm.url, a, currentA);
+      await federate(host.url, b, currentB);
     },
     readStoredBundle(serverUrl, bundleId) {
       if (serverUrl === vm.url) {
@@ -303,12 +289,12 @@ async function main() {
   }
   if (authorityLane) {
     const result = await runChannelAuthorityAcceptance({ ...rtxControls,
-      publicKeys: [hostKey.publicKey, vmKey.publicKey], readRows, readUploadBytes });
+      publicKeys: [hostPublicKey, vmPublicKey], readRows, readUploadBytes });
     assert.equal(result.complete, true); record('Current ordered channel authority and ordinary attachment lane completed', result);
   }
   if (encryptedAuthorityLane) {
     const result = await runEncryptedAuthorityAcceptance({ ...rtxControls,
-      publicKeys: [hostKey.publicKey, vmKey.publicKey], readRows, readUploadBytes });
+      publicKeys: [hostPublicKey, vmPublicKey], readRows, readUploadBytes });
     assert.equal(result.complete, true); record('Current encrypted authority and opaque cross-peer attachment lane completed', result);
   }
   if (dataChannelRequired) {
@@ -333,10 +319,11 @@ try { await main(); }
 catch (error) { record('FAILED', { error: error.message }); process.exitCode = 1; }
 finally {
   for (const connection of connections) connection.ws.close();
+  for (const identity of identities) closeIdentity(identity);
   writeFileSync(join(host.data, 'federation-live-evidence.json'), JSON.stringify({
     scope: [dataChannelRequired ? 'signed WebRTC data-channel federation' : 'signed HTTP federation', ...(!authorityOnly ? ['v2 membership attestation', 'offline message/edit/deletion recovery', 'signed RTX'] : []), ...(contractLane ? ['version 2 RTX domain/size/retention negotiation, real restart and expiry'] : []), ...(authorityLane ? ['certified HUMAN authority admission, ordinary attachments, signed replica restart catchup, membership/read/deletion lifecycle'] : []), ...(encryptedAuthorityLane ? ['independently verified member manifests/key wraps, bidirectional encrypted messages/attachments, real outage read refusal, device recovery/history admission, member removal/rotation and disk cleanup'] : [])],
     complete: process.exitCode !== 1, receipts,
   }, null, 2));
-  // snarkjs worker threads otherwise keep a successful CLI alive indefinitely.
+  // All scoped sockets and in-memory private device custody are retired above.
   process.exit(process.exitCode ?? 0);
 }

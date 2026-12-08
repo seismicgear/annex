@@ -8,7 +8,6 @@ use crate::AppState;
 use authority::{
     AuthorityBinding, AuthorityError as Error, AuthorityOperation, EventRecord, SignedRequest,
 };
-use ed25519_dalek::Signer;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -306,7 +305,7 @@ pub(crate) fn signed_request(
     reader: &Reader,
     operation_id: &str,
     operation: Value,
-) -> SignedRequest {
+) -> Result<SignedRequest,Error> {
     signed_principal_request(state, bound, Some(reader), operation_id, operation)
 }
 
@@ -316,7 +315,7 @@ fn signed_principal_request(
     reader: Option<&Reader>,
     operation_id: &str,
     operation: Value,
-) -> SignedRequest {
+) -> Result<SignedRequest,Error> {
     let mut request = SignedRequest {
         version: 1,
         requesting_identity: crate::device_certificates::server_identity(state),
@@ -335,13 +334,8 @@ fn signed_principal_request(
         created_at: annex_types::clock::Timestamp::now().to_rfc3339(),
         signature: String::new(),
     };
-    request.signature = hex::encode(
-        state
-            .signing_key
-            .sign(authority::canonical_json(&request.signing_value()).as_bytes())
-            .to_bytes(),
-    );
-    request
+    request.signature = authority::sign(state,&request.signing_value())?;
+    Ok(request)
 }
 pub(crate) async fn attest_human(
     state: Arc<AppState>,
@@ -384,7 +378,7 @@ pub(crate) async fn attest_human(
     .map_err(Error::from)?;
     let receipt: human_federation::MembershipReceipt =
         serde_json::from_str(&response).map_err(pool_error)?;
-    receipt.verify(&request, &bound.authority_key_hex)?;
+    receipt.verify(&state,&request,&bound.authority_key_hex)?;
     let conn = state.pool.get().map_err(pool_error)?;
     authorize_reader(&conn, &state, reader)?;
     current_peer(&conn, &state, bound)?;
@@ -513,7 +507,7 @@ fn enqueue(
             "authority operation exceeds size limit".into(),
         ));
     }
-    let request = signed_request(state, &bound, reader, id, operation.clone());
+    let request = signed_request(state, &bound, reader, id, operation.clone())?;
     let digest = request.operation_hash();
     let prior:Option<(i64,String)>=tx.query_row("SELECT id,operation_hash FROM channel_authority_outgoing WHERE server_id=?1 AND channel_id=?2 AND pseudonym_id=?3 AND operation_id=?4",params![state.server_id,channel,reader.pseudonym_id,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     let row = if let Some((row, prior)) = prior {
@@ -630,7 +624,7 @@ async fn deliver_locked(state: Arc<AppState>, row: i64) -> Result<ForwardResult,
         let operation = operation
             .ok_or_else(|| Error::Internal("pending authority operation has no body".into()))?;
         let is_departure = authority::is_own_departure(&operation, &reader.pseudonym_id);
-        let request = signed_request(&state, &bound, &reader, &id, operation);
+        let request = signed_request(&state, &bound, &reader, &id, operation)?;
         let body = serde_json::to_string(&request).map_err(pool_error)?;
         let response = federation_delivery::request_typed(
             state.clone(),
@@ -642,7 +636,7 @@ async fn deliver_locked(state: Arc<AppState>, row: i64) -> Result<ForwardResult,
         .map_err(Error::from)?;
         let receipt: authority::OperationReceipt =
             serde_json::from_str(&response).map_err(pool_error)?;
-        receipt.verify(&bound, &request)?;
+        receipt.verify(&state,&bound,&request)?;
         {
             let mut conn = state.pool.get().map_err(pool_error)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -692,7 +686,7 @@ async fn finish_departure(
     operation_hash: &str,
     receipt: authority::OperationReceipt,
 ) -> Result<ForwardResult, Error> {
-    receipt.verify_signature(bound)?;
+    receipt.verify_signature(&state,bound)?;
     if receipt.operation_hash != operation_hash {
         return Err(Error::Forbidden(
             "stored departure receipt differs from intent".into(),
@@ -780,7 +774,7 @@ async fn sync_locked(
             reader,
             &uuid::Uuid::new_v4().to_string(),
             json!({"type":"catch_up","after_seq":bound.head_seq,"limit":64}),
-        );
+        )?;
         let body = serde_json::to_string(&request).map_err(pool_error)?;
         let raw = federation_delivery::request_typed(
             state.clone(),
@@ -791,7 +785,10 @@ async fn sync_locked(
         .await
         .map_err(Error::from)?;
         let batch: authority::CatchupBatch = serde_json::from_str(&raw).map_err(pool_error)?;
-        {
+        let histories=crate::authority_history::admit_batch(&state,&bound,&request,&batch)?;
+        crate::device_proof_transfer::retain_historical_payload_proofs(state.clone(),bound.authority_peer_id.ok_or_else(||Error::Forbidden("authority peer is missing".into()))?,
+            &serde_json::to_value(&batch).map_err(pool_error)?,&histories).await?;
+        crate::federation_authority::with_transaction(&state,||{
             let mut conn = state.pool.get().map_err(pool_error)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             authorize_reader(&tx, &state, reader)?;
@@ -805,8 +802,9 @@ async fn sync_locked(
                 &reader.device_id,
             )?;
             tx.execute("UPDATE channel_replica_readers SET next_attempt_at=?5,last_error=NULL,updated_at=?6 WHERE server_id=?1 AND channel_id=?2 AND pseudonym_id=?3 AND device_id=?4",params![state.server_id,channel,reader.pseudonym_id,reader.device_id,now()+BACKOFF_SECONDS,now()])?;
-            tx.commit()?;
-        }
+            crate::federation_authority::before_commit(&state)?;
+            tx.commit()?;Ok(())
+        }).map_err(Error::from)?;
         authority::notify_applied_records(state.clone(), &batch.records).await?;
         if batch.access_revoked {
             state.connection_manager.send(&reader.pseudonym_id,json!({"type":"channel_membership_changed","channelId":channel,"pseudonymId":reader.pseudonym_id,"member":false}).to_string()).await;
@@ -867,7 +865,7 @@ pub async fn cleanup_replica(state: Arc<AppState>, channel: &str) -> Result<bool
             None,
             &uuid::Uuid::new_v4().to_string(),
             json!({"type":"cleanup","after_seq":bound.head_seq,"limit":64}),
-        );
+        )?;
         let raw = federation_delivery::request_typed(
             state.clone(),
             bound.authority_peer_id.unwrap(),
@@ -877,13 +875,17 @@ pub async fn cleanup_replica(state: Arc<AppState>, channel: &str) -> Result<bool
         .await
         .map_err(Error::from)?;
         let batch: authority::CatchupBatch = serde_json::from_str(&raw).map_err(pool_error)?;
-        {
+        let histories=crate::authority_history::admit_batch(&state,&bound,&request,&batch)?;
+        crate::device_proof_transfer::retain_historical_payload_proofs(state.clone(),bound.authority_peer_id.ok_or_else(||Error::Forbidden("authority peer is missing".into()))?,
+            &serde_json::to_value(&batch).map_err(pool_error)?,&histories).await?;
+        crate::federation_authority::with_transaction(&state,||{
             let mut conn = state.pool.get().map_err(pool_error)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             current_peer(&tx, &state, &bound)?;
             authority::apply_batch(&tx, &state, &request, &batch, "", "")?;
-            tx.commit()?;
-        }
+            crate::federation_authority::before_commit(&state)?;
+            tx.commit()?;Ok(())
+        }).map_err(Error::from)?;
         authority::notify_applied_records(state.clone(), &batch.records).await?;
         if batch.access_revoked {
             return Ok(false);

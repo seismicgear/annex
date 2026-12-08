@@ -41,11 +41,7 @@ const path = require("path");
 const isWindows = process.platform === "win32";
 
 const ROOT_DIR = execSync("git rev-parse --show-toplevel", { encoding: "utf-8" }).trim();
-const ZK_DIR = path.join(ROOT_DIR, "zk");
 const CLIENT_DIR = path.join(ROOT_DIR, "client");
-const ZK_KEYS_DIR = path.join(ZK_DIR, "keys");
-const ZK_BUILD_DIR = path.join(ZK_DIR, "build");
-const CLIENT_PUBLIC_ZK = path.join(CLIENT_DIR, "public", "zk");
 
 const ASSETS_DIR = path.join(ROOT_DIR, "assets");
 const PIPER_DIR = path.join(ASSETS_DIR, "piper");
@@ -170,186 +166,13 @@ if (IS_PRODUCTION) {
   }
 }
 
-// ── Step 1: ZK artifacts — verify (production) or generate-on-demand (dev) ──
-
-if (IS_PRODUCTION) {
-  if (process.env.SKIP_ZK === "1") {
-    fatal("SKIP_ZK=1 is forbidden in production builds; refusing to skip ZK verification.");
-  }
-  // Verify EVERY enabled circuit's pinned artifacts, not just membership.
-  // The shipped client generates v2 proofs by default and the server accepts
-  // v2 + the capability circuits, so a release that only gated membership could
-  // bundle unverified (random/dev) v2/capability wasm/zkey/vkey — defeating the
-  // pinned-ceremony gate for the DEFAULT identity path (AUDIT / Codex P1).
-  // Hand-listing the manifests meant a sixth circuit could be added and gated
-  // by nothing. `--all` sweeps `zk/artifacts/*/manifest.json`, so a new
-  // circuit is covered the moment its manifest exists.
-  const REQUIRED_MANIFESTS = [
-    "artifacts/membership/manifest.json",
-    "artifacts/membership_v2/manifest.json",
-    "artifacts/channel_eligibility/manifest.json",
-    "artifacts/link_pseudonyms/manifest.json",
-    "artifacts/federation_attestation/manifest.json",
-  ];
-  for (const manifest of REQUIRED_MANIFESTS) {
-    if (!fs.existsSync(path.join(ZK_DIR, manifest))) {
-      fatal(
-        `${manifest} is missing. Production builds require a pinned manifest for every ` +
-          `enabled circuit (the default identity path is v2). Add it before releasing ` +
-          `— see docs/refactor/zk-merkle-production.md.`
-      );
-    }
-  }
-  log("Verifying pinned ZK artifacts against per-circuit manifests...");
-  run("node scripts/verify-artifacts.js --all", ZK_DIR);
-
-  // Hashes prove the files are the pinned ones; they do not prove a ceremony
-  // produced them. `zkey verify` walks r1cs → ptau → contributions → beacon.
-  log("Verifying the ceremony chain...");
-  run("node scripts/verify-ceremony.js", ZK_DIR);
-
-  // The verified artifacts live in `zk/artifacts/`; every consumer below —
-  // the client copy step, tauri.conf.json's bundle.resources, the server's
-  // vkey loader — reads `zk/keys/` and `zk/build/`. Install re-hashes each
-  // copy against the manifest, so what gets bundled is provably what was
-  // just verified rather than whatever happened to be in the dev directory.
-  log("Installing pinned artifacts into zk/keys and zk/build...");
-  run("node scripts/install-ceremony.js", ZK_DIR);
-
-  log("ZK artifacts verified.");
-} else if (process.env.SKIP_ZK === "1") {
-  log("Skipping ZK build (SKIP_ZK=1, dev profile)");
-} else {
-  log("Preparing pinned ZK artifacts for local development...");
-  run("node scripts/prepare-zk-dev.js", ROOT_DIR);
-}
-
-// ── Step 2: Copy ZK client artifacts to client/public/zk/ ──
-//
-// In production, missing files are a hard error (verify-artifacts.js above
-// already confirmed the source files exist and match the manifest). In dev,
-// we still warn-and-continue so iteration without ZK is possible.
-
-log("Copying ZK artifacts to client/public/zk/...");
-fs.mkdirSync(CLIENT_PUBLIC_ZK, { recursive: true });
-
-const clientArtifacts = [
-  {
-    label: "membership.wasm",
-    src: path.join(ZK_BUILD_DIR, "membership_js", "membership.wasm"),
-    dst: path.join(CLIENT_PUBLIC_ZK, "membership.wasm"),
-  },
-  {
-    label: "membership_final.zkey",
-    src: path.join(ZK_KEYS_DIR, "membership_final.zkey"),
-    dst: path.join(CLIENT_PUBLIC_ZK, "membership_final.zkey"),
-  },
-  // v2 (secret-derived nullifier) — the shipped client generates v2 proofs by
-  // default, so these must be served alongside v1.
-  {
-    label: "membership_v2.wasm",
-    src: path.join(ZK_BUILD_DIR, "membership_v2_js", "membership_v2.wasm"),
-    dst: path.join(CLIENT_PUBLIC_ZK, "membership_v2.wasm"),
-  },
-  {
-    label: "membership_v2_final.zkey",
-    src: path.join(ZK_KEYS_DIR, "membership_v2_final.zkey"),
-    dst: path.join(CLIENT_PUBLIC_ZK, "membership_v2_final.zkey"),
-  },
-  // Capability / linkage / federation circuits (AUDIT P4-ID-1). The client
-  // generates these proofs for role-gated channel access, opt-in pseudonym
-  // linkage, and federated attestation.
-  ...["channel_eligibility", "link_pseudonyms", "federation_attestation"].flatMap(
-    (name) => [
-      {
-        label: `${name}.wasm`,
-        src: path.join(ZK_BUILD_DIR, `${name}_js`, `${name}.wasm`),
-        dst: path.join(CLIENT_PUBLIC_ZK, `${name}.wasm`),
-      },
-      {
-        label: `${name}_final.zkey`,
-        src: path.join(ZK_KEYS_DIR, `${name}_final.zkey`),
-        dst: path.join(CLIENT_PUBLIC_ZK, `${name}_final.zkey`),
-      },
-    ]
-  ),
-];
-
-for (const a of clientArtifacts) {
-  if (!fs.existsSync(a.src)) {
-    if (IS_PRODUCTION) {
-      fatal(
-        `${a.label} not found at ${a.src} in production build. ` +
-          `verify-artifacts.js should have caught this; the manifest may be stale.`
-      );
-    } else {
-      log(`  WARNING (dev): ${a.label} not found — client proof generation will fail`);
-    }
-    continue;
-  }
-  fs.copyFileSync(a.src, a.dst);
-  log(`  Copied ${a.label}`);
-}
-
-// Belt-and-suspenders: the server-side verification key is shipped as a
-// Tauri `bundle.resources` entry (see crates/annex-desktop/tauri.conf.json).
-// If it's missing, Tauri's bundler will fail with a confusing "resource not
-// found" error AFTER the long Cargo build. Fail here instead — fast and clear.
-const SERVER_VKEY = path.join(ZK_KEYS_DIR, "membership_vkey.json");
-if (!fs.existsSync(SERVER_VKEY)) {
-  if (IS_PRODUCTION) {
-    fatal(
-      `${SERVER_VKEY} is missing. The desktop bundle requires it as a Tauri ` +
-        `resource so the embedded server can verify membership proofs.`
-    );
-  } else {
-    log(
-      `  WARNING (dev): ${SERVER_VKEY} is missing. Tauri bundling will fail; ` +
-        `desktop binary builds (cargo build) will fall back to the dummy vkey.`
-    );
-  }
-}
-
-// v2 server vkey — bundled as a Tauri resource (tauri.conf.json) and required
-// at startup because the default `enabled_zk_versions` now includes "v2".
-const SERVER_VKEY_V2 = path.join(ZK_KEYS_DIR, "membership_v2_vkey.json");
-if (!fs.existsSync(SERVER_VKEY_V2)) {
-  if (IS_PRODUCTION) {
-    fatal(
-      `${SERVER_VKEY_V2} is missing. The desktop bundle requires it as a Tauri ` +
-        `resource so the embedded server can verify v2 (secret-derived nullifier) proofs.`
-    );
-  } else {
-    log(
-      `  WARNING (dev): ${SERVER_VKEY_V2} is missing. Tauri bundling will fail ` +
-        `(membership_v2_vkey.json is a declared bundle resource).`
-    );
-  }
-}
-
-// Capability / linkage / federation server vkeys — bundled as Tauri resources
-// (tauri.conf.json) and required at startup under enforcement so the embedded
-// server can verify those proofs (else the endpoints 503).
-for (const name of [
-  "channel_eligibility",
-  "link_pseudonyms",
-  "federation_attestation",
-]) {
-  const vkey = path.join(ZK_KEYS_DIR, `${name}_vkey.json`);
-  if (!fs.existsSync(vkey)) {
-    if (IS_PRODUCTION) {
-      fatal(
-        `${vkey} is missing. The desktop bundle requires it as a Tauri resource ` +
-          `so the embedded server can verify ${name} proofs.`
-      );
-    } else {
-      log(
-        `  WARNING (dev): ${vkey} is missing. Tauri bundling will fail ` +
-          `(${name}_vkey.json is a declared bundle resource).`
-      );
-    }
-  }
-}
+// ── Steps 1–2: Source-built maintained proof provider ──
+// The actual npm client build below invokes verify-client-verifier.mjs, which
+// admits the independently approved source and compiles all four relations.
+// The resulting external provider/WASM is bundled by Vite. Native verification
+// uses the same compiled crate; no runtime verification-key file is installed.
+if (process.env.SKIP_ZK === "1") fatal("The current proof provider cannot be skipped.");
+log("The client prebuild will construct the admitted hiding STARK provider.");
 
 // ── Step 3: Setup Piper TTS (download binary + voice model if missing) ──
 

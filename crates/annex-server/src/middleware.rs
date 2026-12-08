@@ -1,4 +1,3 @@
-use annex_identity::zk::{parse_fr_from_hex, parse_proof, verify_proof};
 use annex_identity::{get_platform_identity, PlatformIdentity};
 use axum::{
     body::Body,
@@ -837,7 +836,7 @@ pub async fn rate_limit_middleware(req: Request<Body>, next: Next) -> Result<Res
 /// JSON payload for a ZK membership proof submitted via the `x-annex-zk-proof` header.
 #[derive(Debug, Deserialize)]
 pub struct ZkProofPayload {
-    /// The Groth16 proof JSON (snarkjs format).
+    /// Current strict proof envelope, used only in the bounded assertion body.
     pub proof: serde_json::Value,
     /// Merkle root hex used for the proof.
     pub root_hex: String,
@@ -901,176 +900,9 @@ pub fn verify_zk_membership_header(
     headers: &axum::http::HeaderMap,
     expected_commitment_hex: Option<&str>,
 ) -> Result<(), MembershipProofError> {
-    if !state.enforce_zk_proofs {
-        return Ok(());
-    }
-
-    // When ZK enforcement is enabled, every identity MUST have a registered
-    // commitment. Legacy identities without commitments cannot bypass proof
-    // verification — they must re-register through the ZK identity flow.
-    if expected_commitment_hex.is_none() {
-        tracing::warn!("ZK enforcement enabled but identity has no registered commitment");
-        return Err(MembershipProofError::Rejected);
-    }
-
-    let header_val = headers
-        .get("x-annex-zk-proof")
-        .ok_or(MembershipProofError::Rejected)?;
-
-    let header_str = header_val
-        .to_str()
-        .map_err(|_| MembershipProofError::Rejected)?;
-
-    // Decode base64 to JSON
-    use base64::Engine;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(header_str)
-        .map_err(|_| MembershipProofError::Rejected)?;
-
-    let payload: ZkProofPayload =
-        serde_json::from_slice(&decoded).map_err(|_| MembershipProofError::Rejected)?;
-
-    // Bind proof to authenticated identity: reject if the proof's commitment
-    // does not match the pseudonym's registered commitment.
-    if let Some(expected) = expected_commitment_hex {
-        if payload.commitment_hex != expected {
-            tracing::warn!("ZK proof commitment does not match authenticated identity");
-            return Err(MembershipProofError::Rejected);
-        }
-    }
-
-    // Resolve protocol version + matching vkey.
-    let protocol_version = payload.protocol_version.as_deref().unwrap_or("v1");
-    let (vkey_for_proof, expected_signals_len) = match protocol_version {
-        "v1" => (state.membership_vkey.clone(), 2usize),
-        "v2" => {
-            let v2_key = state.membership_vkey_v2.clone().ok_or_else(|| {
-                tracing::warn!(
-                    "v2 ZK proof header rejected: membership v2 not enabled on this server"
-                );
-                MembershipProofError::Rejected
-            })?;
-            // Five since the challenge binding landed:
-            // [root, commitment, nullifier, topicHash, challenge].
-            //
-            // The challenge is NOT re-checked here, and that is deliberate.
-            // This header is a cached membership assertion presented on every
-            // protected request; requiring a fresh, single-use challenge would
-            // mean a server round trip and a Groth16 proof per request. The
-            // liveness credential on this path is the session token, which the
-            // auth middleware has already verified against the identity's
-            // revocation epoch. What the challenge closes is the path that
-            // MINTS that token — `verify_membership` — where a replayable body
-            // was the whole credential.
-            (v2_key, 5usize)
-        }
-        other => {
-            tracing::warn!("ZK proof header has unsupported protocolVersion '{other}'");
-            return Err(MembershipProofError::Rejected);
-        }
-    };
-
-    // Parse the proof
-    let proof_json =
-        serde_json::to_string(&payload.proof).map_err(|_| MembershipProofError::Rejected)?;
-    let proof = parse_proof(&proof_json).map_err(|_| MembershipProofError::Rejected)?;
-
-    // Build public-inputs vector (version-matched).
-    let root_fr =
-        parse_fr_from_hex(&payload.root_hex).map_err(|_| MembershipProofError::Rejected)?;
-    let commitment_fr =
-        parse_fr_from_hex(&payload.commitment_hex).map_err(|_| MembershipProofError::Rejected)?;
-
-    let public_inputs = if protocol_version == "v2" {
-        let raw_public_signals = payload.public_signals.as_ref().ok_or_else(|| {
-            tracing::warn!("v2 ZK proof header missing publicSignals");
-            MembershipProofError::Rejected
-        })?;
-        if raw_public_signals.len() != expected_signals_len {
-            tracing::warn!(
-                "v2 ZK proof header publicSignals length is {} (expected {expected_signals_len})",
-                raw_public_signals.len()
-            );
-            return Err(MembershipProofError::Rejected);
-        }
-        let signals_json = serde_json::to_string(raw_public_signals)
-            .map_err(|_| MembershipProofError::Rejected)?;
-        let signals = annex_identity::zk::parse_public_signals(&signals_json)
-            .map_err(|_| MembershipProofError::Rejected)?;
-
-        // Cross-check publicSignals[0] / [1] match the request's claimed
-        // root + commitment.
-        if signals[0] != root_fr || signals[1] != commitment_fr {
-            tracing::warn!("v2 ZK proof publicSignals[0..2] do not match claimed root+commitment");
-            return Err(MembershipProofError::Rejected);
-        }
-
-        // Topic-binding: require `topic` and check
-        // `publicSignals[3] == topic_hash_for_v2(topic)`. Without this the
-        // proof is bound to whatever topicHash the prover put in
-        // `publicSignals[3]`, so a malicious client could replay a proof
-        // produced for topic A as a "proof of membership" for topic B.
-        let topic = payload.topic.as_deref().ok_or_else(|| {
-            tracing::warn!("v2 ZK proof header missing required `topic` field");
-            MembershipProofError::Rejected
-        })?;
-        let expected_topic_hash = annex_identity::zk::topic_hash_for_v2(topic)
-            .map_err(|_| MembershipProofError::Rejected)?;
-        if signals[3] != expected_topic_hash {
-            tracing::warn!(
-                "v2 ZK proof publicSignals[3] (topicHash) does not match canonical hash of topic"
-            );
-            return Err(MembershipProofError::Rejected);
-        }
-
-        signals
-    } else {
-        vec![root_fr, commitment_fr]
-    };
-
-    // Verify the proof against the version-matched vkey.
-    let valid = verify_proof(&vkey_for_proof, &proof, &public_inputs)
-        .map_err(|_| MembershipProofError::Rejected)?;
-
-    if !valid {
-        return Err(MembershipProofError::Rejected);
-    }
-
-    // Verify the merkle root is acceptable.
-    //
-    // The previous strict-equality check (`current_root == payload.root_hex`)
-    // rejected every proof not built against the LATEST root. Because the
-    // root rotates on each registration, that race-conditioned any
-    // in-flight prover: a client whose Groth16 proof was generated against
-    // root_N would be rejected the moment a different client registered and
-    // produced root_N+1.
-    //
-    // `is_root_acceptable` consults `vrp_root_epochs` so the active root
-    // PLUS recently-retired roots inside the grace window
-    // (`ROOT_EPOCH_GRACE_SECONDS`, default 5 minutes) both verify. The
-    // grace window covers proof-generation latency on slow devices without
-    // ever accepting a root that has been fully retired beyond
-    // `accepted_until`.
-    let conn = state
-        .pool
-        .get()
-        .map_err(|_| MembershipProofError::Internal)?;
-    let acceptable = annex_identity::merkle::is_root_acceptable(&conn, &payload.root_hex)
-        .map_err(|_| MembershipProofError::Internal)?;
-    if !acceptable {
-        tracing::warn!("ZK proof root is not currently acceptable");
-        let retired: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM vrp_root_epochs WHERE root_hex=?1
-             AND active_until IS NOT NULL AND (accepted_until IS NULL OR accepted_until < datetime('now')))",
-            [payload.root_hex.to_ascii_lowercase()], |row| row.get(0),
-        ).map_err(|_| MembershipProofError::Internal)?;
-        if retired {
-            return Err(MembershipProofError::RootRetired);
-        }
-        return Err(MembershipProofError::Rejected);
-    }
-
-    Ok(())
+    if !state.enforce_zk_proofs { return Ok(()); }
+    let commitment = expected_commitment_hex.ok_or(MembershipProofError::Rejected)?;
+    crate::proof_assertions::check_reference(state, headers, commitment)
 }
 
 #[cfg(test)]

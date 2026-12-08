@@ -1,0 +1,21 @@
+[package]
+name = "annex-browser-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.108"
+sframe = { version = "=2.1.0", default-features = false, features = ["rust-crypto"] }
+srtp = { package = "rtc-srtp", version = "=0.20.0-beta.2", path = "../../third_party/rtc/rtc-srtp", default-features = false }
+rtp = { package = "rtc-rtp", version = "=0.20.0-beta.2", path = "../../third_party/rtc/rtc-rtp" }
+shared = { package = "rtc-shared", version = "=0.20.0-beta.2", path = "../../third_party/rtc/rtc-shared", default-features = false, features = ["marshal"] }
+bytes = "1.11.1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zeroize = "=1.8.2"
+

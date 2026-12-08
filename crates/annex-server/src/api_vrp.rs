@@ -27,14 +27,12 @@ pub struct AgentHandshakeRequest {
     pub pseudonym_id: String,
     /// The VRP handshake payload (anchor + contract).
     pub handshake: VrpFederationHandshake,
-    /// The agent's Ed25519 signing public key (64-char hex). When present and
-    /// valid, the server stores it on the agent registration and thereafter
-    /// requires every RTX bundle this agent publishes to carry a valid author
-    /// signature over its content (AUDIT P4-FED-1). Optional for backward
-    /// compatibility; agents that omit it keep the legacy structural-only
-    /// signature check.
+    /// Retained solely to reject the retired classical registration explicitly.
     #[serde(rename = "signingPubkey", default)]
     pub signing_pubkey: Option<String>,
+    /// Exact dual author possession and current device enrollment.
+    #[serde(rename = "authorEnrollment", default)]
+    pub author_enrollment: Option<annex_rtx::author::AuthorRegistration>,
 }
 
 /// The existing report fields remain at the top level for older clients.
@@ -45,6 +43,8 @@ pub struct AgentHandshakeResponse {
     pub report: VrpValidationReport,
     #[serde(rename = "handshakeRef")]
     pub handshake_ref: Option<String>,
+    #[serde(rename = "authorEnrollment", skip_serializing_if = "Option::is_none")]
+    pub author_enrollment: Option<annex_rtx::author::AuthorEnrollment>,
 }
 
 pub(crate) fn accepted_handshake_ref(server_id: i64, handshake_id: i64) -> String {
@@ -107,27 +107,24 @@ pub async fn agent_handshake_handler(
     let presented_token =
         verified_token_from_authorization_header(&headers, &state.ws_token_secret)?;
 
-    // Validate the optional agent signing pubkey up-front: it must be a
-    // well-formed 32-byte Ed25519 public key (64-char hex) before we persist
-    // it, so a malformed key can never end up gating RTX author verification.
-    let validated_signing_pubkey: Option<String> = match payload.signing_pubkey.as_deref() {
-        None => None,
-        Some(hex_str) => {
-            let bytes = hex::decode(hex_str.trim())
-                .map_err(|_| ApiError::BadRequest("signingPubkey is not valid hex".to_string()))?;
-            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                ApiError::BadRequest("signingPubkey must be 32 bytes (64 hex chars)".to_string())
-            })?;
-            ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| {
-                ApiError::BadRequest("signingPubkey is not a valid Ed25519 public key".to_string())
-            })?;
-            Some(hex::encode(arr))
+    if payload.signing_pubkey.is_some() {
+        return Err(ApiError::Unauthorized("Classical author registration requires explicit legacy recovery".into()));
+    }
+    if let Some(author) = &payload.author_enrollment {
+        author.validate().map_err(|_| ApiError::Unauthorized("Current dual author enrollment is required".into()))?;
+        if author.subject != payload.pseudonym_id || presented_token.is_none() {
+            return Err(ApiError::Unauthorized("Author enrollment requires its current authenticated subject".into()));
         }
-    };
+    }
+    let validated_signing_pubkey: Option<String> = None;
 
     let pseudonym_id_for_disconnect = payload.pseudonym_id.clone();
     let state_for_disconnect = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let callback_state = state.clone();
+    let result = crate::federation_application::spawn_blocking(state, move || {
+      let state = callback_state;
+      crate::federation_authority::with_transaction(&state, || {
+       (|| -> Result<AgentHandshakeResponse, ApiError> {
         // 1. Get DB connection
         let mut conn = state
             .pool
@@ -319,18 +316,19 @@ pub async fn agent_handshake_handler(
         // This is what makes reputation actually affect the outcome.
         let report = apply_reputation_gate(report, reputation_score, &transfer_config);
 
-        // 8. Record the FINAL (gated) outcome to the handshake log.
-        record_vrp_outcome(
-            &tx,
-            state.server_id,
-            &payload.pseudonym_id,
-            "AI_AGENT",
-            &report,
-        )
-        .map_err(|e| ApiError::InternalServerError(format!("failed to log vrp outcome: {e}")))?;
-        let handshake_id = tx.last_insert_rowid();
+        let prepared_id = match (&payload.author_enrollment, &presented_token) {
+            (Some(author), Some(token)) => crate::rtx_authority::prepared_handshake_id(&tx, &state, author, token.epoch, &report)
+                .map_err(|_| ApiError::Unauthorized("Prepared author custody no longer matches its accepted decision".into()))?,
+            _ => None,
+        };
+        let handshake_id = if let Some(id) = prepared_id { id } else {
+            record_vrp_outcome(&tx, state.server_id, &payload.pseudonym_id, "AI_AGENT", &report)
+                .map_err(|e| ApiError::InternalServerError(format!("failed to log vrp outcome: {e}")))?;
+            tx.last_insert_rowid()
+        };
         let accepted = matches!(report.alignment_status, VrpAlignmentStatus::Aligned | VrpAlignmentStatus::Partial);
-        let handshake_ref = accepted.then(|| accepted_handshake_ref(state.server_id, handshake_id));
+        let mut handshake_ref = accepted.then(|| accepted_handshake_ref(state.server_id, handshake_id));
+        let mut author_enrollment = None;
 
         // 10. Upsert Agent Registration
         if report.alignment_status == VrpAlignmentStatus::Aligned
@@ -416,6 +414,19 @@ pub async fn agent_handshake_handler(
                 ApiError::InternalServerError(format!("failed to upsert registration: {e}"))
             })?;
 
+            if let Some(author) = &payload.author_enrollment {
+                let token = presented_token.as_ref().ok_or_else(|| ApiError::Unauthorized("Current author session is required".into()))?;
+                let enrolled = crate::rtx_authority::activate_registration(&tx, &state, &payload.pseudonym_id,
+                    &payload.handshake, handshake_id, author, token.epoch)
+                    .map_err(|_| ApiError::Unauthorized("Current author possession or custody was not admitted".into()))?;
+                handshake_ref = Some(enrolled.accepted_handshake_ref.clone());
+                author_enrollment = Some(enrolled);
+            } else {
+                crate::rtx_authority::retire_pseudonym(&tx, &state, &payload.pseudonym_id)
+                    .map_err(|_| ApiError::Unauthorized("Prior author retirement did not commit".into()))?;
+            }
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
             tx.commit().map_err(|e| {
                 ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
             })?;
@@ -471,6 +482,8 @@ pub async fn agent_handshake_handler(
             // Conflict verdict survives a reconnect. Without this the row said
             // `active = 0` while the agent's existing token still verified.
             if updated > 0 {
+                crate::rtx_authority::retire_pseudonym(&tx, &state, &payload.pseudonym_id)
+                    .map_err(|_| ApiError::Unauthorized("Author retirement did not commit".into()))?;
                 match annex_identity::platform::bump_token_epoch(
                     &tx,
                     state.server_id,
@@ -488,6 +501,8 @@ pub async fn agent_handshake_handler(
                 }
             }
 
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
             tx.commit().map_err(|e| {
                 ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
             })?;
@@ -507,12 +522,19 @@ pub async fn agent_handshake_handler(
                 );
             }
         } else {
+            crate::federation_authority::before_commit(&state)
+                .map_err(|_| ApiError::Unauthorized("Authority changed before handshake commit".into()))?;
             tx.commit().map_err(|e| {
                 ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
             })?;
         }
 
-        Ok(AgentHandshakeResponse { report, handshake_ref })
+        Ok(AgentHandshakeResponse { report, handshake_ref, author_enrollment })
+       })().map_err(anyhow::Error::from)
+      }).map_err(|error| match error.downcast::<ApiError>() {
+          Ok(error) => error,
+          Err(_) => ApiError::Unauthorized("Current author and issuer authority is required".into()),
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -527,4 +549,23 @@ pub async fn agent_handshake_handler(
     }
 
     Ok(Json(result))
+}
+
+/// Current public author scope for the authenticated agent. This response never
+/// selects the caller's root and contains no signing or encryption secret.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorContextQuery {pub nonce:String}
+pub async fn agent_authority_handler(
+    Extension(state): Extension<Arc<AppState>>,
+    Extension(crate::middleware::IdentityContext(identity)): Extension<crate::middleware::IdentityContext>,
+    axum::extract::Query(query):axum::extract::Query<AuthorContextQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let value = tokio::task::spawn_blocking(move || {
+        crate::federation_authority::with_transaction(&state, || {
+            crate::federation_application::with_effect_database(&state, |conn|
+                crate::rtx_authority::registration_context(conn, &state, &identity.pseudonym_id, identity.token_epoch, &query.nonce))
+        }).map_err(|_| ApiError::Unauthorized("Current authenticated author custody is required".into()))
+    }).await.map_err(|_| ApiError::InternalServerError("Author context task failed".into()))??;
+    Ok(Json(value))
 }

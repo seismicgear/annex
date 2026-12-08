@@ -248,10 +248,12 @@ export function DeviceLinkDialog({ onClose }: Props) {
               type="text"
               value={inputCode}
               onChange={(e) => setInputCode(e.target.value)}
-              placeholder="000000"
-              maxLength={6}
-              pattern="[0-9]*"
-              inputMode="numeric"
+              placeholder="Paste the 43-character pairing code"
+              maxLength={43}
+              pattern="[A-Za-z0-9_-]{43}"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               disabled={importing}
             />
           </label>
@@ -262,7 +264,7 @@ export function DeviceLinkDialog({ onClose }: Props) {
             <button
               className="primary-btn"
               onClick={handleImport}
-              disabled={importing || !inputPayload || inputCode.length !== 6}
+              disabled={importing || !inputPayload || !/^[A-Za-z0-9_-]{43}$/.test(inputCode)}
             >
               {importing ? 'Decrypting...' : 'Import Identity'}
             </button>

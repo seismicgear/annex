@@ -1,29 +1,31 @@
-/** Non-destructive upgrade of the original IndexedDB encryption store. */
+/** Worker-owned hybrid device custody; legacy stores remain separate and unchanged. */
 import { openDB, type IDBPDatabase } from 'idb';
-import { E2eError, generateDeviceSecret, publicKeyFromSecret } from './e2e';
+import { E2eError, generateDeviceSecret } from './e2e';
+import { generateMlDsaSigningKey, mlDsaPublicKey, xwingKeyPair, ML_DSA87_PUBLIC_BYTES, ML_DSA87_SECRET_BYTES } from './post-quantum';
 import { channelKeyId, deviceIdForPublicKey, requireSafeInteger } from './e2e-v2';
 import type { E2eKeyringV2, LocalEncryptionDevice, RetainedChannelKey } from './e2e-v2-protocol';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { certificateDigest, parseDeviceCertificate, type DeviceCertificate } from './device-certificate';
 import { toHex } from './e2e';
-import { checkManifestPin, type ManifestPin, type VerifiedManifest } from './e2e-manifest';
+import { assertManifestCurrent, requireManifestMigrationPin, checkManifestPin, type ManifestPin, type VerifiedManifest } from './e2e-manifest';
 
 const LEGACY_DEVICES = 'device_secrets';
 const LEGACY_CHANNELS = 'channel_keys';
-const DEVICES = 'device_keys_v2';
-const ACTIVE_DEVICES = 'active_devices_v2';
-const KEYS = 'channel_keyring_v2';
-const SIGNING = 'device_signing_keys_v1';
-const CERTIFICATES = 'device_certificates_v1';
+const DEVICES = 'device_keys_v3';
+const ACTIVE_DEVICES = 'active_devices_v3';
+const KEYS = 'channel_keyring_v3';
+const SIGNING = 'device_signing_keys_v3';
+const CERTIFICATES = 'device_certificates_v2';
 const SERVER_PINS = 'encryption_server_pins_v1';
 const MANIFEST_PINS = 'channel_manifest_pins_v1';
+const MANIFEST_MIGRATIONS = 'channel_manifest_migration_pins_v3';
 let database: Promise<IDBPDatabase> | null = null;
 
 function getDatabase(): Promise<IDBPDatabase> {
   if (!database) {
-    database = openDB('annex-e2e', 4, {
+    database = openDB('annex-e2e', 6, {
       upgrade(db) {
-        for (const store of [LEGACY_DEVICES, LEGACY_CHANNELS, DEVICES, ACTIVE_DEVICES, KEYS, SIGNING, CERTIFICATES, SERVER_PINS, MANIFEST_PINS]) {
+        for (const store of [LEGACY_DEVICES, LEGACY_CHANNELS, DEVICES, ACTIVE_DEVICES, KEYS, SIGNING, CERTIFICATES, SERVER_PINS, MANIFEST_PINS, MANIFEST_MIGRATIONS]) {
           if (!db.objectStoreNames.contains(store)) db.createObjectStore(store);
         }
       },
@@ -58,6 +60,7 @@ export async function retainChannelManifestPin(
   pseudonym: string, history: Map<number, VerifiedManifest>, final: VerifiedManifest, allowFirstTrust = false,
 ): Promise<void> {
   if (!final.head) throw new E2eError('An empty manifest cannot be trusted');
+  assertManifestCurrent(final, true);
   const db = await getDatabase();
   const tx = db.transaction(MANIFEST_PINS, 'readwrite');
   const key = [...scope(final.authorityIdentity, pseudonym), final.channelId];
@@ -65,7 +68,9 @@ export async function retainChannelManifestPin(
   try {
     if (!previous && !allowFirstTrust) throw new E2eError('Verify this channel before trusting its encryption');
     checkManifestPin(previous, history, final);
+    assertManifestCurrent(final, true);
     await tx.store.put(final.head, key);
+    assertManifestCurrent(final, true);
     await tx.done;
   } catch (error) {
     try { tx.abort(); } catch { /* A failed transaction may already have closed. */ }
@@ -74,6 +79,37 @@ export async function retainChannelManifestPin(
   }
 }
 
+
+/** Explicit owner-confirmed pin migration; the original pin remains archived. */
+export async function retainChannelManifestMigration(
+  pseudonym: string, history: Map<number, VerifiedManifest>, final: VerifiedManifest, expected: ManifestPin,
+): Promise<void> {
+  const migration = requireManifestMigrationPin(expected, final);
+  const db = await getDatabase();
+  const tx = db.transaction([MANIFEST_PINS, MANIFEST_MIGRATIONS], 'readwrite');
+  const key = [...scope(final.authorityIdentity, pseudonym), final.channelId];
+  const archiveKey = [...key, final.head!.genesisHash];
+  try {
+    const previous = await tx.objectStore(MANIFEST_PINS).get(key) as ManifestPin | undefined;
+    const archived = await tx.objectStore(MANIFEST_MIGRATIONS).get(archiveKey) as { previous: ManifestPin; recordsSha256: string } | undefined;
+    if (previous?.genesisHash === final.head!.genesisHash) {
+      if (!archived || JSON.stringify(archived.previous) !== JSON.stringify(expected)
+        || archived.recordsSha256 !== migration.legacy_records_sha256) throw new E2eError('The saved migration receipt differs');
+      checkManifestPin(previous, history, final);
+    } else {
+      if (JSON.stringify(previous) !== JSON.stringify(expected)) throw new E2eError('Another window changed the saved channel fingerprint');
+      if (archived) throw new E2eError('The migration archive already names another saved pin');
+      await tx.objectStore(MANIFEST_MIGRATIONS).add({ previous: expected, current: final.head,
+        recordsSha256: migration.legacy_records_sha256, approval: migration }, archiveKey);
+    }
+    assertManifestCurrent(final, true);
+    await tx.objectStore(MANIFEST_PINS).put(final.head, key);
+    assertManifestCurrent(final, true); await tx.done;
+  } catch (error) {
+    try { tx.abort(); } catch { /* already closed */ }
+    await tx.done.catch(() => {}); throw error;
+  }
+}
 function scope(serverIdentity: string, pseudonym: string): [string, string] {
   if (!/^annex-server:[0-9a-f]{64}$/.test(serverIdentity) || !pseudonym) throw new E2eError('Invalid encryption storage context');
   return [serverIdentity, pseudonym];
@@ -86,8 +122,11 @@ function secretBytes(value: unknown): Uint8Array {
 
 function deviceFromSecret(value: unknown): LocalEncryptionDevice {
   const secret = secretBytes(value);
-  const publicKey = publicKeyFromSecret(secret);
-  return { secret, publicKey, deviceId: deviceIdForPublicKey(publicKey) };
+  const pair = xwingKeyPair(secret);
+  try {
+    const publicKey = pair.publicKey.slice(1184);
+    return { secret, publicKey, mlKemPublicKey: pair.publicKey.slice(0, 1184), deviceId: deviceIdForPublicKey(publicKey) };
+  } finally { pair.secretKey.fill(0); }
 }
 
 function retainedKey(value: unknown): RetainedChannelKey {
@@ -111,7 +150,7 @@ export function indexedDbKeyringV2(): E2eKeyringV2 {
     async getOrCreateDevice(serverIdentity, pseudonym) {
       const identity = scope(serverIdentity, pseudonym);
       const db = await getDatabase();
-      const tx = db.transaction([DEVICES, ACTIVE_DEVICES, LEGACY_DEVICES], 'readwrite');
+      const tx = db.transaction([DEVICES, ACTIVE_DEVICES], 'readwrite');
       const activeId = await tx.objectStore(ACTIVE_DEVICES).get(identity) as string | undefined;
       if (activeId !== undefined) {
         const stored = await tx.objectStore(DEVICES).get([...identity, activeId]) as unknown;
@@ -124,28 +163,18 @@ export function indexedDbKeyringV2(): E2eKeyringV2 {
         await tx.done;
         return device;
       }
-      const legacySecret = await tx.objectStore(LEGACY_DEVICES).get(pseudonym) as unknown;
-      // A valid old device can be enrolled immutably; do not overwrite it or
-      // silently generate a replacement when old material is malformed.
-      const device = deviceFromSecret(legacySecret === undefined ? generateDeviceSecret() : legacySecret);
+      // A classical archived seed is never interpreted as a new XWing seed.
+      const generated = generateDeviceSecret();
+      const device = deviceFromSecret(generated);
+      generated.fill(0);
       await tx.objectStore(DEVICES).add(device.secret, [...identity, device.deviceId]);
       await tx.objectStore(ACTIVE_DEVICES).add(device.deviceId, identity);
       await tx.done;
       return device;
     },
-    async getLegacyDeviceSecrets(serverIdentity, pseudonym) {
-      const identity = scope(serverIdentity, pseudonym);
-      const db = await getDatabase();
-      const tx = db.transaction([DEVICES, LEGACY_DEVICES], 'readonly');
-      const legacy = await tx.objectStore(LEGACY_DEVICES).get(pseudonym) as unknown;
-      const stored = await tx.objectStore(DEVICES).getAll(IDBKeyRange.bound(identity, [...identity, []])) as unknown[];
-      await tx.done;
-      const secrets = new Map<string, Uint8Array>();
-      for (const value of legacy === undefined ? stored : [legacy, ...stored]) {
-        const device = deviceFromSecret(value);
-        secrets.set(device.deviceId, device.secret);
-      }
-      return [...secrets.values()];
+    getDeviceCertificate: getStoredDeviceCertificate,
+    async getLegacyDeviceSecrets() {
+      throw new E2eError('Legacy private material requires the explicit content migration worker');
     },
     async replaceDevice(serverIdentity, pseudonym, expectedDeviceId) {
       const identity = scope(serverIdentity, pseudonym);
@@ -162,12 +191,13 @@ export function indexedDbKeyringV2(): E2eKeyringV2 {
         await tx.done;
         throw new E2eError('Stored encryption device identity is inconsistent');
       }
-      const device = deviceFromSecret(generateDeviceSecret());
+      const generated = generateDeviceSecret();
+      const device = deviceFromSecret(generated); generated.fill(0);
       await tx.objectStore(DEVICES).add(device.secret, [...identity, device.deviceId]);
       const priorCertificate = await tx.objectStore(CERTIFICATES).get([...identity, activeId]) as unknown;
-      await tx.objectStore(SIGNING).add({ secret: generateDeviceSecret(),
-        previousCertificate: priorCertificate === undefined ? null : parseDeviceCertificate(priorCertificate),
-      }, [...identity, device.deviceId]);
+      const signing = newSigningMaterial(priorCertificate === undefined ? null : parseDeviceCertificate(priorCertificate));
+      await tx.objectStore(SIGNING).add(signing, [...identity, device.deviceId]);
+      signing.secret.fill(0); signing.mlDsaSecret.fill(0);
       await tx.objectStore(ACTIVE_DEVICES).put(device.deviceId, identity);
       await tx.done;
       return device;
@@ -196,17 +226,32 @@ export function indexedDbKeyringV2(): E2eKeyringV2 {
       await tx.store.put(key, [...namespace, key.keyId]);
       await tx.done;
     },
-    async getUnscopedLegacyKey(pseudonym, channelId) {
-      const db = await getDatabase();
-      const legacy = await db.get(LEGACY_CHANNELS, `${pseudonym}:${channelId}`) as { epoch: number; cek: unknown } | undefined;
-      if (legacy === undefined) return null;
-      requireSafeInteger(legacy.epoch, 1);
-      return { epoch: legacy.epoch, cek: secretBytes(legacy.cek) };
+    async getUnscopedLegacyKey() {
+      // This ordinary manager never adopts unscoped classical ciphertext.
+      // The explicit migration worker reads the retained legacy store itself.
+      return null;
     },
   };
 }
 
-export interface DeviceSigningMaterial { secret: Uint8Array; previousCertificate: DeviceCertificate | null }
+export interface DeviceSigningMaterial {
+  secret: Uint8Array;
+  mlDsaSecret: Uint8Array;
+  mlDsaPublic: Uint8Array;
+  previousCertificate: DeviceCertificate | null;
+}
+function newSigningMaterial(previousCertificate: DeviceCertificate | null): DeviceSigningMaterial {
+  const pair = generateMlDsaSigningKey();
+  return { secret: generateDeviceSecret(), mlDsaSecret: pair.secretKey, mlDsaPublic: pair.publicKey, previousCertificate };
+}
+function signingMaterial(stored: DeviceSigningMaterial): DeviceSigningMaterial {
+  if (!(stored.mlDsaSecret instanceof Uint8Array) || stored.mlDsaSecret.length !== ML_DSA87_SECRET_BYTES ||
+      !(stored.mlDsaPublic instanceof Uint8Array) || stored.mlDsaPublic.length !== ML_DSA87_PUBLIC_BYTES ||
+      toHex(mlDsaPublicKey(stored.mlDsaSecret)) !== toHex(stored.mlDsaPublic))
+    throw new E2eError('Stored dual signing key is inconsistent');
+  return { secret: secretBytes(stored.secret), mlDsaSecret: stored.mlDsaSecret.slice(), mlDsaPublic: stored.mlDsaPublic.slice(),
+    previousCertificate: stored.previousCertificate === null ? null : parseDeviceCertificate(stored.previousCertificate) };
+}
 
 /** Trust on first use is durable; a restart cannot silently accept a substituted server. */
 export async function pinEncryptionServer(baseUrl: string, serverIdentity: string): Promise<void> {
@@ -230,13 +275,12 @@ export async function getDeviceSigningMaterial(serverIdentity: string, pseudonym
   if (device.deviceId !== deviceId) { await tx.done; throw new E2eError('Unknown local encryption device'); }
   const stored = await tx.objectStore(SIGNING).get(key) as DeviceSigningMaterial | undefined;
   if (stored === undefined) {
-    const material = { secret: generateDeviceSecret(), previousCertificate: null };
+    const material = newSigningMaterial(null);
     await tx.objectStore(SIGNING).add(material, key);
     await tx.done;
     return material;
   }
-  const result = { secret: secretBytes(stored.secret),
-    previousCertificate: stored.previousCertificate === null ? null : parseDeviceCertificate(stored.previousCertificate) };
+  const result = signingMaterial(stored);
   await tx.done;
   return result;
 }
@@ -260,8 +304,10 @@ export async function retainDeviceCertificate(certificate: DeviceCertificate): P
   const tx = db.transaction([CERTIFICATES, SIGNING, DEVICES], 'readwrite');
   const device = deviceFromSecret(await tx.objectStore(DEVICES).get(key));
   const signing = await tx.objectStore(SIGNING).get(key) as DeviceSigningMaterial | undefined;
-  if (device.deviceId !== cert.device_id || toHex(device.publicKey) !== cert.x25519_pub_hex || !signing
-    || toHex(ed25519.getPublicKey(secretBytes(signing.secret))) !== cert.ed25519_pub_hex) {
+  if (device.deviceId !== cert.device_id || toHex(device.publicKey) !== cert.x25519_pub_hex ||
+    toHex(device.mlKemPublicKey) !== cert.ml_kem768_pub_hex || !signing ||
+    toHex(ed25519.getPublicKey(signing.secret)) !== cert.ed25519_pub_hex ||
+    toHex(mlDsaPublicKey(signing.mlDsaSecret)) !== cert.ml_dsa87_pub_hex) {
     await tx.done;
     throw new E2eError('Certificate does not match the retained device secrets');
   }
@@ -269,7 +315,7 @@ export async function retainDeviceCertificate(certificate: DeviceCertificate): P
   if (previous !== undefined) {
     const existing = parseDeviceCertificate(previous);
     await tx.done;
-    if (existing.device_id !== cert.device_id || existing.ed25519_pub_hex !== cert.ed25519_pub_hex) {
+    if (certificateDigest(existing) !== certificateDigest(cert)) {
       throw new E2eError('An immutable device certificate cannot be replaced');
     }
     return existing;

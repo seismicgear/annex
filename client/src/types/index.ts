@@ -62,6 +62,7 @@ export interface VerifyMembershipResponse {
   ok: boolean;
   pseudonymId: string;
   sessionToken: string;
+  assertionRef: string;
 }
 
 /** Capability flags from server. */
@@ -371,13 +372,13 @@ export interface SavedServer {
 
 /** Payload encoded in QR code for device-to-device identity transfer. */
 export interface DeviceLinkPayload {
-  /** Protocol version. */
-  v: 1;
+  /** Current transfer requires a full-entropy pairing secret. */
+  v: 2;
   /** Encrypted identity bundle (base64). */
   data: string;
   /** Initialization vector for AES-GCM (base64). */
   iv: string;
-  /** Salt used to derive AES key from pairing code (base64). */
+  /** HKDF salt for the independent 256-bit pairing secret (base64). */
   salt: string;
 }
 

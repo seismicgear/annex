@@ -97,6 +97,26 @@ pub fn provenance_contract(provenance: &BundleProvenance) -> Result<NegotiatedRt
     Ok(current)
 }
 
+/// Owner content limits count the original serialized semantic payload, before
+/// authorized reasoning removal. Authentication has an independent wire bound.
+pub fn bundle_content_size(bundle:&ReflectionSummaryBundle)->Result<u64,String> {
+    let mut content=bundle.clone(); content.signature.clear();
+    Ok(serde_json::to_vec(&content).map_err(|e|e.to_string())?.len() as u64)
+}
+pub fn bundle_wire_size(bundle:&ReflectionSummaryBundle)->Result<u64,String> {
+    crate::author::AuthorEnvelope::decode(&bundle.signature).map_err(str::to_string)?;
+    let content=bundle_content_size(bundle)?;
+    let wire=serde_json::to_vec(bundle).map_err(|e|e.to_string())?.len() as u64;
+    // The existing signature string is JSON encoded once more in the bundle.
+    // Every character has at most six bytes of JSON string escaping.
+    let overhead=(crate::author::MAX_AUTHOR_ENVELOPE_BYTES as u64).checked_mul(6)
+        .ok_or("author wire bound overflow")?;
+    if wire>content.checked_add(overhead).ok_or("RTX wire bound overflow")? {
+        return Err("authenticated RTX wire exceeds its separate bound".into());
+    }
+    Ok(wire)
+}
+
 /// Applies the size limit before any scope stripping. A large private reasoning
 /// chain cannot be hidden behind a smaller delivered summary to evade admission.
 pub fn check_bundle_contract(
@@ -108,7 +128,8 @@ pub fn check_bundle_contract(
     if !contract.allows_domains(&bundle.domain_tags) {
         return Err("RTX domains exceed the negotiated allowlist".into());
     }
-    let bytes = serde_json::to_vec(bundle).map_err(|e| e.to_string())?.len() as u64;
+    bundle_wire_size(bundle)?;
+    let bytes = bundle_content_size(bundle)?;
     if bytes > contract.max_exchange_size {
         return Err(format!(
             "RTX bundle is {bytes} bytes; negotiated maximum is {}",

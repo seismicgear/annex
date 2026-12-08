@@ -58,6 +58,8 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
 
     // 3. Process Agents in Background (wrapped in a transaction for atomicity)
     let agents_to_disconnect = tokio::task::spawn_blocking(move || -> Result<Vec<String>, ApiError> {
+      crate::federation_authority::with_transaction(&state_clone, || {
+       (|| -> Result<Vec<String>, ApiError> {
         let mut conn = state_clone
             .pool
             .get()
@@ -208,6 +210,8 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
             // revoking afterwards would leave a window in which the row says
             // inactive and the token still works.
             if !active {
+                crate::rtx_authority::retire_pseudonym(&tx, &state_clone, &pseudonym)
+                    .map_err(|_| ApiError::Unauthorized("Author retirement did not commit".into()))?;
                 match annex_identity::platform::bump_token_epoch(
                     &tx,
                     state_clone.server_id,
@@ -264,11 +268,18 @@ pub async fn recalculate_agent_alignments(state: Arc<AppState>) -> Result<(), Ap
             }
         }
 
+        crate::federation_authority::before_commit(&state_clone)
+            .map_err(|_| ApiError::Unauthorized("Authority changed before policy commit".into()))?;
         tx.commit().map_err(|e| {
             ApiError::InternalServerError(format!("failed to commit transaction: {e}"))
         })?;
 
         Ok(agents_to_disconnect)
+       })().map_err(anyhow::Error::from)
+      }).map_err(|error| match error.downcast::<ApiError>() {
+          Ok(error) => error,
+          Err(_) => ApiError::Unauthorized("Current authority is required for policy changes".into()),
+      })
     })
     .await
     .map_err(|e| ApiError::InternalServerError(format!("task join error: {e}")))??;
@@ -533,171 +544,91 @@ pub async fn recalculate_federation_agreements(state: Arc<AppState>) -> Result<(
     Ok(())
 }
 
-/// Builds the signed body for `POST /api/federation/handshake`.
-///
-/// Deliberately serializes the same struct the receiver deserializes rather
-/// than a `json!` literal that re-lists its fields. The literal that used to
-/// live here omitted `signature` entirely — a required, non-`Option` field
-/// with no `serde(default)` — so the peer's `Json<HandshakeRequest>`
-/// extractor rejected every re-handshake with a 422 before the handler ran.
-/// Nothing surfaced that: the POST is a detached `tokio::spawn`, the
-/// non-success arm only warns, and no caller sees a result. Peers kept
-/// serving whatever alignment they had recorded at first contact, and every
-/// policy change after that was invisible to them.
-///
-/// Building it from the struct also means a field added to
-/// `HandshakeRequest` or to `VrpFederationHandshake` is a compile error here
-/// instead of a field silently missing on the wire.
+/// The exact existing handshake payload is signed only by current native custody.
 pub fn handshake_payload(
-    public_url: &str,
+    state: &AppState,
     handshake: &VrpFederationHandshake,
-    signing_key: &ed25519_dalek::SigningKey,
-) -> Result<serde_json::Value, serde_json::Error> {
-    use ed25519_dalek::Signer;
-
-    // The receiver verifies over `{base_url}\n{handshake_json}` — see
-    // `federation_service::handle_handshake`. The two have to agree
-    // byte-for-byte, so the signing input is built the same way.
-    let handshake_json = serde_json::to_string(handshake)?;
-    let signing_payload = format!("{public_url}\n{handshake_json}");
-    let signature = hex::encode(signing_key.sign(signing_payload.as_bytes()).to_bytes());
-
-    // `handshake` is `#[serde(flatten)]` on the request struct, so its fields
-    // sit alongside `base_url` and `signature` rather than nested.
-    let mut body = serde_json::to_value(handshake)?;
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert(
-            "base_url".into(),
-            serde_json::Value::String(public_url.to_string()),
-        );
-        obj.insert("signature".into(), serde_json::Value::String(signature));
-    }
+) -> Result<serde_json::Value, String> {
+    let public_url = state.get_public_url();
+    let handshake_json = serde_json::to_string(handshake).map_err(|e| e.to_string())?;
+    let signature = crate::federation_authority::sign(
+        state, "annex-federation", format!("{public_url}\n{handshake_json}").as_bytes(),
+    ).map_err(|_| "current native issuer refused the handshake".to_string())?;
+    let mut body = serde_json::to_value(handshake).map_err(|e| e.to_string())?;
+    let object = body.as_object_mut().ok_or("invalid handshake object")?;
+    object.insert("base_url".into(), serde_json::Value::String(public_url));
+    object.insert("signature".into(), serde_json::Value::String(signature));
     Ok(body)
 }
 
-/// Notifies federation peers of a policy change by initiating outbound re-handshakes.
-///
-/// For each affected peer, constructs a new VRP handshake from the current server
-/// policy and POSTs it to the peer's `/api/federation/handshake` endpoint.
-/// Failures are logged but do not propagate -- this is a best-effort notification.
-pub async fn notify_federation_peers_of_policy_change(
-    state: Arc<AppState>,
-    peers: Vec<(String, i64)>,
-) {
-    // Build the local handshake from the current policy
-    let (local_handshake, public_url) = {
-        let policy = match state.policy.read() {
-            Ok(p) => p.clone(),
-            Err(_) => {
-                tracing::error!("policy lock poisoned during peer re-handshake notification");
-                return;
-            }
-        };
+fn current_handshake(policy: &annex_types::ServerPolicy) -> Result<VrpFederationHandshake, String> {
+    if !policy.federation_enabled { return Err("federation is disabled by current policy".into()); }
+    let local_anchor = ServerPolicyRoot::from_policy(policy).to_anchor_snapshot().map_err(|e| e.to_string())?;
+    let mut offered_capabilities = vec!["FEDERATION".to_string(), "TEXT".to_string(), "VRP".to_string()];
+    if policy.voice_enabled { offered_capabilities.insert(0, "VOICE".to_string()); }
+    Ok(VrpFederationHandshake {
+        anchor_snapshot: local_anchor,
+        capability_contract: VrpCapabilitySharingContract {
+            required_capabilities: policy.agent_required_capabilities.clone(), offered_capabilities,
+            redacted_topics: vec![], ..VrpCapabilitySharingContract::from_policy(policy)
+        },
+        scorer: Some(annex_vrp::scorer::active_fingerprint()),
+    })
+}
 
-        let local_root = ServerPolicyRoot::from_policy(&policy);
-        let local_anchor = match local_root.to_anchor_snapshot() {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::error!("failed to create anchor snapshot for re-handshake: {}", e);
-                return;
-            }
-        };
-
-        let mut offered_capabilities = Vec::new();
-        if policy.voice_enabled {
-            offered_capabilities.push("VOICE".to_string());
+struct HandshakePolicyFence { state: Arc<AppState>, expected: Vec<u8>, public_url: String }
+impl annex_federation::host_authority::HostAuthorityFence for HandshakePolicyFence {
+    fn with_current(&self, effect: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        let policy = self.state.policy.read().map_err(|_| "policy lock poisoned")?;
+        let actual = serde_json::to_vec(&current_handshake(&policy)?).map_err(|e| e.to_string())?;
+        if actual != self.expected || self.state.get_public_url() != self.public_url {
+            return Err("handshake policy or public origin changed before transport effect".into());
         }
-        if policy.federation_enabled {
-            offered_capabilities.push("FEDERATION".to_string());
-        }
-        offered_capabilities.push("TEXT".to_string());
-        offered_capabilities.push("VRP".to_string());
+        effect()
+    }
+}
 
-        let local_contract = VrpCapabilitySharingContract {
-            required_capabilities: policy.agent_required_capabilities.clone(),
-            offered_capabilities,
-            redacted_topics: vec![],
-            ..VrpCapabilitySharingContract::from_policy(&policy)
-        };
+pub async fn send_federation_handshake(
+    state: Arc<AppState>, peer_id: i64,
+) -> Result<annex_vrp::VrpValidationReport, String> {
+    send_handshake(state, peer_id, None).await
+}
 
-        // Outbound: tell the peer what we are scoring with, so it can see
-        // whether its verdict about us is reproducible by us.
-        let handshake = VrpFederationHandshake {
-            anchor_snapshot: local_anchor,
-            capability_contract: local_contract,
-            scorer: Some(annex_vrp::scorer::active_fingerprint()),
-        };
+pub async fn send_federation_handshake_guarded(
+    state: Arc<AppState>, peer_id: i64, extra: annex_federation::host_authority::EffectGate,
+) -> Result<annex_vrp::VrpValidationReport, String> {
+    send_handshake(state, peer_id, Some(extra)).await
+}
 
-        (handshake, state.get_public_url())
+async fn send_handshake(
+    state: Arc<AppState>, peer_id: i64, extra: Option<annex_federation::host_authority::EffectGate>,
+) -> Result<annex_vrp::VrpValidationReport, String> {
+    use annex_federation::host_authority::EffectGate;
+    let handshake = {
+        let policy = state.policy.read().map_err(|_| "policy lock poisoned")?;
+        current_handshake(&policy)?
     };
+    let expected = serde_json::to_vec(&handshake).map_err(|e| e.to_string())?;
+    let public_url = state.get_public_url();
+    let not_after = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "invalid authority clock")?.as_secs().checked_add(120).ok_or("invalid authority deadline")?;
+    let gate = EffectGate::from_fence(Arc::new(HandshakePolicyFence { state: state.clone(), expected, public_url }), not_after);
+    let gate = if let Some(extra) = extra { gate.and(extra) } else { gate };
+    let body = handshake_payload(&state, &handshake)?.to_string();
+    let response = crate::services::federation_delivery::request_typed_guarded(
+        state, peer_id, "/api/federation/handshake", &body, gate,
+    ).await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&response).map_err(|_| "invalid authenticated handshake response".into())
+}
 
-    let client = match crate::api_federation::federation_http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(
-                "failed to build federation HTTP client for re-handshake: {}",
-                e
-            );
-            return;
-        }
-    };
-
-    for (base_url, remote_instance_id) in peers {
-        // SSRF defence-in-depth: skip peers whose base_url resolves to a
-        // private/loopback/link-local host. The `peers` Vec is built from
-        // operator-controlled `instances` rows, but a misconfigured row
-        // (e.g. `http://localhost:9090` from a forgotten dev fixture) would
-        // turn this background re-handshake task into a continuous probe of
-        // internal services on every policy change. Mirrors the guards in
-        // `federation_service::relay_message`, `attest_membership`, and
-        // `rtx_service::relay_rtx_bundles`.
-        if crate::api_link_preview::is_url_private_or_reserved(&base_url) {
-            tracing::warn!(
-                peer = %base_url,
-                remote_instance_id = remote_instance_id,
-                "skipping policy re-handshake: peer base_url resolves to a private or reserved host"
-            );
-            continue;
-        }
-
-        let url = format!("{base_url}/api/federation/handshake");
-        let payload = match handshake_payload(&public_url, &local_handshake, &state.signing_key) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!(
-                    peer = %base_url,
-                    error = %e,
-                    "failed to build signed re-handshake payload"
-                );
-                continue;
-            }
-        };
-
-        let client_clone = client.clone();
+/// Each notification reacquires current policy and native custody immediately
+/// before dispatch. A queued policy update cannot send a stale signed grant.
+pub async fn notify_federation_peers_of_policy_change(state: Arc<AppState>, peers: Vec<(String, i64)>) {
+    for (_, peer_id) in peers {
+        let state = state.clone();
         tokio::spawn(async move {
-            match client_clone.post(&url).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    tracing::info!(
-                        peer = %base_url,
-                        remote_instance_id = remote_instance_id,
-                        "policy re-handshake succeeded"
-                    );
-                }
-                Ok(resp) => {
-                    tracing::warn!(
-                        peer = %base_url,
-                        remote_instance_id = remote_instance_id,
-                        status = %resp.status(),
-                        "policy re-handshake received non-success response"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        peer = %base_url,
-                        remote_instance_id = remote_instance_id,
-                        "failed to send policy re-handshake: {}", e
-                    );
-                }
+            if send_federation_handshake(state, peer_id).await.is_err() {
+                tracing::warn!(peer_id, "current federation handshake was not acknowledged");
             }
         });
     }

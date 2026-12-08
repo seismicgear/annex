@@ -109,6 +109,7 @@ async fn voice_config_status(Extension(state): Extension<Arc<AppState>>) -> Json
 /// Builds the application router with all routes.
 pub fn app(state: AppState) -> Router {
     let protected_routes = Router::new()
+        .route("/api/vrp/agent-authority", get(crate::api_vrp::agent_authority_handler))
         .route(
             "/api/federation/authority-peers",
             get(crate::services::authority_directory::http_peers),
@@ -316,7 +317,10 @@ pub fn app(state: AppState) -> Router {
             delete(api_invite::delete_invite_handler),
         )
         // ── End-to-end encrypted channels (content-blind key distribution) ──
-        .route("/api/keys/me", put(api_e2e::put_my_key_handler))
+        .route("/api/keys/me", put(api_e2e::put_my_key_handler)
+            .layer(DefaultBodyLimit::max(annex_identity::zk::MAX_PROOF_WIRE_BYTES + 128 * 1024)))
+        .route("/api/zk/assertion", post(crate::proof_assertions::renew_handler)
+            .layer(DefaultBodyLimit::max(crate::proof_assertions::MAX_ASSERTION_BODY_BYTES)))
         .route(
             "/api/keys/certificate-context",
             get(api_e2e::get_certificate_context_handler),
@@ -332,6 +336,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/channels/{channelId}/key-manifest",
             get(api_e2e::get_channel_manifest_handler).post(api_e2e::post_channel_manifest_handler),
+        )
+        .route(
+            "/api/channels/{channelId}/key-manifest/migrate",
+            post(api_e2e::migrate_channel_manifest_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/api/channels/{channelId}/member-keys",
@@ -464,7 +472,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route(
             "/api/zk/verify-membership",
-            post(api::verify_membership_handler),
+            post(api::verify_membership_handler)
+                .layer(DefaultBodyLimit::max(annex_identity::zk::MAX_PROOF_WIRE_BYTES + 64 * 1024)),
         )
         // Capability / linkage / federation ZK circuits (AUDIT P4-ID-1).
         .route(
@@ -499,7 +508,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route(
             "/api/federation/handshake",
-            post(api_federation::federation_handshake_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/handshake"))),
         )
         .route(
             "/api/federation/vrp-root",
@@ -507,7 +517,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route(
             "/api/federation/attest-membership",
-            post(api_federation::attest_membership_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/attest-membership"))),
         )
         .route(
             "/api/federation/channels",
@@ -515,55 +526,73 @@ pub fn app(state: AppState) -> Router {
         )
         .route(
             "/api/federation/channels/{channelId}/join",
-            post(api_federation::join_federated_channel_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/channels/{channelId}/join"))),
         )
         .route(
             "/api/federation/messages",
-            post(api_federation::receive_federated_message_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/messages"))),
         )
         .route(
             "/api/federation/channel-authority/operations",
-            post(crate::services::channel_authority::http_operation).layer(DefaultBodyLimit::max(
-                annex_federation::transport::MAX_APPLICATION_REQUEST_BYTES,
+            post(crate::federation_application::http_receive).layer(DefaultBodyLimit::max(
+                crate::federation_application::wire_request_limit("/api/federation/channel-authority/operations"),
             )),
         )
         .route(
             "/api/federation/channel-authority/directory",
-            post(crate::services::authority_directory::http_receive),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/channel-authority/directory"))),
         )
         .route(
             "/api/federation/human-membership",
-            post(crate::services::human_federation::http_attest),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/human-membership"))),
         )
         .route(
             "/api/federation/channel-authority/catch-up",
-            post(crate::services::channel_authority::http_catchup),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/channel-authority/catch-up"))),
         )
         .route(
             "/api/federation/channel-authority/read-permit",
-            post(crate::services::channel_authority::http_read_permit),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/channel-authority/read-permit"))),
         )
         .route(
             "/api/federation/catch-up",
-            post(api_federation::catchup_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/catch-up"))),
         )
         .route(
             "/api/federation/redactions",
-            post(api_federation::receive_federated_redaction_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/redactions"))),
         )
         .route(
             "/api/federation/edits",
-            post(api_federation::receive_federated_edit_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/edits"))),
         )
         .route(
             "/api/federation/rtx",
-            post(api_federation::receive_federated_rtx_handler),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/rtx"))),
         )
         .route(
             "/api/federation/attachments/chunk",
-            post(crate::api_federated_uploads::chunk_handler)
-                .layer(DefaultBodyLimit::max(64 * 1024)),
+            post(crate::federation_application::http_receive)
+                .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/attachments/chunk"))),
         )
+        .route("/api/keys/authority/{server_identity}", get(api_e2e::get_device_authority_handler))
+        .route("/api/keys/proofs/{digest}", get(api_e2e::get_device_proof_handler))
+        .route("/api/federation/root", post(crate::federation_application::http_receive)
+            .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/root"))))
+        .route("/api/federation/device-proofs/chunk", post(crate::federation_application::http_receive)
+            .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/device-proofs/chunk"))))
+        .route("/api/federation/author-head", post(crate::federation_application::http_receive)
+            .layer(DefaultBodyLimit::max(crate::federation_application::wire_request_limit("/api/federation/author-head"))))
         .route("/api/public/events", get(api_observe::get_events_handler))
         .route(
             "/api/public/events/chain",
