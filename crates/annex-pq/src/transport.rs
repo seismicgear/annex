@@ -1,5 +1,5 @@
 //! Maintained hybrid TLS on the socket that carries the application bytes.
-use std::{future::Future, io, pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
+use std::{future::Future, io, pin::Pin, sync::Arc, task::{Context, Poll}, time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::TcpStream};
 use tokio_rustls::{client::TlsStream, TlsConnector};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName};
@@ -117,6 +117,93 @@ impl AsyncWrite for HybridTlsStream {
 }
 pub type HybridWebSocket = tokio_tungstenite::WebSocketStream<HybridTlsStream>;
 
+/// An admitted, credential-free WSS endpoint and its exact retained TLS socket.
+/// This value has no public constructor, clone, or serialized representation.
+pub struct AdmittedWss {
+    stream: HybridTlsStream,
+    endpoint: url::Url,
+    deadline: Instant,
+}
+fn wss_target(value: &str) -> Result<url::Url> {
+    if value.len() > 8192 { return Err(Error::new("wss_url_bound")); }
+    let target = url::Url::parse(value).map_err(|_| Error::new("wss_url"))?;
+    if target.scheme() != "wss" || !target.username().is_empty() || target.password().is_some()
+        || target.fragment().is_some() { return Err(Error::new("wss_route")); }
+    Ok(target)
+}
+impl AdmittedWss {
+    pub fn endpoint(&self) -> &str { self.endpoint.as_str() }
+    /// The credential-bearing upgrade consumes this exact socket once.
+    /// The product caller separately admits its closed query/header grammar.
+    pub async fn upgrade(self, value: &str)
+        -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
+    {
+        self.upgrade_with_config(value, None).await
+    }
+    pub async fn upgrade_bounded(self, value: &str, maximum_bytes: usize)
+        -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
+    {
+        if maximum_bytes == 0 || maximum_bytes > 4 * 1024 * 1024 { return Err(Error::new("wss_message_bound")); }
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(16 * 1024).write_buffer_size(0)
+            .max_write_buffer_size(maximum_bytes * 2 + 64 * 1024)
+            .max_message_size(Some(maximum_bytes)).max_frame_size(Some(maximum_bytes));
+        self.upgrade_with_config(value, Some(config)).await
+    }
+    async fn upgrade_with_config(self, value: &str, config: Option<tokio_tungstenite::tungstenite::protocol::WebSocketConfig>)
+        -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
+    {
+        let target = wss_target(value)?;
+        if target.host_str() != self.endpoint.host_str()
+            || target.port_or_known_default() != self.endpoint.port_or_known_default()
+            || target.path() != self.endpoint.path()
+        { return Err(Error::new("wss_admitted_route_changed")); }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err(Error::new("wss_deadline")); }
+        under_guard(self.stream.guard.as_deref(), || admit(self.stream.inner.get_ref().1, b"http/1.1"))
+            .map_err(|_| Error::new("tls_authority"))?.map_err(|_| Error::new("tls_admission"))?;
+        tokio::time::timeout(remaining, tokio_tungstenite::client_async_with_config(value, self.stream, config))
+            .await.map_err(|_| Error::new("wss_deadline"))?.map_err(|_| Error::new("wss_upgrade"))
+    }
+}
+pub async fn admit_wss_guarded(endpoint: &str, guard: Arc<dyn TransportEffectGuard>) -> Result<AdmittedWss> {
+    admit_wss_with_guard(endpoint, Some(guard)).await
+}
+async fn admit_wss_with_guard(endpoint: &str, guard: Option<Arc<dyn TransportEffectGuard>>) -> Result<AdmittedWss> {
+    let target = wss_target(endpoint)?;
+    if target.query().is_some() { return Err(Error::new("wss_admission_requires_credential_free_endpoint")); }
+    let host = target.host_str().ok_or_else(|| Error::new("wss_host"))?.trim_matches(['[', ']']).to_owned();
+    let port = target.port_or_known_default().ok_or_else(|| Error::new("wss_port"))?;
+    let name = ServerName::try_from(host.clone()).map_err(|_| Error::new("tls_hostname"))?;
+    let configuration = hybrid_client_config()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let stream = guarded(guard.as_deref(), TcpStream::connect((host.as_str(), port))).await
+            .map_err(|_| Error::new("wss_connect"))?;
+        stream.set_nodelay(true).map_err(|_| Error::new("wss_socket"))?;
+        let stream = guarded(guard.as_deref(), TlsConnector::from(configuration).connect(name, stream)).await
+            .map_err(|_| Error::new("tls_handshake"))?;
+        under_guard(guard.as_deref(), || admit(stream.get_ref().1, b"http/1.1"))
+            .map_err(|_| Error::new("tls_authority"))?.map_err(|_| Error::new("tls_admission"))?;
+        Ok(AdmittedWss {
+            stream: HybridTlsStream { inner: stream, guard, retired: false, expected_alpn: b"http/1.1" },
+            endpoint: target, deadline,
+        })
+    }).await.map_err(|_| Error::new("wss_deadline"))?
+}
+/// Credential-free HTTPS TLS admission for a fixed, independently selected API.
+/// The returned stream retains the same effect guard for every HTTP poll.
+pub async fn connect_https_guarded(endpoint: &str, guard: Arc<dyn TransportEffectGuard>) -> Result<HybridTlsStream> {
+    if endpoint.len() > 8192 { return Err(Error::new("https_url_bound")); }
+    let mut target = url::Url::parse(endpoint).map_err(|_| Error::new("https_url"))?;
+    if target.scheme() != "https" || !target.username().is_empty() || target.password().is_some()
+        || target.query().is_some() || target.fragment().is_some()
+    { return Err(Error::new("https_route")); }
+    // Both HTTPS and WSS use the same admitted HTTP/1.1 TLS connection. No HTTP
+    // header or WebSocket upgrade has been written by this admission function.
+    target.set_scheme("wss").map_err(|_| Error::new("https_route"))?;
+    Ok(admit_wss_with_guard(target.as_str(), Some(guard)).await?.stream)
+}
 pub async fn connect_wss(url: &str) -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)> {
     connect_wss_with_guard(url, None).await
 }
@@ -128,28 +215,10 @@ pub async fn connect_wss_guarded(url: &str, guard: Arc<dyn TransportEffectGuard>
 async fn connect_wss_with_guard(url: &str, guard: Option<Arc<dyn TransportEffectGuard>>)
     -> Result<(HybridWebSocket, tokio_tungstenite::tungstenite::handshake::client::Response)>
 {
-    if url.len() > 8192 { return Err(Error::new("wss_url_bound")); }
-    let target = url::Url::parse(url).map_err(|_| Error::new("wss_url"))?;
-    if target.scheme() != "wss" || !target.username().is_empty() || target.password().is_some()
-        || target.fragment().is_some() { return Err(Error::new("wss_route")); }
-    let host = target.host_str().ok_or_else(|| Error::new("wss_host"))?.trim_matches(['[', ']']).to_owned();
-    let port = target.port_or_known_default().ok_or_else(|| Error::new("wss_port"))?;
-    let name = ServerName::try_from(host.clone()).map_err(|_| Error::new("tls_hostname"))?;
-    let configuration = hybrid_client_config()?;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let stream = guarded(guard.as_deref(), TcpStream::connect((host.as_str(), port))).await
-            .map_err(|_| Error::new("wss_connect"))?;
-        stream.set_nodelay(true).map_err(|_| Error::new("wss_socket"))?;
-        let stream = guarded(guard.as_deref(), TlsConnector::from(configuration).connect(name, stream)).await
-            .map_err(|_| Error::new("tls_handshake"))?;
-        under_guard(guard.as_deref(), || admit(stream.get_ref().1, b"http/1.1"))
-            .map_err(|_| Error::new("tls_authority"))?.map_err(|_| Error::new("tls_admission"))?;
-        let stream = HybridTlsStream { inner: stream, guard, retired: false, expected_alpn: b"http/1.1" };
-        // HTTP Upgrade headers are produced only after this same stream passed admission.
-        tokio_tungstenite::client_async(url, stream).await.map_err(|_| Error::new("wss_upgrade"))
-    }).await.map_err(|_| Error::new("wss_deadline"))?
+    let mut endpoint = wss_target(url)?;
+    endpoint.set_query(None);
+    admit_wss_with_guard(endpoint.as_str(), guard).await?.upgrade(url).await
 }
-
 
 /// Establish the actual TURNS/TCP connection before any TURN credential is used.
 /// Its caller supplies the current ICE allocation/agent generation effect gate.

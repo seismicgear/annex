@@ -229,6 +229,24 @@ impl ReleaseAuthority {
         config_file.check()?;
         Ok(Arc::new(Self { config_file,config,store,snapshot }))
     }
+    /// Admit only the already accepted release of this running native program.
+    /// This read-only path cannot install a candidate or advance the release floor.
+    pub fn admit_running_native(self: &Arc<Self>, platform: &str, artifact_name: &str,
+        native_name: &str) -> Result<InstalledNativeRelease> {
+        let body = self.with_current(|| {
+            let envelope = self.snapshot.store.accepted.as_ref().ok_or(REFUSED)?;
+            verify_release(&self.config, &self.snapshot, envelope, false)?;
+            Ok(envelope.body.clone())
+        })?;
+        let record = body.native_files.iter().find(|value| value.platform == platform
+            && value.artifact_name == artifact_name && value.name == native_name).ok_or(REFUSED)?;
+        if !["annex-server", "annex-desktop"].contains(&native_name) { return Err(REFUSED); }
+        let executable = HeldFile::open(&std::env::current_exe()?, MAX_ARTIFACT_BYTES, false)?;
+        if executable.len() != record.bytes || hex(&executable.sha256()?) != record.sha256 { return Err(REFUSED); }
+        let admitted = InstalledNativeRelease { authority: self.clone(), body, executable };
+        admitted.with_current(|| Ok(()))?;
+        Ok(admitted)
+    }
     /// The authenticated XPC client passes a protected public configuration descriptor,
     /// never a root from the downloaded release or a caller-selected installer path.
     pub fn from_descriptor(mut descriptor: File, expected_root_sha256: &str) -> Result<Arc<Self>> {
@@ -271,6 +289,22 @@ impl ReleaseAuthority {
             Self::open(&self.config.configuration_file,&self.config.root.root_sha256)?
         };
         Ok(AdmittedRelease { authority,envelope,artifact })
+    }
+}
+/// Retains the native executable identity and its independently accepted release.
+pub struct InstalledNativeRelease { authority: Arc<ReleaseAuthority>, body: ReleaseBody, executable: HeldFile }
+impl InstalledNativeRelease {
+    pub fn body(&self) -> &ReleaseBody { &self.body }
+    pub fn with_current<T>(&self, effect: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.authority.with_current(|| {
+            let accepted = self.authority.snapshot.store.accepted.as_ref().ok_or(REFUSED)?;
+            if accepted.body.sha256()? != self.body.sha256()? { return Err(REFUSED); }
+            time_bounds(self.body.not_before, self.body.expires_at, false)?;
+            self.executable.check()?;
+            let result = effect();
+            self.executable.check()?;
+            result
+        })
     }
 }
 #[derive(Clone)]

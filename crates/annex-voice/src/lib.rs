@@ -7,6 +7,10 @@ pub mod error;
 pub mod media_state;
 pub mod native_frame;
 pub mod native_carrier;
+pub mod native_voice;
+mod native_voice_authority;
+mod native_voice_codec;
+mod native_voice_wire;
 #[path = "native_service.rs"]
 pub mod service;
 mod speech_dsp;

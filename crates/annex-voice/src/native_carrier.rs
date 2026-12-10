@@ -8,13 +8,13 @@ use bytes::Bytes;
 use futures_util::future::poll_fn;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, future::Future, io, sync::{Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering}}, task::Poll, time::{Duration, Instant}};
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}}, task::Poll, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 use untrusted_webrtc_carrier as webrtc;
 use webrtc::{api::{APIBuilder, setting_engine::SettingEngine}, data_channel::{RTCDataChannel,
     data_channel_state::RTCDataChannelState}, ice_transport::{ice_candidate::RTCIceCandidateInit,
     ice_server::RTCIceServer}, peer_connection::{RTCPeerConnection, configuration::RTCConfiguration,
-    peer_connection_state::RTCPeerConnectionState, sdp::session_description::RTCSessionDescription}};
+    peer_connection_state::RTCPeerConnectionState, offer_answer_options::RTCOfferOptions, sdp::session_description::RTCSessionDescription}};
 
 const MAX_RECORD: usize = 18_432;
 const IDLE: Duration = Duration::from_secs(20);
@@ -100,12 +100,17 @@ pub enum CarrierEvent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CarrierPacket { pub data:String, pub revision:Option<u64> }
-fn packet_kind(bytes:&[u8],sender:bool)->Result<Option<usize>,VoiceError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarrierRole { Offerer, Answerer }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordRole { Client, Server }
+fn packet_kind(bytes:&[u8],sender:bool,role:RecordRole)->Result<Option<usize>,VoiceError> {
     if bytes.is_empty()||bytes.len()>MAX_RECORD{return Err(refused());}
     if bytes[0]&0xc0==0x80 {
         if bytes.len()<28{return Err(refused());}
         let ssrc=u32::from_be_bytes(bytes[8..12].try_into().map_err(|_|refused())?);
-        let sources=if sender{native_frame::CLIENT_SSRC}else{native_frame::SERVER_SSRC};
+        let client=matches!(role,RecordRole::Client)==sender;
+        let sources=if client{native_frame::CLIENT_SSRC}else{native_frame::SERVER_SSRC};
         return sources.iter().position(|v|*v==ssrc).map(Some).ok_or_else(refused);
     }
     if bytes.len()<13||!(20..=63).contains(&bytes[0])||bytes[1]!=0xfe||![0xfd,0xff].contains(&bytes[2]){return Err(refused());}
@@ -115,10 +120,18 @@ pub struct NativeCarrier {
     pc:Arc<RTCPeerConnection>, life:Arc<Life>, runtime:tokio::runtime::Handle,
     channel:Mutex<Option<Arc<RTCDataChannel>>>, events:mpsc::Sender<CarrierEvent>,
     incoming:AsyncMutex<mpsc::Receiver<CarrierEvent>>, writes:AsyncMutex<()>, signaling:Semaphore,
-    answered:AtomicBool, _relay:native_ice::relay_authority::RelayAuthorityScope,
+    carrier_role:CarrierRole, record_role:RecordRole, negotiation:AtomicU8,
+    shutdown:Mutex<Option<tokio::task::JoinHandle<()>>>, watchdog:Mutex<Option<tokio::task::JoinHandle<()>>>,
+    shutdown_started:AtomicBool, closing:AsyncMutex<()>,
+    _relay:native_ice::relay_authority::RelayAuthorityScope,
 }
 impl NativeCarrier {
     pub async fn open(servers:Vec<IceServer>,authority:Arc<dyn CarrierAuthority>)->Result<Arc<Self>,VoiceError>{
+        Self::open_with_roles(servers,authority,CarrierRole::Answerer,RecordRole::Client).await
+    }
+    pub async fn open_with_roles(
+        servers:Vec<IceServer>,authority:Arc<dyn CarrierAuthority>,carrier_role:CarrierRole,record_role:RecordRole,
+    )->Result<Arc<Self>,VoiceError>{
         if servers.len()>16||servers.iter().any(|s|s.urls.is_empty()||s.urls.len()>8||s.username.len()>1024||s.credential.len()>1024
             ||s.urls.iter().any(|u|u.len()>4096||u.chars().any(char::is_control))){return Err(refused());}
         let life=Arc::new(Life::new(authority));
@@ -137,16 +150,18 @@ impl NativeCarrier {
         }
         let (events,incoming)=mpsc::channel(256);
         let this=Arc::new(Self{pc,life,runtime:tokio::runtime::Handle::current(),channel:Mutex::new(None),events,incoming:AsyncMutex::new(incoming),
-            writes:AsyncMutex::new(()),signaling:Semaphore::new(1),answered:AtomicBool::new(false),_relay:relay});
+            writes:AsyncMutex::new(()),signaling:Semaphore::new(1),carrier_role,record_role,negotiation:AtomicU8::new(0),shutdown:Mutex::new(None),watchdog:Mutex::new(None),
+            shutdown_started:AtomicBool::new(false),closing:AsyncMutex::new(()),_relay:relay});
         this.callbacks();
         let weak=Arc::downgrade(&this);
-        this.runtime.spawn(async move {
+        let watchdog=this.runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(value)=weak.upgrade()else{break};
                 if value.life.with_current(&mut||{}).is_err(){value.stop();break;}
             }
         });
+        *this.watchdog.lock().map_err(|_|refused())?=Some(watchdog);
         Ok(this)
     }
     fn emit(&self,event:CarrierEvent) {
@@ -172,25 +187,37 @@ impl NativeCarrier {
         let weak=Arc::downgrade(self);self.pc.on_data_channel(Box::new(move|channel|{
             let weak=weak.clone();Box::pin(async move{
                 let Some(value)=weak.upgrade()else{let _=channel.close().await;return;};
-                if channel.label()!=native_frame::LABEL||!channel.ordered()||channel.max_retransmits()!=0||channel.max_packet_lifetime()!=0{
-                    value.stop();return;
+                if value.carrier_role!=CarrierRole::Answerer||value.bind_channel(channel.clone()).is_err(){
+                    value.stop();let _=channel.close().await;
                 }
-                let accepted=value.channel.lock().map(|mut slot|{if slot.is_some(){false}else{*slot=Some(channel.clone());true}}).unwrap_or(false);
-                if !accepted{value.stop();return;}
-                let weak=Arc::downgrade(&value);channel.on_open(Box::new(move||{let weak=weak.clone();Box::pin(async move{
-                    if let Some(value)=weak.upgrade(){value.emit(CarrierEvent::Open);}
-                })}));
-                let weak=Arc::downgrade(&value);channel.on_close(Box::new(move||{let weak=weak.clone();Box::pin(async move{
-                    if let Some(value)=weak.upgrade(){value.stop();}
-                })}));
-                let weak=Arc::downgrade(&value);channel.on_message(Box::new(move|message|{let weak=weak.clone();Box::pin(async move{
-                    if let Some(value)=weak.upgrade(){
-                        if message.is_string||packet_kind(&message.data,false).is_err(){value.stop();return;}
-                        value.emit(CarrierEvent::Record{data:STANDARD.encode(&message.data)});
-                    }
-                })}));
             })
         }));
+    }
+    fn bind_channel(self:&Arc<Self>,channel:Arc<RTCDataChannel>)->Result<(),VoiceError>{
+        if channel.label()!=native_frame::LABEL||!channel.ordered()||channel.negotiated()
+            ||!channel.protocol().is_empty()||channel.max_retransmits()!=0||channel.max_packet_lifetime()!=0{
+            return Err(refused());
+        }
+        let mut accepted=false;
+        self.life.with_current(&mut||{
+            if let Ok(mut slot)=self.channel.lock(){
+                if slot.is_none(){*slot=Some(channel.clone());accepted=true;}
+            }
+        }).map_err(|_|refused())?;
+        if !accepted{return Err(refused());}
+        let weak=Arc::downgrade(self);channel.on_open(Box::new(move||{let weak=weak.clone();Box::pin(async move{
+            if let Some(value)=weak.upgrade(){value.emit(CarrierEvent::Open);}
+        })}));
+        let weak=Arc::downgrade(self);channel.on_close(Box::new(move||{let weak=weak.clone();Box::pin(async move{
+            if let Some(value)=weak.upgrade(){value.stop();}
+        })}));
+        let weak=Arc::downgrade(self);channel.on_message(Box::new(move|message|{let weak=weak.clone();Box::pin(async move{
+            if let Some(value)=weak.upgrade(){
+                if message.is_string||packet_kind(&message.data,false,value.record_role).is_err(){value.stop();return;}
+                value.emit(CarrierEvent::Record{data:STANDARD.encode(&message.data)});
+            }
+        })}));
+        Ok(())
     }
     async fn operation<T>(&self,future:impl Future<Output=webrtc::error::Result<T>>)->Result<T,VoiceError>{
         tokio::pin!(future);
@@ -202,14 +229,64 @@ impl NativeCarrier {
         });
         tokio::time::timeout(Duration::from_secs(10),run).await.map_err(|_|refused())?
     }
-    pub async fn answer(&self,sdp:String)->Result<String,VoiceError>{
-        if sdp.len()>256*1024||!sdp.starts_with("v=0\r\n")||self.answered.swap(true,Ordering::AcqRel){return Err(refused());}
+    pub async fn offer(self:&Arc<Self>)->Result<String,VoiceError>{
         let _permit=self.signaling.try_acquire().map_err(|_|refused())?;
-        self.life.touch().map_err(|_|refused())?;
-        self.operation(self.pc.set_remote_description(RTCSessionDescription::offer(sdp).map_err(|_|refused())?)).await?;
-        let answer=self.operation(self.pc.create_answer(None)).await?;
-        self.operation(self.pc.set_local_description(answer.clone())).await?;
-        Ok(answer.sdp)
+        if self.carrier_role!=CarrierRole::Offerer||self.negotiation.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){
+            return Err(refused());
+        }
+        let result=async{
+            self.life.touch().map_err(|_|refused())?;
+            let channel=self.operation(self.pc.create_data_channel(native_frame::LABEL,None)).await?;
+            self.bind_channel(channel)?;
+            let offer=self.operation(self.pc.create_offer(None)).await?;
+            self.operation(self.pc.set_local_description(offer.clone())).await?;
+            if offer.sdp.len()>256*1024||!offer.sdp.starts_with("v=0\r\n"){return Err(refused());}
+            self.life.with_current(&mut||{}).map_err(|_|refused())?;
+            Ok(offer.sdp)
+        }.await;
+        if result.is_err(){self.stop();}result
+    }
+    /// Re-negotiate this same ordered carrier with fresh native ICE credentials.
+    /// The protected record session and its current authority are unchanged.
+    pub async fn restart_offer(&self)->Result<String,VoiceError>{
+        let _permit=self.signaling.try_acquire().map_err(|_|refused())?;
+        if self.carrier_role!=CarrierRole::Offerer
+            ||self.negotiation.compare_exchange(2,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return Err(refused());}
+        let result=async{
+            self.life.touch().map_err(|_|refused())?;
+            let offer=self.operation(self.pc.create_offer(Some(RTCOfferOptions{ice_restart:true,..Default::default()}))).await?;
+            self.operation(self.pc.set_local_description(offer.clone())).await?;
+            if offer.sdp.len()>256*1024||!offer.sdp.starts_with("v=0\r\n"){return Err(refused());}
+            self.life.with_current(&mut||{}).map_err(|_|refused())?;Ok(offer.sdp)
+        }.await;
+        if result.is_err(){self.stop();}result
+    }
+    pub async fn answer(&self,sdp:String)->Result<String,VoiceError>{
+        let _permit=self.signaling.try_acquire().map_err(|_|refused())?;
+        if self.carrier_role!=CarrierRole::Answerer||sdp.len()>256*1024||!sdp.starts_with("v=0\r\n")
+            ||!matches!(self.negotiation.load(Ordering::Acquire),0|2){return Err(refused());}
+        self.negotiation.store(2,Ordering::Release);
+        let result=async{
+            self.life.touch().map_err(|_|refused())?;
+            self.operation(self.pc.set_remote_description(RTCSessionDescription::offer(sdp).map_err(|_|refused())?)).await?;
+            let answer=self.operation(self.pc.create_answer(None)).await?;
+            self.operation(self.pc.set_local_description(answer.clone())).await?;
+            if answer.sdp.len()>256*1024||!answer.sdp.starts_with("v=0\r\n"){return Err(refused());}
+            self.life.with_current(&mut||{}).map_err(|_|refused())?;
+            Ok(answer.sdp)
+        }.await;
+        if result.is_err(){self.stop();}result
+    }
+    pub async fn set_remote_answer(&self,sdp:String)->Result<(),VoiceError>{
+        let _permit=self.signaling.try_acquire().map_err(|_|refused())?;
+        if self.carrier_role!=CarrierRole::Offerer||sdp.len()>256*1024||!sdp.starts_with("v=0\r\n")
+            ||self.negotiation.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_err(){return Err(refused());}
+        let result=async{
+            self.life.touch().map_err(|_|refused())?;
+            self.operation(self.pc.set_remote_description(RTCSessionDescription::answer(sdp).map_err(|_|refused())?)).await?;
+            self.life.with_current(&mut||{}).map_err(|_|refused())
+        }.await;
+        if result.is_err(){self.stop();}result
     }
     pub async fn candidate(&self,candidate:RTCIceCandidateInit)->Result<(),VoiceError>{
         if candidate.candidate.len()>8192||candidate.sdp_mid.as_ref().is_some_and(|s|s.len()>256)
@@ -222,7 +299,7 @@ impl NativeCarrier {
         if packet.data.len()>MAX_RECORD.div_ceil(3)*4{return Err(refused());}
         let bytes=STANDARD.decode(&packet.data).map_err(|_|refused())?;
         if STANDARD.encode(&bytes)!=packet.data{return Err(refused());}
-        let kind=packet_kind(&bytes,true)?;
+        let kind=packet_kind(&bytes,true,self.record_role)?;
         let _writer=self.writes.try_lock().map_err(|_|refused())?;
         let channel=self.channel.lock().map_err(|_|refused())?.clone().ok_or_else(refused)?;
         if channel.ready_state()!=RTCDataChannelState::Open{return Err(refused());}
@@ -257,8 +334,28 @@ impl NativeCarrier {
         self.life.with_current(&mut||{}).map_err(|_|refused())?;Ok(values)
     }
     pub fn stop(&self){
-        if self.life.stopped.load(Ordering::Acquire){return;}self.life.stop();
-        let pc=self.pc.clone();self.runtime.spawn(async move{let _=tokio::time::timeout(Duration::from_secs(5),pc.close()).await;});
+        self.life.stop();
+        let mut shutdown=self.shutdown.lock().unwrap_or_else(|e|e.into_inner());
+        if self.shutdown_started.swap(true,Ordering::AcqRel){return;}
+        let pc=self.pc.clone();
+        *shutdown=Some(self.runtime.spawn(async move{
+            let _=tokio::time::timeout(Duration::from_secs(5),pc.close()).await;
+        }));
+    }
+    /// The host retains this future until the carrier's owned cleanup settles.
+    pub async fn close(&self){
+        self.stop();
+        let _closing=self.closing.lock().await;
+        let watchdog=self.watchdog.lock().unwrap_or_else(|e|e.into_inner()).take();
+        if let Some(handle)=watchdog{handle.abort();let _=handle.await;}
+        let shutdown=self.shutdown.lock().unwrap_or_else(|e|e.into_inner()).take();
+        if let Some(mut handle)=shutdown{
+            if tokio::time::timeout(Duration::from_secs(6),&mut handle).await.is_err(){
+                handle.abort();let _=handle.await;
+            }
+        }
+        let mut input=self.incoming.lock().await;input.close();
+        while input.try_recv().is_ok(){}
     }
     pub fn current(&self)->bool{self.life.with_current(&mut||{}).is_ok()}
 }

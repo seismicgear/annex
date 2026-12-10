@@ -672,7 +672,8 @@ pub fn app(state: AppState) -> Router {
         .route("/ws", get(api_ws::ws_handler))
         // The one-use ticket is inside encrypted ws_open headers. The actual
         // host cipher also supplies the opaque HostConnectionAuthority.
-        .route("/api/channels/{channelId}/voice/carrier", get(crate::api_native_carrier::upgrade_handler));
+        .route("/api/channels/{channelId}/voice/carrier", get(crate::api_native_carrier::upgrade_handler))
+        .route("/api/tablerock/native-transport/v1", get(crate::api_tablerock_transport::upgrade_handler));
 
     let router = public_routes
         .merge(protected_routes)
