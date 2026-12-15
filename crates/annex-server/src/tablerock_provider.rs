@@ -36,12 +36,12 @@ const SDP_BYTES: usize = 128 * 1024;
 const IO_DEADLINE: Duration = Duration::from_secs(8);
 type TokenDigest = [u8; 64];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile { Realtime, Voice, Insights }
 impl Profile {
     fn parse(value: &str) -> Result<Self> {
         match value {
-            "supabase-realtime-v1" => Ok(Self::Realtime),
+            "supabase-realtime-v1" | "ki-control-realtime-v1" => Ok(Self::Realtime),
             "twilio-voice-signaling-v1" => Ok(Self::Voice),
             "twilio-voice-insights-v1" => Ok(Self::Insights),
             _ => bail!("provider_profile"),
@@ -541,4 +541,20 @@ fn retain_sdp(history: &Mutex<VecDeque<RetainedSdp>>, data: &str) -> Result<()> 
     while retained.len() >= 8 { retained.pop_front(); }
     retained.push_back(RetainedSdp { call_sid: call_sid.to_owned(), sdp: Zeroizing::new(sdp.to_owned()), identity });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admits_supabase_and_ki_control_realtime_profiles() {
+        assert_eq!(Profile::parse("supabase-realtime-v1").unwrap(), Profile::Realtime);
+        assert_eq!(Profile::parse("ki-control-realtime-v1").unwrap(), Profile::Realtime);
+        assert_eq!(Profile::parse("twilio-voice-signaling-v1").unwrap(), Profile::Voice);
+        assert_eq!(Profile::parse("twilio-voice-insights-v1").unwrap(), Profile::Insights);
+        assert_eq!(Profile::Realtime.bound(), REALTIME_BYTES);
+        assert!(Profile::parse("unknown-realtime-v1").is_err());
+        assert!(Profile::parse("").is_err());
+    }
 }

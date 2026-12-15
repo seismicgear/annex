@@ -133,7 +133,7 @@ impl Owner {
                 && admission.local_client.is_some() && admission.participant_id.as_deref().is_some_and(uuid)
                 && admission.peer_id.as_deref().is_some_and(uuid) && admission.principal_id.is_none()
                 && !admission.ice_servers.is_empty() && admission.ice_servers.len() <= 16,
-            "realtime" => admission.profile.as_deref() == Some("supabase-realtime-v1")
+            "realtime" => is_admitted_realtime_profile(admission.profile.as_deref())
                 && admission.endpoint.as_ref().is_some_and(|url| self.config.realtime_endpoints.contains(url))
                 && admission.local_client.is_none() && admission.participant_id.is_none()
                 && admission.peer_id.is_none() && admission.ice_servers.is_empty(),
@@ -672,4 +672,22 @@ async fn run(socket:WebSocket,state:Arc<AppState>,gate:Arc<Gate>) {
     gate.stop();writer.abort();monitor.abort();
     let _=writer.await;let _=monitor.await;
     session.close().await;
+}
+
+fn is_admitted_realtime_profile(profile: Option<&str>) -> bool {
+    matches!(profile, Some("supabase-realtime-v1" | "ki-control-realtime-v1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realtime_transport_admits_supabase_and_ki_control_profiles() {
+        assert!(is_admitted_realtime_profile(Some("supabase-realtime-v1")));
+        assert!(is_admitted_realtime_profile(Some("ki-control-realtime-v1")));
+        assert!(!is_admitted_realtime_profile(Some("twilio-voice-signaling-v1")));
+        assert!(!is_admitted_realtime_profile(Some("arbitrary-profile")));
+        assert!(!is_admitted_realtime_profile(None));
+    }
 }
