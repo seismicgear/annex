@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { downloadHybrid } from './release-hybrid-http.mjs';
 import { admitBuildSource, buildEnvironment, buildPaths } from './native-build-environment.mjs';
 import { command } from './browser-build-tools.mjs';
+import { protectCreatedSdkRuntimePath } from '../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 const VERSION='7.0.3';
 const REVISION='2762556ab2453559dda8ae47fd0649e65afcf424';
@@ -36,7 +37,7 @@ export async function prepareEmscripten(sourceRoot,environment=process.env){
   const platform=process.platform+'-'+process.arch,item=PACKAGES[platform];
   if(!item)throw new Error('ANNEX_EMSCRIPTEN_TARGET');
   const [os,suffix,kind,pin]=item;
-  const archives=path.join(selected.root,'tool-archives');await fs.mkdir(archives,{recursive:true,mode:0o700});
+  const archives=path.join(selected.root,'tool-archives');await fs.mkdir(archives,{recursive:true,mode:0o700});protectCreatedSdkRuntimePath(archives,true);
   const archive=path.join(archives,'emscripten-'+VERSION+'-'+platform+'.'+kind);
   const lock=archive+'.lock';await fs.mkdir(lock,{mode:0o700});
   try{
@@ -44,14 +45,15 @@ export async function prepareEmscripten(sourceRoot,environment=process.env){
     catch(error){
       if(error.code!=='ENOENT')throw error;
       await downloadHybrid('https://storage.googleapis.com/webassembly/emscripten-releases-builds/'+os+'/'+REVISION+'/wasm-binaries'+suffix+'.'+kind,
-        {destination:archive,expectedSha256:pin,maximumBytes:2*1024**3,timeoutMs:20*60*1000});
+        {destination:archive,expectedSha256:pin,maximumBytes:2*1024**3,timeoutMs:45*60*1000});
       await pinnedArchive(archive,pin);
     }
   }finally{await fs.rmdir(lock);}
   const generations=path.join(selected.root,'tool-generations');await fs.mkdir(generations,{recursive:true,mode:0o700});
   const generation=await fs.mkdtemp(path.join(generations,'emscripten-'+VERSION+'-'));
   const upstream=path.join(generation,'upstream');
-  const python=environment.ANNEX_PYTHON || (process.platform==='win32'?'python':'python3');
+  const pythonRaw=environment.ANNEX_PYTHON || (process.platform==='win32'?'python':'python3');
+  const python=path.isAbsolute(pythonRaw)?pythonRaw:(await command(pythonRaw,['-c','import sys; print(sys.executable)'],{cwd:selected.sourceRoot,env},{capture:true})).trim();
   try{
     await command(python,['-B',path.join(selected.sourceRoot,'scripts/extract-emscripten.py'),'--archive',archive,
       '--sha256',pin,'--kind',kind,'--output',upstream],{cwd:selected.sourceRoot,env},{timeout:10*60*1000});

@@ -35,9 +35,26 @@ impl CryptographicHasher<u8,[u8;64]> for Sha512Hash {
         hash.update(&block[..n]);hash.finalize().into()
     }
 }
+impl CryptographicHasher<u64,[u64;8]> for Sha512Hash {
+    fn hash_iter<I:IntoIterator<Item=u64>>(&self,input:I)->[u64;8] {
+        let mut hash=Sha512::new();let mut block=[0u8;1024];let mut n=0;
+        for word in input {
+            block[n..n+8].copy_from_slice(&word.to_le_bytes());
+            n+=8;
+            if n==block.len(){hash.update(block);n=0;}
+        }
+        hash.update(&block[..n]);
+        let digest:[u8;64]=hash.finalize().into();
+        let mut out=[0u64;8];
+        for i in 0..8 {
+            out[i]=u64::from_le_bytes(digest[i*8..(i+1)*8].try_into().unwrap());
+        }
+        out
+    }
+}
 type FieldHash=SerializingHasher<Sha512Hash>;
-type Compress=CompressionFunctionFromHasher<Sha512Hash,2,64>;
-type ValMmcs=MerkleTreeHidingMmcs<Val,u8,FieldHash,Compress,StdRng,2,64,SALT_ELEMENTS>;
+type Compress=CompressionFunctionFromHasher<Sha512Hash,2,8>;
+type ValMmcs=MerkleTreeHidingMmcs<Val,u64,FieldHash,Compress,StdRng,2,8,SALT_ELEMENTS>;
 type ChallengeMmcs=ExtensionMmcs<Val,Challenge,ValMmcs>;
 type Challenger=SerializingChallenger64<Val,HashChallenger<u8,Sha512Hash,64>>;
 type Pcs=HidingFriPcs<Val,Radix2Dit<Val>,ValMmcs,ChallengeMmcs,StdRng>;
