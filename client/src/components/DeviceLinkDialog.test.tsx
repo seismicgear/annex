@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DeviceLinkDialog } from './DeviceLinkDialog';
-import { decodePayload, decryptIdentity, encodePayload, encryptIdentity } from '@/lib/device-link';
+import { decodePayload, decryptIdentity, encodePayload, encryptIdentity, generatePairingCode } from '@/lib/device-link';
 import type { StoredIdentity } from '@/types';
 
 let identity: StoredIdentity;
@@ -21,14 +21,14 @@ beforeEach(() => {
 describe('device linking share controls', () => {
   it('shows a visible retryable error when browser decryption fails without a message', async () => {
     const user = userEvent.setup();
-    const encoded = encodePayload(await encryptIdentity(identity, '123456'));
+    const encoded = encodePayload(await encryptIdentity(identity, generatePairingCode()));
     const decrypt = vi.spyOn(crypto.subtle, 'decrypt').mockRejectedValueOnce(new DOMException('', 'OperationError'));
     try {
       render(<DeviceLinkDialog onClose={vi.fn()} />);
       await user.click(screen.getByRole('button', { name: /Receive from Another Device/ }));
       await user.click(screen.getByLabelText('Transfer code'));
       await user.paste(encoded);
-      await user.type(screen.getByLabelText('Pairing Code'), '654321');
+      await user.type(screen.getByLabelText('Pairing Code'), generatePairingCode());
       await user.click(screen.getByRole('button', { name: 'Import Identity' }));
       expect(await screen.findByRole('alert')).toHaveTextContent('Wrong pairing code or corrupted data');
       expect(screen.getByRole('button', { name: 'Import Identity' })).toBeEnabled();

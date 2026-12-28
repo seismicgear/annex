@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { encryptContent, generateChannelKey, generateDeviceSecret, publicKeyFromSecret, sealTo, toBase64, toHex, utf8 } from './e2e';
+import { xwingKeyPair } from './post-quantum';
 import {
   attachmentAad, channelKeyId, decodeCanonicalBase64, decodeHex32, decryptAttachment,
   decryptMessageV2, deviceIdForPublicKey, encryptAttachment, encryptMessageV2, messageAadV2,
@@ -9,9 +10,10 @@ import {
 
 const cek = new Uint8Array(32).fill(0x17);
 const secret = new Uint8Array(32).fill(0x42);
-const pub = publicKeyFromSecret(secret);
+const pair = xwingKeyPair(secret);
+const pub = pair.publicKey;
 const context: EpochContext = { authorityServer: 'https://annex.example', channelId: 'room', epoch: 7, keyId: channelKeyId(cek) };
-const wrapContext: WrapContext = { ...context, recipientPseudonym: 'member', recipientDeviceId: deviceIdForPublicKey(pub) };
+const wrapContext: WrapContext = { ...context, recipientPseudonym: 'member', recipientDeviceId: deviceIdForPublicKey(pub.subarray(1184)), membershipHash: '11'.repeat(32), senderCertificateSha256: '22'.repeat(32), recipientCertificateSha256: '33'.repeat(32) };
 
 describe('strict v2 encodings', () => {
   it.each(['0x' + 'ff'.repeat(32), 'GG'.repeat(32), 'FF'.repeat(32), 'f'.repeat(63), '  ' + 'ff'.repeat(31)])('rejects noncanonical hex %s', value => {
@@ -46,19 +48,17 @@ describe('context-authenticated device wrapping', () => {
     expect(() => openChannelKeyV2(sealed, generateDeviceSecret(), wrapContext)).toThrow();
   });
   it('rejects raw legacy keys, noncanonical envelopes and false key fingerprints', () => {
-    expect(() => openChannelKeyV2(toBase64(sealTo(cek, pub)), secret, wrapContext)).toThrow();
+    expect(() => openChannelKeyV2(toBase64(sealTo(cek, pub.subarray(1184), 'legacy-fixture')), secret, wrapContext)).toThrow();
     const fields = ['annex-key-wrap-v2', context.authorityServer, context.channelId, context.epoch,
       context.keyId, wrapContext.recipientPseudonym, wrapContext.recipientDeviceId, toBase64(cek)];
-    expect(() => openChannelKeyV2(toBase64(sealTo(utf8.encode(JSON.stringify(fields, null, 2)), pub)), secret, wrapContext)).toThrow();
+    expect(() => openChannelKeyV2(toBase64(sealTo(utf8.encode(JSON.stringify(fields, null, 2)), pub.subarray(1184), 'legacy-fixture')), secret, wrapContext)).toThrow();
     expect(() => sealChannelKeyV2(generateChannelKey(), pub, wrapContext)).toThrow();
-    expect(() => sealChannelKeyV2(cek, publicKeyFromSecret(generateDeviceSecret()), wrapContext)).toThrow();
+    expect(() => sealChannelKeyV2(cek, xwingKeyPair(generateDeviceSecret()).publicKey, wrapContext)).toThrow();
   });
-  it('keeps legacy bridge candidates cryptographically separate from committed epochs', () => {
-    const legacy = sealChannelKeyV2(cek, pub, wrapContext, 'legacy');
-    expect(openChannelKeyV2(legacy, secret, wrapContext, 'legacy')).toEqual(cek);
-    expect(() => openChannelKeyV2(legacy, secret, wrapContext)).toThrow();
+  it('rejects legacy key transfer without explicit migration operation', () => {
+    expect(() => sealChannelKeyV2(cek, pub, wrapContext, 'legacy')).toThrow(/Legacy key transfer/);
     const current = sealChannelKeyV2(cek, pub, wrapContext);
-    expect(() => openChannelKeyV2(current, secret, wrapContext, 'legacy')).toThrow();
+    expect(() => openChannelKeyV2(current, secret, wrapContext, 'legacy')).toThrow(/Legacy key transfer/);
   });
 });
 
@@ -70,21 +70,21 @@ describe('epoch-addressed messages', () => {
     expect(decryptMessageV2(body, cek, context)).toBe('private message 🔒');
     expect(() => decryptMessageV2(body, cek, { ...context, authorityServer: 'https://other.example' })).toThrow();
     expect(() => decryptMessageV2(body, cek, { ...context, channelId: 'other' })).toThrow();
-    expect(() => decryptMessageV2(body.replace('e2e2:7:', 'e2e2:8:'), cek, { ...context, epoch: 8 })).toThrow();
+    expect(() => decryptMessageV2(body.replace('e2e3:7:', 'e2e3:8:'), cek, { ...context, epoch: 8 })).toThrow();
     const other = generateChannelKey();
     expect(() => decryptMessageV2(body, other, { ...context, keyId: channelKeyId(other) })).toThrow();
   });
   it.each(['0', '01', '-1', '1.2', '1e2', '9007199254740992'])('rejects invalid epoch %s', epoch => {
-    expect(() => parseMessageV2(`e2e2:${epoch}:${context.keyId}:${toBase64(new Uint8Array(28))}`)).toThrow();
+    expect(() => parseMessageV2(`e2e3:${epoch}:${context.keyId}:${toBase64(new Uint8Array(28))}`)).toThrow();
   });
   it('rejects truncated payloads, tampering and authenticated invalid UTF-8', () => {
-    expect(() => parseMessageV2(`e2e2:7:${context.keyId}:AA==`)).toThrow();
+    expect(() => parseMessageV2(`e2e3:7:${context.keyId}:AA==`)).toThrow();
     const invalid = encryptContent(cek, new Uint8Array([0xc3, 0x28]), messageAadV2(context));
-    expect(() => decryptMessageV2(`e2e2:7:${context.keyId}:${toBase64(invalid)}`, cek, context)).toThrow('UTF-8');
+    expect(() => decryptMessageV2(`e2e3:7:${context.keyId}:${toBase64(invalid)}`, cek, context)).toThrow('UTF-8');
     const body = encryptMessageV2('untampered', cek, context);
     const parsed = parseMessageV2(body);
     parsed.ciphertext[parsed.ciphertext.length - 1] ^= 1;
-    expect(() => decryptMessageV2(`e2e2:7:${context.keyId}:${toBase64(parsed.ciphertext)}`, cek, context)).toThrow();
+    expect(() => decryptMessageV2(`e2e3:7:${context.keyId}:${toBase64(parsed.ciphertext)}`, cek, context)).toThrow();
     expect(() => encryptMessageV2('\ud800', cek, context)).toThrow('Unicode');
   });
 });

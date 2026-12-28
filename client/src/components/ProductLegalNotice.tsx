@@ -25,7 +25,7 @@ export function ProductLegalNotice() {
     <button type="button" className="secondary-btn product-legal-trigger" onClick={() => setOpen(true)}>Privacy &amp; license</button>
     {open && <Modal onClose={() => setOpen(false)} titleId={titleId} className="product-legal-dialog">
       <div data-legal-version="2026-11-07-portfolio-1">
-        {notice.trim().split(/\n\n+/).map((block, index) => {
+        {notice.replace(/\r\n/g, '\n').trim().split(/\n\n+/).map((block, index) => {
           if (block.startsWith('# ')) return <h2 id={titleId} key={index}>{block.slice(2)}</h2>;
           if (block.startsWith('## ')) return <h3 key={index}>{block.slice(3)}</h3>;
           return <p key={index}>{inline(block)}</p>;

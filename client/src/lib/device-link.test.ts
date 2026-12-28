@@ -6,9 +6,13 @@ import {
   generateQrSvg,
   encodePayload,
   decodePayload,
+  generatePairingCode,
 } from './device-link';
 import type { StoredIdentity } from '@/types';
 import type { DeviceLinkPayload } from '@/types';
+
+const CODE_A = generatePairingCode();
+const CODE_B = generatePairingCode();
 
 const COMPLETE: StoredIdentity = {
   id: 'local-1',
@@ -24,10 +28,22 @@ const COMPLETE: StoredIdentity = {
 };
 
 /** Independent old-format encoder to exercise backward compatibility and bad input. */
+async function v2Transfer(value: unknown, code: string): Promise<DeviceLinkPayload> {
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+  const secret = Uint8Array.from(atob(code.replaceAll('-', '+').replaceAll('_', '/') + '='), c => c.charCodeAt(0));
+  const material = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'HKDF', salt, info: new TextEncoder().encode('annex-device-link-v2/AES-256-GCM/HKDF-SHA256'), hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const aad = new TextEncoder().encode(JSON.stringify(['annex-device-link-v2', 'AES-256-GCM/HKDF-SHA256', b64(salt)]));
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, new TextEncoder().encode(JSON.stringify(value)));
+  return { v: 2, salt: b64(salt), iv: b64(iv), data: b64(new Uint8Array(ciphertext)) };
+}
+
 async function legacyTransfer(value: unknown): Promise<DeviceLinkPayload> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode('123456'), 'PBKDF2', false, ['deriveKey']);
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(CODE_A), 'PBKDF2', false, ['deriveKey']);
   const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 100_000, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(value)));
   const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
@@ -55,23 +71,23 @@ function readQrSvg(svg: string): string | undefined {
 
 describe('device link import', () => {
   it('reports a wrong pairing code after real AES-GCM authentication rejects it', async () => {
-    const payload = await encryptIdentity(COMPLETE, '123456');
-    await expect(decryptIdentity(payload, '654321')).rejects.toThrow(/check the pairing code and transfer code/i);
+    const payload = await encryptIdentity(COMPLETE, CODE_A);
+    await expect(decryptIdentity(payload, CODE_B)).rejects.toThrow(/check the pairing code and transfer code/i);
   });
 
   it('turns an empty browser OperationError into an actionable message', async () => {
-    const payload = await encryptIdentity(COMPLETE, '123456');
+    const payload = await encryptIdentity(COMPLETE, CODE_A);
     const decrypt = vi.spyOn(crypto.subtle, 'decrypt').mockRejectedValueOnce(new DOMException('', 'OperationError'));
     try {
-      await expect(decryptIdentity(payload, '654321')).rejects.toThrow(/check the pairing code and transfer code/i);
+      await expect(decryptIdentity(payload, CODE_B)).rejects.toThrow(/check the pairing code and transfer code/i);
     } finally {
       decrypt.mockRestore();
     }
   });
 
   it('round-trips a complete identity', async () => {
-    const payload = await encryptIdentity(COMPLETE, '123456');
-    const back = await decryptIdentity(payload, '123456');
+    const payload = await encryptIdentity(COMPLETE, CODE_A);
+    const back = await decryptIdentity(payload, CODE_A);
     expect(back.sk).toBe(COMPLETE.sk);
     expect(back.commitmentHex).toBe(COMPLETE.commitmentHex);
   });
@@ -85,19 +101,20 @@ describe('device link import', () => {
     const withoutKey: Record<string, unknown> = { ...COMPLETE };
     delete withoutKey.sk;
     delete withoutKey.roleCode;
-    const payload = await legacyTransfer(withoutKey);
+    const payload = await v2Transfer(withoutKey, CODE_A);
 
-    await expect(decryptIdentity(payload, '123456')).rejects.toThrow(/missing identity fields/i);
+    await expect(decryptIdentity(payload, CODE_A)).rejects.toThrow(/missing identity fields/i);
   });
 
   it('refuses a transfer whose payload is not an object at all', async () => {
-    const payload = await legacyTransfer('not-an-identity');
-    await expect(decryptIdentity(payload, '123456')).rejects.toThrow(/did not contain an identity/i);
+    const payload = await v2Transfer('not-an-identity', CODE_A);
+    await expect(decryptIdentity(payload, CODE_A)).rejects.toThrow(/did not contain an identity/i);
   });
 
-  it('accepts legacy whole-record transfers but discards device-local credentials', async () => {
+  it('rejects legacy v1 transfers without explicit migration and discards device-local credentials on v2', async () => {
     const old = { ...COMPLETE, sessionToken: 'old-token', zkProofPayload: 'cached-proof', lastUsedAt: 'old-device-use' };
-    const imported = await decryptIdentity(await legacyTransfer(old), '123456');
+    await expect(decryptIdentity(await legacyTransfer(old), CODE_A)).rejects.toThrow(/Legacy device links/);
+    const imported = await decryptIdentity(await v2Transfer(old, CODE_A), CODE_A);
     expect(imported).toMatchObject({ sk: old.sk, roleCode: old.roleCode, nodeId: old.nodeId, commitmentHex: old.commitmentHex, pseudonymId: old.pseudonymId, serverSlug: old.serverSlug, createdAt: old.createdAt, sessionToken: null, leafIndex: null });
     expect(imported.id).not.toBe(old.id);
     expect(imported.zkProofPayload).toBeUndefined();
@@ -106,18 +123,18 @@ describe('device link import', () => {
 
   it('transfers an identity created offline before choosing a server', async () => {
     const identity = { ...COMPLETE, serverSlug: '', pseudonymId: null, leafIndex: null };
-    const imported = await decryptIdentity(await encryptIdentity(identity, '123456'), '123456');
+    const imported = await decryptIdentity(await encryptIdentity(identity, CODE_A), CODE_A);
     expect(imported).toMatchObject({ sk: identity.sk, commitmentHex: identity.commitmentHex, serverSlug: '', pseudonymId: null });
   });
 });
 
 describe('generateQrSvg', () => {
   it('can be scanned by an independent reader and decrypted to the original identity', async () => {
-    const encrypted = await encryptIdentity(COMPLETE, '123456');
+    const encrypted = await encryptIdentity(COMPLETE, CODE_A);
     const encoded = encodePayload(encrypted);
     const scanned = readQrSvg(generateQrSvg(encoded));
     expect(scanned).toBe(encoded);
-    expect(await decryptIdentity(decodePayload(scanned!), '123456')).toMatchObject({
+    expect(await decryptIdentity(decodePayload(scanned!), CODE_A)).toMatchObject({
       sk: COMPLETE.sk, commitmentHex: COMPLETE.commitmentHex, roleCode: COMPLETE.roleCode,
       nodeId: COMPLETE.nodeId, pseudonymId: COMPLETE.pseudonymId, serverSlug: COMPLETE.serverSlug,
     });
@@ -133,7 +150,7 @@ describe('generateQrSvg', () => {
       sessionToken: 'registered-session.'.repeat(20),
       zkProofPayload: JSON.stringify({ protocolVersion: 2, proof: { pi_a: ['1'.repeat(77), '2'.repeat(77), '1'], pi_b: [['3'.repeat(77), '4'.repeat(77)], ['5'.repeat(77), '6'.repeat(77)], ['1', '0']], pi_c: ['7'.repeat(77), '8'.repeat(77), '1'] }, publicSignals: Array.from({ length: 64 }, () => '9'.repeat(77)) }),
     };
-    const encrypted = await encryptIdentity(registered, '123456');
+    const encrypted = await encryptIdentity(registered, CODE_A);
     const encoded = encodePayload(encrypted);
     const scanned = readQrSvg(generateQrSvg(encoded));
     expect(scanned === encoded, 'A complete registered identity must fit and scan at the normal rendered size').toBe(true);
@@ -141,7 +158,7 @@ describe('generateQrSvg', () => {
       expect(readQrSvg(generateQrSvg(encoded, width)) === encoded,
         `A registered identity must also scan at the available ${width}px phone width`).toBe(true);
     }
-    const restored = await decryptIdentity(decodePayload(scanned!), '123456');
+    const restored = await decryptIdentity(decodePayload(scanned!), CODE_A);
     expect(restored).toMatchObject({ sk: registered.sk, roleCode: registered.roleCode, nodeId: registered.nodeId, commitmentHex: registered.commitmentHex, pseudonymId: registered.pseudonymId, serverSlug: registered.serverSlug, createdAt: registered.createdAt, sessionToken: null, leafIndex: null });
     expect(restored.zkProofPayload).toBeUndefined();
     expect(restored.lastUsedAt).toBeUndefined();

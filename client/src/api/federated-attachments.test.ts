@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ device: vi.fn(), grant: vi.fn(), request: vi.fn(), serial: 1 }));
 vi.mock('@/lib/e2e-store', () => ({ getE2eControls: () => ({ ensureCertifiedDevice: mocks.device }) }));
 vi.mock('./encrypted-uploads', () => ({ encryptedUploadGrant: mocks.grant }));
+vi.mock('./hosted-fetch', () => ({ transportFetch: (...args: unknown[]) => (globalThis.fetch as (...a: unknown[]) => unknown)(...args) }));
 vi.mock('./core', () => ({
   authHeaders: () => ({ Authorization: 'Bearer original' }), request: mocks.request,
   getCredentialContext: () => ({ serial: mocks.serial, pseudonymId: 'reader', baseUrl: 'https://replica.example' }),
