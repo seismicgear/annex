@@ -8,9 +8,24 @@ import https from 'node:https';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { assertPrivateSdkRuntimePath, protectCreatedSdkRuntimePath } from '../../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 const execute = promisify(execFile);
 const source = new URL('../prepare-desktop-assets.mjs', import.meta.url).href;
+async function fixtureCaEnvironment(cert, origins) {
+  const directory = path.dirname(cert);
+  try { assertPrivateSdkRuntimePath(directory, true); }
+  catch { protectCreatedSdkRuntimePath(directory, true); }
+  try { assertPrivateSdkRuntimePath(cert); }
+  catch { protectCreatedSdkRuntimePath(cert); }
+  const sha256 = createHash('sha256').update(await fs.readFile(cert)).digest('hex');
+  const env = { ...process.env };
+  delete env.NODE_EXTRA_CA_CERTS;
+  delete env.NODE_PATH;
+  delete env.NODE_OPTIONS;
+  env.ANNEX_NATIVE_TLS_CA_FILES = JSON.stringify(origins.map(origin => ({ origin, path: cert, sha256 })));
+  return env;
+}
 
 test('real TLS downloads recover bounded transport failures and preserve integrity failures', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'annex-download-'));
@@ -52,7 +67,7 @@ test('real TLS downloads recover bounded transport failures and preserve integri
     const code = `const {download}=await import(process.argv[1]); await download(process.argv[2],process.argv[3],JSON.parse(process.argv[4]),{timeoutMs:1000,retryDelayMs:1});`;
     const run = execute(process.execPath, ['--input-type=module', '-e', code, source,
       origin.replace('https:', `${scheme}:`) + '/' + name, file, JSON.stringify(pin)],
-    { env: { ...process.env, NODE_EXTRA_CA_CERTS: cert }, timeout: 15_000 });
+    { env: await fixtureCaEnvironment(cert, [origin]), timeout: 15_000 });
     if (fails) {
       await assert.rejects(run, fails);
       await assert.rejects(fs.stat(file), { code: 'ENOENT' });
@@ -151,7 +166,7 @@ test('Piper archive selection uses the public binary API without weakening verif
     const code = `const {downloadPiperArchive}=await import(process.argv[1]); const file=await downloadPiperArchive(JSON.parse(process.argv[2]),process.argv[3],process.argv[4]); process.stdout.write(JSON.stringify({file}));`;
     const run = execute(process.execPath, ['--input-type=module', '-e', code, source,
       JSON.stringify(pins), platform, cache],
-    { env: { ...process.env, NODE_EXTRA_CA_CERTS: cert }, timeout: 15_000 });
+    { env: await fixtureCaEnvironment(cert, [origin, binaryOrigin]), timeout: 15_000 });
     if (fails) {
       await assert.rejects(run, fails);
       if (cached === undefined) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
