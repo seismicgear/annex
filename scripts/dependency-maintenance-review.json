@@ -49,6 +49,10 @@
         {
           "name": "tokenizers",
           "version": "0.23.2"
+        },
+        {
+          "name": "p3-field",
+          "version": "0.8.0"
         }
       ]
     },
