@@ -78,7 +78,7 @@ async function digest(file) {
   return hash.digest('hex');
 }
 
-export async function stageRelease({ artifacts, output, version, tag, repository = 'seismicgear/annex', publicKey, unsignedDryRun = false, sourceCommit, publishedAt = new Date().toISOString(), provenance, requireArrayMetadata = false, windowsOnly = false }) {
+export async function stageRelease({ artifacts, output, version, tag, repository = 'seismicgear/annex', publicKey, unsignedDryRun = false, sourceCommit, publishedAt = new Date().toISOString(), provenance, requireArrayMetadata = false, windowsOnly = false, componentFixture = false }) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('invalid release version');
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) throw new Error('invalid release repository');
   if (!/^[A-Za-z0-9_.-]+$/.test(tag) || (!tag.startsWith('dry-run-') && tag !== `v${version}`)) throw new Error('release tag and version disagree');
@@ -162,7 +162,10 @@ export async function stageRelease({ artifacts, output, version, tag, repository
       : sourcePath.startsWith('providers/') ? `native-${basename(file)}` : `zk-${basename(file)}`;
     await stage(file, name);
   }
-  const annexRelease = unsignedDryRun ? null : await publishRelease({
+  // Component packaging fixtures carry placeholder bytes and a placeholder
+  // commit, so they cannot satisfy the source-custody publisher. The option is
+  // only reachable from the fixture tests; the CLI below never sets it.
+  const annexRelease = unsignedDryRun || componentFixture ? null : await publishRelease({
     artifactsRoot: root, output: out, sourceCommit, version, baseUrl: base, stagedNames: new Set(copied.keys()), updates,
     groups: windowsOnly ? platforms.filter(p => p.key === 'windows-x86_64') : platforms,
   });
