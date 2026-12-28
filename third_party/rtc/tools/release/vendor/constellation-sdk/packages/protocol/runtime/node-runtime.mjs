@@ -45,7 +45,16 @@ function windowsPrivate(file, directory, created = false) {
   if (!root || !/^[A-Za-z]:\\/.test(root) || path.resolve(root) !== root ||
       process.env.SystemRoot && process.env.WINDIR && process.env.SystemRoot.toLowerCase() !== process.env.WINDIR.toLowerCase()) fail('SDK_RUNTIME_PATH_INVALID');
   ordinary(root, true);
-  const executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); ordinary(executable);
+  let executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  // Windows servicing hardlinks the inbox powershell.exe into WinSxS, so its link
+  // count is not 1. Use the installed PowerShell 7 binary for the same ACL check
+  // when that happens, and still require an ordinary single-link executable.
+  if (lstatSync(executable).nlink !== 1) {
+    const alternate = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
+    if (!existsSync(alternate) || lstatSync(alternate).nlink !== 1) fail('SDK_RUNTIME_PATH_INVALID');
+    executable = alternate;
+  }
+  ordinary(executable);
   const script = `$ErrorActionPreference='Stop';$p=ConvertFrom-Json ([Console]::In.ReadToEnd());$f=[IO.Path]::GetFullPath($p.path);if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($f)).DriveType-eq[IO.DriveType]::Network){throw 'network'};$n=$f;while($n){$i=Get-Item -LiteralPath $n -Force;if(($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne 0){throw 'reparse'};$n=[IO.Path]::GetDirectoryName($n)};$i=Get-Item -LiteralPath $f -Force;if([bool]$i.PSIsContainer-ne[bool]$p.directory){throw 'kind'};$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$a=Get-Acl -LiteralPath $f;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value-ne$sid.Value){throw 'owner'};if($p.created){$a.SetAccessRuleProtection($true,$false);foreach($r in @($a.Access)){$a.RemoveAccessRuleSpecific($r)};$inh=if($p.directory){[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}else{[Security.AccessControl.InheritanceFlags]::None};$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inh,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow));Set-Acl -LiteralPath $f -AclObject $a;$a=Get-Acl -LiteralPath $f};if(-not$a.AreAccessRulesProtected){throw 'inheritance'};$rs=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($rs.Count-ne 1-or$rs[0].IdentityReference.Value-ne$sid.Value-or$rs[0].AccessControlType-ne[Security.AccessControl.AccessControlType]::Allow-or$rs[0].FileSystemRights-ne[Security.AccessControl.FileSystemRights]::FullControl){throw 'acl'};[Console]::Out.Write('private')`;
   const result = spawnSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
     input: JSON.stringify({ path: file, directory, created }), encoding: 'utf8', windowsHide: true,
