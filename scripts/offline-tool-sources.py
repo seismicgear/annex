@@ -74,7 +74,11 @@ def retained(file, maximum, effect=None):
     fd = os.open(file, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0))
     digest = hashlib.sha256()
     try:
-        require(identity(os.fstat(fd)) == identity(before))
+        opened = os.fstat(fd)
+        if os.name == 'nt':
+            require(opened.st_size == before.st_size and opened.st_mtime_ns == before.st_mtime_ns)
+        else:
+            require(identity(opened) == identity(before))
         total = 0
         while True:
             block = os.read(fd, 65536)
@@ -85,7 +89,8 @@ def retained(file, maximum, effect=None):
             digest.update(block)
             if effect:
                 effect(block)
-        require(total == before.st_size and identity(os.fstat(fd)) == identity(before)
+        after = os.fstat(fd)
+        require(total == before.st_size and identity(after) == identity(opened)
                 and identity(Path(file).lstat()) == identity(before))
         return digest.hexdigest(), total
     finally:

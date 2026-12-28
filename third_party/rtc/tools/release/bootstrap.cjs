@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { Worker } = require('node:worker_threads');
 const { pathToFileURL } = require('node:url');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const hash = /^[a-f0-9]{64}$/;
@@ -17,15 +18,37 @@ function plain(file, directory = false) {
   if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1) fail('RTC_BOOTSTRAP_FILE');
   return stat;
 }
+let windowsAclWorker = null;
+function startWindowsAclWorker(executable, root) {
+  const signalBuf = new SharedArrayBuffer(8);
+  const signal = new Int32Array(signalBuf);
+  const script = "$ErrorActionPreference='Stop';$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;while($null -ne ($line=[Console]::In.ReadLine())){try{$r=ConvertFrom-Json $line;$p=[IO.Path]::GetFullPath($r.path);if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($p)).DriveType-eq[IO.DriveType]::Network){throw 'network'};$q=$p;while($q){$i=Get-Item -LiteralPath $q -Force;if(($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne 0){throw 'reparse'};$q=[IO.Path]::GetDirectoryName($q)};$a=Get-Acl -LiteralPath $p;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value-ne$sid.Value-or-not$a.AreAccessRulesProtected){throw 'owner'};$v=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($v.Count-ne 1-or$v[0].IdentityReference.Value-ne$sid.Value-or$v[0].AccessControlType-ne[Security.AccessControl.AccessControlType]::Allow-or$v[0].FileSystemRights-ne[Security.AccessControl.FileSystemRights]::FullControl){throw 'acl'};[Console]::Out.WriteLine('private')}catch{[Console]::Out.WriteLine('error')}[Console]::Out.Flush()}";
+  const workerCode = "const { parentPort, workerData } = require('node:worker_threads');\nconst { spawn } = require('node:child_process');\nconst signal = new Int32Array(workerData.signalBuf);\nconst child = spawn(workerData.executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', workerData.script], {\n  stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,\n  env: { SystemRoot: workerData.root, WINDIR: workerData.root },\n});\nAtomics.store(signal, 1, child.pid || 0); child.unref();\nlet buffer = '', waiting = false;\nfunction finish(code) { if (!waiting) return; waiting = false; Atomics.store(signal, 0, code); Atomics.notify(signal, 0, 1); }\nchild.stdout.setEncoding('utf8');\nchild.stdout.on('data', chunk => {\n  buffer += chunk;\n  const nl = buffer.indexOf('\\n');\n  if (nl !== -1) { const line = buffer.slice(0, nl).trim(); buffer = buffer.slice(nl + 1); finish(line === 'private' ? 1 : 2); }\n});\nchild.on('error', () => finish(2));\nchild.on('exit', () => finish(2));\nparentPort.on('message', line => { waiting = true; try { child.stdin.write(line + '\\n'); } catch { finish(2); } });";
+  const worker = new Worker(workerCode, { eval: true, execArgv: [], workerData: { executable, root, script, signalBuf } });
+  worker.unref();
+  worker.on('error', () => { if (windowsAclWorker?.worker === worker) windowsAclWorker = null; });
+  worker.on('exit', () => { if (windowsAclWorker?.worker === worker) windowsAclWorker = null; });
+  const cleanup = () => { const pid = Atomics.load(signal, 1); if (pid > 0) { try { process.kill(pid); } catch {} } try { worker.terminate(); } catch {} }; process.once('exit', cleanup); windowsAclWorker = { worker, signal, executable, root, cleanup };
+  return windowsAclWorker;
+}
 function privatePath(file, directory = false) {
   const stat = plain(file, directory);
   if (process.platform !== 'win32') { if (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) fail('RTC_BOOTSTRAP_PERMISSIONS'); return; }
   const root = process.env.SystemRoot ?? process.env.WINDIR;
   if (!root || !/^[A-Za-z]:\\/.test(root) || process.env.SystemRoot && process.env.WINDIR && process.env.SystemRoot.toLowerCase() !== process.env.WINDIR.toLowerCase()) fail('RTC_BOOTSTRAP_OS');
-  plain(root, true); let powershell = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); if (fs.lstatSync(powershell).nlink !== 1) { const alternate = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'; if (!fs.existsSync(alternate) || fs.lstatSync(alternate).nlink !== 1) fail('RTC_BOOTSTRAP_OS'); powershell = alternate; } plain(powershell);
-  const script = "$ErrorActionPreference='Stop';$r=ConvertFrom-Json ([Console]::In.ReadToEnd());$p=[IO.Path]::GetFullPath($r.path);if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($p)).DriveType-eq[IO.DriveType]::Network){throw 'network'};$q=$p;while($q){$i=Get-Item -LiteralPath $q -Force;if(($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne 0){throw 'reparse'};$q=[IO.Path]::GetDirectoryName($q)};$a=Get-Acl -LiteralPath $p;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value-ne$sid.Value-or-not$a.AreAccessRulesProtected){throw 'owner'};$v=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($v.Count-ne 1-or$v[0].IdentityReference.Value-ne$sid.Value-or$v[0].AccessControlType-ne[Security.AccessControl.AccessControlType]::Allow-or$v[0].FileSystemRights-ne[Security.AccessControl.FileSystemRights]::FullControl){throw 'acl'};[Console]::Out.Write('private')";
-  const result = spawnSync(powershell, ['-NoLogo','-NoProfile','-NonInteractive','-Command',script], { input: JSON.stringify({ path: file }), encoding:'utf8', timeout:15000, maxBuffer:16384, windowsHide:true, env:{ SystemRoot:root, WINDIR:root } });
-  if (result.error || result.status !== 0 || result.stdout !== 'private') fail('RTC_BOOTSTRAP_PERMISSIONS');
+  let active = windowsAclWorker;
+  if (!active || active.root !== root) {
+    plain(root, true); let powershell = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); if (fs.lstatSync(powershell).nlink !== 1) { const alternate = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'; if (!fs.existsSync(alternate) || fs.lstatSync(alternate).nlink !== 1) fail('RTC_BOOTSTRAP_OS'); powershell = alternate; } plain(powershell);
+    active = startWindowsAclWorker(powershell, root);
+  }
+  Atomics.store(active.signal, 0, 0);
+  active.worker.postMessage(JSON.stringify({ path: file }));
+  const waited = Atomics.wait(active.signal, 0, 0, 15000);
+  if (waited === 'timed-out' || Atomics.load(active.signal, 0) !== 1) {
+    active.cleanup();
+    if (windowsAclWorker === active) windowsAclWorker = null;
+    fail('RTC_BOOTSTRAP_PERMISSIONS');
+  }
 }
 function bytes(file, limit) {
   const stat = plain(file); if (stat.size < 1 || stat.size > limit) fail('RTC_BOOTSTRAP_SIZE');

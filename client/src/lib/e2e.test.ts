@@ -47,7 +47,7 @@ describe('e2e sealed box — cross-language KAT', () => {
   });
 
   it('opens the frozen Rust-produced wire', () => {
-    const opened = openFrom(fromHex(KAT_EXPECTED_WIRE), KAT_RECIPIENT_SECRET);
+    const opened = openFrom(fromHex(KAT_EXPECTED_WIRE), KAT_RECIPIENT_SECRET, 'post-quantum-migration');
     expect(utf8.decode(opened)).toBe('annex-e2e-kat-v1 channel content key payload');
   });
 });
@@ -57,14 +57,14 @@ describe('e2e sealed box — functional', () => {
     const deviceSecret = generateDeviceSecret();
     const devicePub = publicKeyFromSecret(deviceSecret);
     const cek = generateChannelKey();
-    const wrapped = sealTo(cek, devicePub);
-    expect(openFrom(wrapped, deviceSecret)).toEqual(cek);
+    const wrapped = sealTo(cek, devicePub, 'legacy-fixture');
+    expect(openFrom(wrapped, deviceSecret, 'post-quantum-migration')).toEqual(cek);
   });
 
   it('does not leak the plaintext key into the wire', () => {
     const deviceSecret = generateDeviceSecret();
     const cek = generateChannelKey();
-    const wrapped = sealTo(cek, publicKeyFromSecret(deviceSecret));
+    const wrapped = sealTo(cek, publicKeyFromSecret(deviceSecret), 'legacy-fixture');
     // The raw CEK bytes must not appear in the sealed output.
     const hay = toHex(wrapped);
     expect(hay.includes(toHex(cek))).toBe(false);
@@ -73,21 +73,21 @@ describe('e2e sealed box — functional', () => {
   it('a non-recipient cannot open it', () => {
     const recipient = generateDeviceSecret();
     const attacker = generateDeviceSecret();
-    const wrapped = sealTo(generateChannelKey(), publicKeyFromSecret(recipient));
-    expect(() => openFrom(wrapped, attacker)).toThrow();
+    const wrapped = sealTo(generateChannelKey(), publicKeyFromSecret(recipient), 'legacy-fixture');
+    expect(() => openFrom(wrapped, attacker, 'post-quantum-migration')).toThrow();
   });
 
   it('detects tampering', () => {
     const recipient = generateDeviceSecret();
-    const wrapped = sealTo(generateChannelKey(), publicKeyFromSecret(recipient));
+    const wrapped = sealTo(generateChannelKey(), publicKeyFromSecret(recipient), 'legacy-fixture');
     wrapped[wrapped.length - 1] ^= 0x01;
-    expect(() => openFrom(wrapped, recipient)).toThrow();
+    expect(() => openFrom(wrapped, recipient, 'post-quantum-migration')).toThrow();
   });
 
   it('each seal is unique (fresh ephemeral + nonce)', () => {
     const recipient = publicKeyFromSecret(generateDeviceSecret());
     const cek = generateChannelKey();
-    expect(toHex(sealTo(cek, recipient))).not.toBe(toHex(sealTo(cek, recipient)));
+    expect(toHex(sealTo(cek, recipient, 'legacy-fixture'))).not.toBe(toHex(sealTo(cek, recipient, 'legacy-fixture')));
   });
 });
 
