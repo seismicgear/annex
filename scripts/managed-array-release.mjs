@@ -31,7 +31,7 @@ export async function verifyDependencyGate({productDir,run,env,execute=execFileS
     await run(process.execPath,['--test','scripts/tests/dependency-backports.test.mjs','scripts/tests/dependency-maintenance.test.mjs'],options);
     await run('cargo',['test','--locked','--manifest-path','scripts/dtls-regressions/Cargo.toml','--lib','supported_group_regression'],options);
     await run('cargo',['test','--locked','--release','--manifest-path','scripts/updater-archive-regressions/Cargo.toml'],options);
-    await run('cargo-deny',['--all-features','--locked','check','--metadata-path',metadata],options);
+    await run('cargo-deny',['--all-features','--locked','check','--disable-fetch','--metadata-path',metadata],options);
   }finally{await fs.rm(directory,{recursive:true,force:true});}
 }
 
