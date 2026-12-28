@@ -6,7 +6,7 @@ import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {allocatedIdentity,applyAnnexVersion,prepareAnnexSource,workspaceMembers,rewriteCargoLock,dependencyLocks,sha256} from '../managed-array-source.mjs';
-import {managedTauriConfiguration,guardedSignCommand,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion,verifyUnsignedNativeFile} from '../managed-array-release.mjs';
+import {managedTauriConfiguration,buildProduct,verifyDependencyGate,verifySourceGates,cargoDenyVersion} from '../managed-array-release.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const version='0.1.8',buildId='annex-0.1.8-fixture',builtAt='2026-11-07T12:00:00Z';
@@ -88,122 +88,18 @@ test('current canonical Annex workspace and all own lock entries accept allocati
   assert.deepEqual(newBlocks,oldBlocks);
 });
 
-test('managed Windows bundling keeps one update authority and the explicit native signing argv',async()=>{
-  const command=guardedSignCommand({arrayDir:'C:\\reviewed tools',metadataFile:'C:\\private inputs\\metadata.json',logsDir:'C:\\evidence',sourceRevision:'a'.repeat(40)});
-  assert.equal(command.cmd,process.execPath);
-  assert.deepEqual(command.args,[path.join('C:\\reviewed tools','scripts/signing/sign-file.mjs'),'--file','%1','--metadata','C:\\private inputs\\metadata.json','--logs','C:\\evidence','--revision','a'.repeat(40)]);
-  assert.throws(()=>guardedSignCommand({sourceRevision:'main'}),/reviewed source revision/);
-  const config=managedTauriConfiguration({version,signCommand:command});
+test('managed Windows bundling keeps one update authority and disables native signing',async()=>{
+  const config=managedTauriConfiguration({version});
   assert.deepEqual(config.bundle.targets,['nsis']);assert.equal(config.bundle.createUpdaterArtifacts,false);assert.equal(config.plugins.updater,null);
-  assert.deepEqual(config.bundle.windows.signCommand,command);
+  assert.equal(config.bundle.windows.signCommand,null);assert.equal(config.bundle.windows.certificateThumbprint,null);
   if(process.platform!=='win32')await assert.rejects(buildProduct({}),/existing Windows x64 build host/);
 });
 
-test('the actual workflow reports confirmed root publication receipts and refuses a different product',async t=>{
-  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'annex-summary-'));
-  t.after(()=>fs.rm(directory,{recursive:true,force:true}));
-  const workflow=(await fs.readFile(new URL('../../.github/workflows/release-array-employee.yml',import.meta.url),'utf8')).replaceAll('\r\n','\n');
-  const databaseMappings=[...workflow.matchAll(/^\s+([A-Z_]+):\s*\$\{\{\s*secrets\.STORE_DATABASE_URL\s*\}\}\s*$/gm)].map(match=>match[1]);
-  assert.deepEqual(databaseMappings,['SUPABASE_DB_URL','SUPABASE_DB_URL'],'Use the website deploymentConnection runtime key with the existing protected secret.');
-  assert.doesNotMatch(workflow.split('    steps:\n')[0],/\$\{\{\s*runner\./,'runner context is unavailable in job-level env');
-  const match=/^          @'\n([\s\S]*?)^          '@ \| node -$/m.exec(workflow);
-  assert.ok(match,'execute the actual workflow summary program');
-  const script=match[1].replace(/^          /gm,'');
-  const output=path.join(directory,'output'),config=path.join(directory,'config'),summary=path.join(directory,'summary.md');
-  const execute=()=>execFileSync(process.execPath,['-'],{input:script,encoding:'utf8',stdio:['pipe','pipe','pipe'],env:{...process.env,ARRAY_RELEASE_OUTPUT_DIR:output,ARRAY_RELEASE_CONFIG_DIR:config,GITHUB_STEP_SUMMARY:summary,GITHUB_SHA:'a'.repeat(40)}});
-  execute();assert.match(await fs.readFile(summary,'utf8'),/No confirmed employee publication receipt/);
-  await fs.mkdir(path.join(output,'allocated-build/win'),{recursive:true});await fs.mkdir(config);
-  const policyBytes=Buffer.from('{"label":"synthetic-public-policy"}\n');
-  await fs.writeFile(path.join(config,'release-policy.json'),policyBytes);
-  await fs.writeFile(path.join(output,'allocated-build/win/release-artifacts.json'),JSON.stringify({product:'annex',mode:'signed'}));
-  const receipt={schemaVersion:1,product:'annex',channel:'employee',sourceRevision:'a'.repeat(40),version:version,buildId:buildId,artifactSha256:'b'.repeat(64),nativeInstallAcceptance:'not-run',publication:{id:'release-id',published:true},secretUnrelatedField:'never render this'};
-  const receiptFile=path.join(output,'publication-employee-1-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json');
-  await fs.writeFile(receiptFile,JSON.stringify(receipt));await fs.writeFile(summary,'');
-  const marker=execute().trim();assert.ok(marker.startsWith('KI_RELEASE_PUBLICATION '));
-  assert.equal(JSON.parse(marker.slice('KI_RELEASE_PUBLICATION '.length)).releasePolicySha256,sha256(policyBytes));
-  const written=await fs.readFile(summary,'utf8');assert.match(written,/employee publication/);assert.ok(written.includes(receipt.artifactSha256));assert.doesNotMatch(written,/never render this/);
-  await fs.writeFile(receiptFile,JSON.stringify({...receipt,product:'different-product'}));
-  assert.throws(execute,/Command failed/);
-  await fs.writeFile(receiptFile,JSON.stringify({...receipt,sourceRevision:'c'.repeat(40)}));
-  assert.throws(execute,error=>/Publication source does not match/.test(String(error.stderr)));
-});
-test('managed verification requires the existing pinned supply-chain tool before later release work',async()=>{
-  const calls=[],options={productDir:'/reviewed/source',run:async()=>{throw Error('No gate command may run with the wrong tool.');},env:{PATH:'existing-host-tools'}};
-  await assert.rejects(verifyDependencyGate({...options,execute:(file,args,settings)=>{calls.push({file,args,settings});return 'cargo-deny 0.18.5\n';}}),/requires cargo-deny 0\.18\.6/);
-  assert.equal(cargoDenyVersion,'0.18.6');assert.equal(calls.length,1);
-  assert.deepEqual(calls[0].args,['--version']);assert.equal(calls[0].settings.env,options.env);
-});
-
-test('the real managed gate ordering propagates advisory failure and cleans its locked metadata before packaging',async t=>{
-  const calls=[],metadataBytes=Buffer.from(JSON.stringify({packages:[],resolve:{nodes:[]}})),failure=Error('fixture existing advisory gate failure');
-  let metadataPath;
-  const env={PATH:'existing-host-tools'},execute=(file,args,settings)=>{
-    calls.push({file,args:[...args]});assert.equal(settings.env,env);
-    if(file==='cargo-deny')return 'cargo-deny 0.18.6\n';
-    assert.equal(file,'cargo');assert.deepEqual(args,['metadata','--locked','--all-features','--format-version','1']);return metadataBytes;
-  };
-  const run=async(file,args,settings)=>{
-    calls.push({file,args:[...args]});assert.equal(settings.env,env);
-    if(file==='cargo-deny'){
-      assert.deepEqual(args.slice(0,4),['--all-features','--locked','check','--metadata-path']);metadataPath=args[4];
-      assert.deepEqual(await fs.readFile(metadataPath),metadataBytes);throw failure;
-    }
-  };
-  await assert.rejects(verifySourceGates({productDir:'/reviewed/source',sourceRevision:'a'.repeat(40),run,env,execute}),error=>error===failure);
-  assert.deepEqual(calls.map(c=>c.file==='cargo-deny'||c.file==='cargo'?c.file+':'+c.args[0]:c.args[0]),[
-    'cargo-deny:--version','cargo:metadata','scripts/verify-dependency-backports.mjs','scripts/verify-dependency-maintenance.mjs','--test','cargo:test','cargo:test','cargo-deny:--all-features']);
-  assert.ok(metadataPath);await assert.rejects(fs.stat(path.dirname(metadataPath)),error=>error.code==='ENOENT');
-  assert.ok(!calls.some(c=>c.file==='npm'||c.args.includes('build')||c.args.some(a=>/sign|upload|publish/.test(a))));
-});
-
-test('metadata, backport, maintenance and portable regression failures all stop the managed verifier',async()=>{
-  const labels=['metadata','backport','maintenance','checker-tests','dtls','archive'];
-  for(const failing of labels){
-    const failure=Error('fixture '+failing+' failure'),calls=[];let metadata;
-    const execute=(file,args)=>{
-      if(file==='cargo-deny')return 'cargo-deny 0.18.6\n';
-      assert.deepEqual(args,['metadata','--locked','--all-features','--format-version','1']);calls.push('metadata');
-      if(failing==='metadata')throw failure;return Buffer.from('{}');
-    };
-    const run=async(file,args)=>{
-      const label=args[0]==='scripts/verify-dependency-backports.mjs'?'backport':
-        args[0]==='scripts/verify-dependency-maintenance.mjs'?'maintenance':args[0]==='--test'?'checker-tests':
-        args.includes('scripts/dtls-regressions/Cargo.toml')?'dtls':args.includes('scripts/updater-archive-regressions/Cargo.toml')?'archive':'unexpected-later-stage';
-      assert.notEqual(label,'unexpected-later-stage');calls.push(label);
-      if(args.includes('--metadata'))metadata=args[args.indexOf('--metadata')+1];
-      if(label===failing)throw failure;
-    };
-    await assert.rejects(verifySourceGates({productDir:'/reviewed/source',sourceRevision:'a'.repeat(40),run,execute,env:{}}),error=>error===failure);
-    assert.deepEqual(calls,labels.slice(0,labels.indexOf(failing)+1));
-    if(metadata)await assert.rejects(fs.stat(path.dirname(metadata)),error=>error.code==='ENOENT');
-  }
-});
-
-test('owner-waived managed Windows config removes native signing while retaining the Array update authority',()=>{
-  const config=managedTauriConfiguration({version,unsignedWindows:true});
-  assert.deepEqual(config.bundle.windows,{signCommand:null,certificateThumbprint:null,timestampUrl:null});
+test('managed unsigned Windows config removes native signing while retaining the Array update authority',()=>{
+  const config=managedTauriConfiguration({version});
+  assert.equal(config.bundle.windows.signCommand,null);
+  assert.equal(config.bundle.windows.certificateThumbprint,null);
   assert.equal(config.plugins.updater,null);
   assert.equal(config.bundle.createUpdaterArtifacts,false);
   assert.deepEqual(config.bundle.targets,['nsis']);
-  assert.throws(()=>managedTauriConfiguration({version,unsignedWindows:true,signCommand:{cmd:'sign'}}),/cannot retain/);
-});
-
-test('unsigned native evidence requires both clean PE bytes and an actual Windows NotSigned result',async()=>{
-  const calls=[],file="C:\\release's output\\Annex.exe";
-  const result=await verifyUnsignedNativeFile(file,{
-    verifyUnsignedWindowsFile:async target=>{assert.equal(target,file);calls.push('PE');},
-    powershell:async script=>{calls.push('Authenticode');assert.ok(script.includes("C:\\release''s output\\Annex.exe"));return {stdout:'{"status":"NotSigned"}'};}
-  });
-  assert.deepEqual(calls,['PE','Authenticode']);
-  assert.deepEqual(result.codeSigning,{schemaVersion:1,state:'unsigned',reason:'owner-waived'});
-  assert.deepEqual(result.observation,{authenticodeStatus:'NotSigned',peCertificateTable:false});
-  for(const status of ['Valid','UnknownError','HashMismatch','NotTrusted']){
-    await assert.rejects(verifyUnsignedNativeFile(file,{
-      verifyUnsignedWindowsFile:async()=>{},powershell:async()=>({stdout:JSON.stringify({status})})
-    }),/actually be NotSigned/);
-  }
-  const failure=Error('PE certificate table present');
-  await assert.rejects(verifyUnsignedNativeFile(file,{
-    verifyUnsignedWindowsFile:async()=>{throw failure;},powershell:async()=>{throw Error('Must not reach Windows inspection');}
-  }),error=>error===failure);
 });

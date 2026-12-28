@@ -56,48 +56,22 @@ export async function verifyProduct({productDir,sourceRevision,arrayDir,run,env}
   await verifySourceGates({productDir,sourceRevision,run,env:testEnvironment(env)});
 }
 
-export function managedTauriConfiguration({version,signCommand,unsignedWindows=false}){
-  if(unsignedWindows&&signCommand)throw Error('An unsigned build cannot retain a native sign command.');
-  const windows=unsignedWindows?{signCommand:null,certificateThumbprint:null,timestampUrl:null}:{signCommand};
-  return {version,bundle:{targets:['nsis'],createUpdaterArtifacts:false,windows},plugins:{updater:null}};
-}
-
-// PE inspection and Windows' own trust result are independent observations.
-// The artifact policy record remains the exact three-field owner-waiver schema.
-export async function verifyUnsignedNativeFile(file,{verifyUnsignedWindowsFile,powershell}){
-  await verifyUnsignedWindowsFile(file);
-  const literal="'"+file.replaceAll("'","''")+"'";
-  const result=await powershell("$signature=Get-AuthenticodeSignature -LiteralPath "+literal+"; "+
-    "[ordered]@{status=$signature.Status.ToString()} | ConvertTo-Json -Compress");
-  const observation=JSON.parse(result.stdout.trim());
-  if(observation.status!=='NotSigned')throw Error('Waived native artifact must actually be NotSigned.');
-  return {codeSigning:{schemaVersion:1,state:'unsigned',reason:'owner-waived'},
-    observation:{authenticodeStatus:observation.status,peCertificateTable:false}};
-}
-
-export function guardedSignCommand({arrayDir,metadataFile,logsDir,sourceRevision}){
-  if(!/^[a-f0-9]{40}$/.test(sourceRevision ?? ''))throw Error('Signing requires the full reviewed source revision.');
-  return {cmd:process.execPath,args:[path.join(arrayDir,'scripts/signing/sign-file.mjs'),'--file','%1','--metadata',metadataFile,'--logs',logsDir,'--revision',sourceRevision]};
+export function managedTauriConfiguration({version}){
+  return {version,bundle:{targets:['nsis'],createUpdaterArtifacts:false,windows:{signCommand:null,certificateThumbprint:null}},plugins:{updater:null}};
 }
 
 export async function buildProduct({productDir,sourceRevision,version,buildId,builtAt,out,policyFile,arrayDir,run,env}){
   if(process.platform!=='win32'||process.arch!=='x64')throw Error('Managed Annex release packaging requires the existing Windows x64 build host.');
-  const [{testEnvironment},{loadSigningConfig},{createRunner,createPowerShell},{writeMetadata,verifyWindowsFile,fileVersionScript,preflightWindows},
-    {SigningSession,sha256File},{artifactRecord,writeReleaseArtifacts},{evidenceMatchesPolicy},{unsignedWindowsPolicy},{verifyUnsignedWindowsFile}]=await Promise.all([
-    moduleAt(arrayDir,'scripts/managed-release.mjs'),moduleAt(arrayDir,'scripts/signing/config.mjs'),moduleAt(arrayDir,'scripts/signing/exec.mjs'),
-    moduleAt(arrayDir,'scripts/signing/windows.mjs'),moduleAt(arrayDir,'scripts/signing/session.mjs'),moduleAt(arrayDir,'scripts/signing/release-metadata.mjs'),moduleAt(arrayDir,'scripts/signing/policy.mjs'),
-    moduleAt(arrayDir,'apps/desktop/core/code-signing.mjs'),moduleAt(arrayDir,'scripts/release.mjs')]);
-  const policy=JSON.parse(await fs.readFile(policyFile,'utf8')),waived=unsignedWindowsPolicy(policy,product);
-  const clean=testEnvironment(env);
-  const configuration=waived?null:loadSigningConfig({platforms:['win32'],revision:sourceRevision,env,host:process.platform});
-  if(configuration?.errors.length)throw Error('Native signing is not configured: '+configuration.errors.join(' '));
-  const nativeRun=createRunner({env:waived?clean:env}),powershell=createPowerShell(nativeRun),windows=configuration?.windows;
-  if(!waived){
-    const readiness=await preflightWindows({windows,powershell});if(readiness.problems.length)throw Error(readiness.problems.join(' '));
-  }
+  const [{testEnvironment},{createRunner,createPowerShell},{fileVersionScript},
+    {sha256File},{artifactRecord,unsignedEvidence,writeReleaseArtifacts},{readPe}]=await Promise.all([
+    moduleAt(arrayDir,'scripts/managed-release.mjs'),moduleAt(arrayDir,'scripts/signing/exec.mjs'),
+    moduleAt(arrayDir,'scripts/signing/windows.mjs'),moduleAt(arrayDir,'scripts/signing/session.mjs'),
+    moduleAt(arrayDir,'scripts/signing/release-metadata.mjs'),moduleAt(arrayDir,'scripts/signing/pe.mjs')]);
+  const clean=testEnvironment(env),powershell=createPowerShell(createRunner({env:clean}));
+  const policyBytes=await fs.readFile(policyFile);
+  if(JSON.parse(policyBytes).trustMode!=='managed')throw Error('Managed Windows packaging requires the approved release metadata policy.');
   await fs.mkdir(out,{recursive:true});if((await fs.readdir(out)).length)throw Error('Choose a new empty managed Annex artifact directory.');
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'annex-array-release-'));
-  const session=new SigningSession({logsDir:path.join(out,'verification-logs'),dryRun:false});
   try{
     const {source,receipt}=await prepareAnnexSource({productDir,sourceRevision,version,buildId,builtAt,destination:path.join(work,'source'),run,env:clean});
     // Reuse only dependencies installed by npm ci against the recorded source
@@ -117,16 +91,12 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
     await run('cargo',['metadata','--locked','--no-deps','--format-version','1'],options);
     const desktop=path.join(source,'crates/annex-desktop'),tauri=path.join(source,'tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js');
     const sourceConfig=JSON.parse(await fs.readFile(path.join(desktop,'tauri.conf.json'),'utf8'));
-    if(sourceConfig.build?.beforeBundleCommand)throw Error('A new beforeBundleCommand needs explicit credential-free staging before managed signing.');
-    const metadata=waived?null:await writeMetadata(windows,path.join(work,'native-signing'));
+    if(sourceConfig.build?.beforeBundleCommand)throw Error('A new beforeBundleCommand needs explicit credential-free staging before managed packaging.');
     const configurationFile=path.join(work,'managed-tauri.json');
-    const signCommand=waived?undefined:guardedSignCommand({arrayDir,metadataFile:metadata.file,logsDir:path.join(out,'native-signing-logs'),sourceRevision});
-    await fs.writeFile(configurationFile,JSON.stringify(managedTauriConfiguration({version,signCommand,unsignedWindows:waived})),{flag:'wx'});
+    await fs.writeFile(configurationFile,JSON.stringify(managedTauriConfiguration({version})),{flag:'wx'});
     const common=['--target','x86_64-pc-windows-msvc','--config',configurationFile];
-    // Rust/frontend code runs without signing authority. Tauri's native bundle
-    // step signs after its binary patching, before embedding the executable.
     await run(process.execPath,[tauri,'build','--no-bundle',...common,'--','--locked'],{cwd:desktop,env:buildEnv});
-    await run(process.execPath,[tauri,'bundle',...common,'--bundles','nsis'],{cwd:desktop,env:waived?buildEnv:{...buildEnv,...Object.fromEntries(Object.entries(env).filter(([name])=>/^(AZURE_|ARTIFACT_SIGNING_|SIGNTOOL_PATH$)/.test(name)))}});
+    await run(process.execPath,[tauri,'bundle',...common,'--bundles','nsis'],{cwd:desktop,env:buildEnv});
     const release=path.join(work,'target/x86_64-pc-windows-msvc/release');
     await run(process.execPath,['scripts/windows-runtime.mjs','--directory',release],options);
     await run('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','scripts/verify-webview2-bundle.ps1','-BuildDir',release],options);
@@ -137,20 +107,13 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
     if(actualVersion!==version&&actualVersion!==version+'.0')throw Error('The actual native executable does not carry the allocated version.');
     const file=path.join(out,'Annex-'+version+'-win32-x64.exe');
     await fs.copyFile(path.join(release,'bundle/nsis',installers[0]),file,1);
-    const nativeSignatureObservations={};
-    const inspect=async(target,label)=>{
-      if(!waived)return verifyWindowsFile(target,{windows,run:nativeRun,powershell,session});
-      const result=await verifyUnsignedNativeFile(target,{verifyUnsignedWindowsFile,powershell});
-      nativeSignatureObservations[label]=result.observation;
-      return result.codeSigning;
-    };
-    const executableEvidence=await inspect(installedExecutable,'executable');
-    const evidence=await inspect(file,'installer');
-    for(const verified of [executableEvidence,evidence]){const problem=evidenceMatchesPolicy(verified,policy,{product,platform:'win32'});if(problem)throw Error(problem);}
+    const [application,setup]=await Promise.all([readPe(installedExecutable),readPe(file)]);
+    if(application?.machine!=='x64'||application.certificateTable||!setup||setup.certificateTable)
+      throw Error('Managed Annex requires the actual unsigned Windows x64 application and unsigned NSIS Setup.');
     for(const lock of dependencyLocks)if(sha256(await fs.readFile(path.join(source,lock)))!==receipt.packagedDependencyLocks[lock])throw Error('Native build changed a dependency lock: '+lock+'.');
-    const artifact=await artifactRecord({out,file,platform:'win32',arch:'x64',kind:'nsis',executable:'annex-desktop.exe',executableSha256:await sha256File(installedExecutable),codeSigning:evidence,executableCodeSigning:executableEvidence});
-    const document={schemaVersion:1,...receipt,mode:waived?'unsigned':'signed',releasePolicySha256:sha256(await fs.readFile(policyFile)),
-      artifacts:[artifact],supplementary:[],nativeInstallAcceptance:'not-run',verification:{nativeVersion:actualVersion,signingSteps:session.steps,nativeSignatureObservations}};
+    const artifact=await artifactRecord({out,file,platform:'win32',arch:'x64',kind:'nsis',executable:'annex-desktop.exe',executableSha256:await sha256File(installedExecutable),codeSigning:unsignedEvidence('managed-release')});
+    const document={schemaVersion:1,...receipt,mode:'unsigned-windows',releasePolicySha256:sha256(policyBytes),
+      artifacts:[artifact],supplementary:[],nativeInstallAcceptance:'not-run',verification:{nativeVersion:actualVersion,applicationArchitecture:application.machine,installerArchitecture:setup.machine}};
     await writeReleaseArtifacts(out,document);return path.join(out,'release-artifacts.json');
   }finally{await fs.rm(work,{recursive:true,force:true});}
 }
