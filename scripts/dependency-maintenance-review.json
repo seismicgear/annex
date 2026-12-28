@@ -30,7 +30,7 @@
       "parents": [
         {
           "name": "ark-crypto-primitives",
-          "version": "0.5.0"
+          "version": "0.5.1"
         }
       ]
     },
