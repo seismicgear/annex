@@ -112,6 +112,16 @@ allow = ["LicenseRef-Annex-Community-2.1"]
 name = "annex-macos-updater"
 allow = ["LicenseRef-Annex-Community-2.1"]
 
+[[licenses.exceptions]]
+name = "annex-browser-media"
+allow = ["LicenseRef-Annex-Community-2.1"]
+[[licenses.exceptions]]
+name = "annex-membership-proof"
+allow = ["LicenseRef-Annex-Community-2.1"]
+[[licenses.exceptions]]
+name = "annex-pq"
+allow = ["LicenseRef-Annex-Community-2.1"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

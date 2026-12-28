@@ -127,7 +127,7 @@ export async function verifyBackports(root = repo, metadata) {
         const node = metadata.resolve?.nodes.find(node => node.id === packages[0].id);
         const buses = metadata.packages.filter(pkg => pkg.name === 'zbus');
         const retired = metadata.packages.filter(pkg => ['zbus_names', 'zvariant', 'zvariant_derive'].includes(pkg.name));
-        if (buses.length !== 1 || buses[0].version !== '6.0.0' || !node?.dependencies.includes(buses[0].id) || retired.length) throw new Error('Single-instance must resolve maintained zbus without the retired wire/name crates');
+        if (buses.length !== 1 || buses[0].version !== '6.9.0' || !node?.dependencies.includes(buses[0].id) || retired.length) throw new Error('Single-instance must resolve maintained zbus without the retired wire/name crates');
       }
       if (entry.name === 'webrtc-dtls') {
         const node = metadata.resolve?.nodes.find(node => node.id === packages[0].id);

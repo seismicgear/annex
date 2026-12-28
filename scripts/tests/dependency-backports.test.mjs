@@ -26,7 +26,7 @@ async function fixture(t) {
   packages.push({ name: 'tauri-plugin-updater', version: '2.14.0', id: 'path:tauri-plugin-updater', source: null, manifest_path: path.join(root, 'vendor/tauri-plugin-updater/Cargo.toml') });
   packages.push({ name: 'zip', version: '9.0.5', id: 'registry:zip', source: 'registry' });
   packages.push({ name: 'tauri-plugin-single-instance', version: '2.5.4', id: 'path:tauri-plugin-single-instance', source: null, manifest_path: path.join(root, 'vendor/tauri-plugin-single-instance/Cargo.toml') });
-  packages.push({ name: 'zbus', version: '6.0.0', id: 'registry:zbus', source: 'registry' });
+  packages.push({ name: 'zbus', version: '6.9.0', id: 'registry:zbus', source: 'registry' });
   packages.push({ name: 'webrtc-dtls', version: '0.10.0', id: 'path:webrtc-dtls', source: null, manifest_path: path.join(root, 'vendor/webrtc-dtls/Cargo.toml') });
   packages.push({ name: 'webrtc-util', version: '0.9.0', id: 'path:webrtc-util', source: null, manifest_path: path.join(root, 'vendor/webrtc-util/Cargo.toml') });
   packages.push({ name: 'nix', version: '0.26.4', id: 'registry:nix', source: 'registry' });
