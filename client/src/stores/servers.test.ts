@@ -5,7 +5,8 @@ import type { SavedServer } from '@/types';
 
 // Track mock calls for assertions
 const mockConnectWs = vi.fn();
-const mockSelectIdentity = vi.fn(async () => {});
+let mockSelectedIdentityId: string | undefined;
+const mockSelectIdentity = vi.fn(async (id: string) => { mockSelectedIdentityId = id; });
 const mockLoadPermissions = vi.fn(async () => {});
 const mockSetApiBaseUrl = vi.fn();
 const mockSaveServer = vi.fn(async () => {});
@@ -45,6 +46,7 @@ vi.mock('@/lib/servers', () => ({
   removeServer: (...args: Parameters<typeof mockRemoveServer>) => mockRemoveServer(...args),
   updateCachedSummary: (...args: Parameters<typeof mockUpdateCachedSummary>) => mockUpdateCachedSummary(...args),
   getServerBySlug: vi.fn(async () => undefined),
+  recordConnection: vi.fn(async () => {}),
 }));
 
 const mockGetServerImage = vi.fn<typeof api.getServerImage>(async () => ({ image_url: null }));
@@ -73,7 +75,7 @@ vi.mock('./identity', () => ({
     () => ({}),
     {
       getState: () => ({
-        identity: { pseudonymId: 'p1', sessionToken: 'session-tok-1' },
+        get identity() { return { id: mockSelectedIdentityId, pseudonymId: 'p1', sessionToken: 'session-tok-1' }; },
         selectIdentity: (...args: Parameters<typeof mockSelectIdentity>) => mockSelectIdentity(...args),
         loadPermissions: (...args: Parameters<typeof mockLoadPermissions>) => mockLoadPermissions(...args),
         cloneForServer: () => mockCloneForServer(),
@@ -162,7 +164,7 @@ describe('servers store', () => {
     mockCreateServerEntry.mockClear();
 
     expect(await useServersStore.getState().beginRemoteRegistration(inviteUrl)).toBe(saved);
-    expect(mockSelectIdentity).toHaveBeenCalledWith('saved-identity');
+    expect(mockSelectIdentity).toHaveBeenCalledWith('saved-identity', expect.any(Function));
     expect(mockCloneForServer).not.toHaveBeenCalled();
     expect(mockCreateServerEntry).not.toHaveBeenCalled();
     expect(mockGetRemoteServerSummary).not.toHaveBeenCalled();
@@ -186,7 +188,7 @@ describe('servers store', () => {
 
     expect(await useServersStore.getState().beginRemoteRegistration(saved.baseUrl)).toBe(saved);
     expect(mockCurrentApiBaseUrl).toBe(saved.baseUrl);
-    expect(mockSelectIdentity).toHaveBeenCalledWith(saved.identityId);
+    expect(mockSelectIdentity).toHaveBeenCalledWith(saved.identityId, expect.any(Function));
     expect(mockConnectWs).toHaveBeenCalledWith('p1', saved.baseUrl, 'session-tok-1');
     expect(mockCloneForServer).not.toHaveBeenCalled();
   });
@@ -272,13 +274,13 @@ describe('servers store', () => {
       cachedSummary: null,
     };
     useServersStore.setState({ servers: [server], activeServerId: null });
-    mockListServers.mockResolvedValue([server]);
+    mockListServers.mockResolvedValue(useServersStore.getState().servers);
 
     await useServersStore.getState().switchServer('srv-1');
 
     expect(mockConnectWs).toHaveBeenCalledWith('p1', 'https://remote.example.com', 'session-tok-1');
     expect(mockSetApiBaseUrl).toHaveBeenCalledWith('https://remote.example.com');
-    expect(mockSelectIdentity).toHaveBeenCalledWith('id-1');
+    expect(mockSelectIdentity).toHaveBeenCalledWith('id-1', expect.any(Function));
   });
 
   // ── removeServer ordering ──
@@ -302,7 +304,7 @@ describe('servers store', () => {
 
     // switchServer should have been called and done the full connect path
     expect(mockSetApiBaseUrl).toHaveBeenCalledWith('https://b.example.com');
-    expect(mockSelectIdentity).toHaveBeenCalledWith('id-2');
+    expect(mockSelectIdentity).toHaveBeenCalledWith('id-2', expect.any(Function));
     expect(mockConnectWs).toHaveBeenCalled();
   });
 
@@ -423,7 +425,8 @@ describe('servers store', () => {
     await backToA;
 
     resolveBImage?.({ image_url: '/b.png' });
-    await pendingB;
+    // A superseded switch reports that a newer connection replaced it.
+    await pendingB.catch(() => {});
 
     expect(useServersStore.getState().activeServerId).toBe('srv-a');
     expect(useServersStore.getState().serverImageUrl).toBe('/a.png');
@@ -458,7 +461,7 @@ describe('switchServer rollback is scoped to the switch that owns the context', 
       activeServerId: 'srv-original',
       switchEpoch: 0,
     });
-    mockListServers.mockResolvedValue([server]);
+    mockListServers.mockResolvedValue(useServersStore.getState().servers);
 
     // Fail the switch, and while it is failing, let a newer switch bump the
     // epoch — exactly what a second click does.
@@ -492,11 +495,12 @@ describe('switchServer rollback is scoped to the switch that owns the context', 
       vrpTopic: '', lastConnectedAt: '2025-01-01', cachedSummary: null,
     };
     useServersStore.setState({
-      servers: [server],
+      servers: [server, { id: 'srv-prev', baseUrl: '', slug: 'prev', label: 'Prev', identityId: 'id-prev', personaId: null, accentColor: '#e63946', vrpTopic: '', lastConnectedAt: '2025-01-01', cachedSummary: null } as typeof server],
       activeServerId: 'srv-prev',
       switchEpoch: 0,
     });
-    mockListServers.mockResolvedValue([server]);
+    mockListServers.mockResolvedValue(useServersStore.getState().servers);
+    mockCurrentApiBaseUrl = '';
     mockLoadPermissions.mockImplementationOnce(async () => {
       throw new Error('permissions failed');
     });

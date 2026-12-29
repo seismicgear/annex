@@ -3,12 +3,7 @@ import { getServerSummary, register, setApiBaseUrl, verifyMembership, joinVoice,
 import { extractErrorMessage } from '@/api/core';
 
 function okJsonResponse(body: unknown): Response {
-  return {
-    ok: true,
-    status: 200,
-    json: async () => body,
-    text: async () => JSON.stringify(body),
-  } as Response;
+  return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
 describe('request header behavior', () => {
@@ -60,11 +55,12 @@ describe('request header behavior', () => {
         okJsonResponse({
           ok: true,
           pseudonymId: 'pseudo-123',
+          assertionRef: 'pq3:3c3d81cc0c2dcf15a163f73bec40b528699ba1080b748a860c1e3caf8bcbb56d',
         }),
       );
 
     await register('0xdeadbeef', 2, 99);
-    await verifyMembership('0xroot', '0xcommitment', 'annex:test:v1', {}, ['1']);
+    await verifyMembership('1111111111111111111111111111111111111111111111111111111111111111', '2222222222222222222222222222222222222222222222222222222222222222', 'annex:test:v1', { protocol: 'annex-membership-stark-v3', suite: 'plonky3-0.8.0-hiding-fri-goldilocks5-sha512', circuit: 'membership_v2', program_sha256: 'b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea', proof: 'AAAA' }, [BigInt('0x1111111111111111111111111111111111111111111111111111111111111111').toString(), BigInt('0x2222222222222222222222222222222222222222222222222222222222222222').toString(), '0', '0', '0'], { nullifierHex: '33'.repeat(32), topicHashHex: '44'.repeat(32), challengeHex: '55'.repeat(32) });
 
     const registerInit = vi.mocked(global.fetch).mock.calls[0][1];
     const verifyInit = vi.mocked(global.fetch).mock.calls[1][1];
@@ -95,13 +91,7 @@ describe('x-annex-zk-proof header (server contract)', () => {
     // Shape MUST match the server's ZkProofPayload (proof + root_hex +
     // commitment_hex required). This is what verify_zk_membership_header
     // base64-decodes and deserializes.
-    const payload = JSON.stringify({
-      proof: { pi_a: ['1', '2', '3'] },
-      root_hex: '0xroot',
-      commitment_hex: '0xcommit',
-      protocolVersion: 'v1',
-      publicSignals: ['1', '2'],
-    });
+    const payload = "{\"version\":3,\"protocolVersion\":\"v2\",\"root_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"commitment_hex\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"topic\":\"annex-auth\",\"publicSignals\":[\"7719472615821079694904732333912527190217998977709370935963838933860875309329\",\"15438945231642159389809464667825054380435997955418741871927677867721750618658\",\"0\",\"0\",\"0\"],\"proof\":{\"protocol\":\"annex-membership-stark-v3\",\"suite\":\"plonky3-0.8.0-hiding-fri-goldilocks5-sha512\",\"circuit\":\"membership_v2\",\"program_sha256\":\"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea\",\"proof\":\"AAAA\"},\"assertionRef\":\"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691\"}";
     setZkProofPayload(payload);
 
     vi.mocked(global.fetch).mockResolvedValue(okJsonResponse({ status: 'joined' }));
@@ -119,13 +109,8 @@ describe('x-annex-zk-proof header (server contract)', () => {
     const headers = init?.headers as Headers;
     const headerVal = headers.get('x-annex-zk-proof');
     expect(headerVal).toBeTruthy();
-    // Regression: the header must be base64, NOT raw JSON (raw starts with '{').
-    expect(headerVal!.startsWith('{')).toBe(false);
-    // Base64-decoding must yield the full payload with the required fields.
-    const decoded = JSON.parse(atob(headerVal!)) as Record<string, unknown>;
-    expect(decoded.root_hex).toBe('0xroot');
-    expect(decoded.commitment_hex).toBe('0xcommit');
-    expect(decoded.proof).toBeTruthy();
+    // Current contract: the header carries only the pq3 assertion reference, never the proof payload.
+    expect(headerVal).toBe("pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691");
   });
 });
 

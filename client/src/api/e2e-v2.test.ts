@@ -10,7 +10,7 @@ const state = () => ({ version: 2, server_identity: `annex-server:${'a'.repeat(6
   has_key: true, rotation_required: false, legacy_history_available: false, max_epoch: 1 });
 const pub = publicKeyFromSecret(new Uint8Array(32).fill(9));
 const member = () => ({ pseudonym_id: 'alice', device_id: deviceIdForPublicKey(pub),
-  x25519_pub_hex: toHex(pub), device_certificate: null, certificate_sha256: 'c'.repeat(64), has_current_wrap: false });
+  x25519_pub_hex: toHex(pub), ml_kem768_pub_hex: 'd'.repeat(2368), device_certificate: null, certificate_sha256: 'c'.repeat(64), has_current_wrap: false });
 const directory = () => ({ ...state(), member_keys: [member()], missing_current_devices: [member()],
   manifest: { head_seq: 0, head_hash: '', genesis_hash: null, join_policy: 'eligible_self_join', history_policy: 'all_members',
     e2e_enabled: true, members: [], revoked_devices: [] },
@@ -54,15 +54,18 @@ describe('v2 key-service response validation', () => {
 describe('bound encryption credential context', () => {
   it('rejects a late response after switching servers and does not make a second request to the new server', async () => {
     const core = await import('./core');
-    const { boundE2eApiV2 } = await import('./e2e-v2');
+    const { workerE2eApiV2 } = await import('@/lib/e2e-api-v2');
     let release!: (value: Response) => void;
     const fetch = vi.fn((url: string) => String(url).endsWith('/key-status')
       ? new Promise<Response>(resolve => { release = resolve; })
       : Promise.reject(new Error('No upload grant required by this test')));
     vi.stubGlobal('fetch', fetch);
     core.setApiBaseUrl('https://a.example'); core.setSessionToken('token-a', 'alice');
-    const api = boundE2eApiV2('alice');
+    const ctx = core.getCredentialContext();
+    const assertCurrent = () => { if (!core.isCredentialContextCurrent(ctx)) throw new core.StaleCredentialContextError('E2E request'); };
+    const api = workerE2eApiV2('alice', { context: ctx, assertCurrent, request: (path, options) => core.request(path, options), observe: () => {} });
     const pending = api.getState('channel');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
     core.setApiBaseUrl('https://b.example'); core.setSessionToken('token-b', 'bob');
     release(new Response(JSON.stringify(state()), { status: 200 }));
     await expect(pending).rejects.toThrow('no longer current');

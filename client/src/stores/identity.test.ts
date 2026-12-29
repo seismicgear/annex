@@ -4,7 +4,7 @@ import type { IdentityInfo } from '@/types';
 
 const mockSetSessionToken = vi.fn();
 const mockSetZkProofPayload = vi.fn();
-const mockGetCurrentRoot = vi.fn(async () => ({ rootHex: 'ROOT', leafCount: 1 }));
+const mockGetCurrentRoot = vi.fn(async () => ({ rootHex: '1111111111111111111111111111111111111111111111111111111111111111', leafCount: 1 }));
 const mockListIdentities = vi.fn<typeof db.listIdentities>(async () => []);
 const mockGetIdentity = vi.fn<typeof db.getIdentity>(async () => undefined);
 const mockImportIdentity = vi.fn<typeof db.importIdentity>(async (json: string) => JSON.parse(json));
@@ -40,6 +40,7 @@ vi.mock('@/lib/api', () => ({
 }));
 
 vi.mock('@/lib/db', () => ({
+  recordIdentityUse: vi.fn(async (_id: string, _at: string, assertCurrent: () => void) => { assertCurrent(); }),
   listIdentities: (...args: Parameters<typeof mockListIdentities>) => mockListIdentities(...args),
   getIdentity: (...args: Parameters<typeof mockGetIdentity>) => mockGetIdentity(...args),
   saveIdentity: (...args: Parameters<typeof mockSaveIdentity>) => mockSaveIdentity(...args),
@@ -88,7 +89,7 @@ describe('identity store — API auth state sync', () => {
 
   it('loadIdentities sets token when ready identity has a sessionToken', async () => {
     mockListIdentities.mockResolvedValueOnce([
-      { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' },
+      { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' },
     ]);
 
     const { useIdentityStore } = await import('./identity');
@@ -103,7 +104,7 @@ describe('identity store — API auth state sync', () => {
     mockSetSessionToken.mockClear();
 
     mockListIdentities.mockResolvedValueOnce([
-      { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: null, commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' },
+      { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: null, commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' },
     ]);
 
     const { useIdentityStore } = await import('./identity');
@@ -118,7 +119,7 @@ describe('identity store — API auth state sync', () => {
     mockSetSessionToken.mockClear();
 
     mockListIdentities.mockResolvedValueOnce([
-      { id: '2', sk: 'def', pseudonymId: null, sessionToken: null, commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: '', leafIndex: null, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' },
+      { id: '2', sk: 'def', pseudonymId: null, sessionToken: null, commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: '', leafIndex: null, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' },
     ]);
 
     const { useIdentityStore } = await import('./identity');
@@ -145,7 +146,7 @@ describe('identity store — API auth state sync', () => {
     vi.resetModules();
     mockSetSessionToken.mockClear();
 
-    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockGetIdentity.mockResolvedValueOnce(identity);
 
     const { useIdentityStore } = await import('./identity');
@@ -159,7 +160,7 @@ describe('identity store — API auth state sync', () => {
     vi.resetModules();
     mockSetSessionToken.mockClear();
 
-    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: null, commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: null, commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockGetIdentity.mockResolvedValueOnce(identity);
 
     const { useIdentityStore } = await import('./identity');
@@ -173,7 +174,7 @@ describe('identity store — API auth state sync', () => {
     vi.resetModules();
     mockSetSessionToken.mockClear();
 
-    const identity = { id: '2', sk: 'def', pseudonymId: null, sessionToken: null, commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: '', leafIndex: null, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const identity = { id: '2', sk: 'def', pseudonymId: null, sessionToken: null, commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: '', leafIndex: null, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockGetIdentity.mockResolvedValueOnce(identity);
 
     const { useIdentityStore } = await import('./identity');
@@ -204,7 +205,7 @@ describe('identity store — API auth state sync', () => {
 
     // Set up an identity with a pseudonymId (simulating an active session)
     useIdentityStore.setState({
-      identity: { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' },
+      identity: { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' },
       phase: 'ready',
     });
 
@@ -222,7 +223,7 @@ describe('identity store — API auth state sync', () => {
     mockSetSessionToken.mockClear();
     mockListIdentities.mockResolvedValueOnce([]);
 
-    const imported = { id: '3', sk: 'ghi', pseudonymId: 'p3', sessionToken: 'tok3', commitmentHex: 'c3', roleCode: 0, nodeId: 3, serverSlug: 's3', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const imported = { id: '3', sk: 'ghi', pseudonymId: 'p3', sessionToken: 'tok3', commitmentHex: 'c3', roleCode: 0, nodeId: 3, serverSlug: 's3', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockImportIdentity.mockResolvedValueOnce(imported);
 
     const { useIdentityStore } = await import('./identity');
@@ -236,7 +237,7 @@ describe('identity store — API auth state sync', () => {
     mockSetSessionToken.mockClear();
     mockListIdentities.mockResolvedValueOnce([]);
 
-    const imported = { id: '4', sk: 'jkl', pseudonymId: null, sessionToken: null, commitmentHex: 'c4', roleCode: 0, nodeId: 4, serverSlug: '', leafIndex: null, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const imported = { id: '4', sk: 'jkl', pseudonymId: null, sessionToken: null, commitmentHex: 'c4', roleCode: 0, nodeId: 4, serverSlug: '', leafIndex: null, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockImportIdentity.mockResolvedValueOnce(imported);
 
     const { useIdentityStore } = await import('./identity');
@@ -250,8 +251,8 @@ describe('identity store — API auth state sync', () => {
     mockSetSessionToken.mockClear();
 
     mockListIdentities.mockResolvedValueOnce([
-      { id: '1', sk: 'a', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '2024-01-01', lastUsedAt: '2024-01-01' },
-      { id: '2', sk: 'b', pseudonymId: 'p2', sessionToken: 'tok2', commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: 's2', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '2024-01-02', lastUsedAt: '2024-06-01' },
+      { id: '1', sk: 'a', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '2024-01-01', lastUsedAt: '2024-01-01' },
+      { id: '2', sk: 'b', pseudonymId: 'p2', sessionToken: 'tok2', commitmentHex: 'c2', roleCode: 0, nodeId: 2, serverSlug: 's2', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '2024-01-02', lastUsedAt: '2024-06-01' },
     ]);
 
     const { useIdentityStore } = await import('./identity');
@@ -266,7 +267,7 @@ describe('identity store — API auth state sync', () => {
     vi.resetModules();
     mockSetSessionToken.mockClear();
 
-    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' };
+    const identity = { id: '1', sk: 'abc', pseudonymId: 'p1', sessionToken: 'tok1', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's1', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' };
     mockGetIdentity.mockResolvedValueOnce(identity);
 
     const { useIdentityStore } = await import('./identity');
@@ -295,7 +296,7 @@ describe('identity store — API auth state sync', () => {
 
     // Simulate: permissions from server A (pseudonym 'p-old'), now on server B (pseudonym 'p-new')
     useIdentityStore.setState({
-      identity: { id: '1', sk: 'abc', pseudonymId: 'p-new', sessionToken: 'tok', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's2', leafIndex: 0, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }), createdAt: '' },
+      identity: { id: '1', sk: 'abc', pseudonymId: 'p-new', sessionToken: 'tok', commitmentHex: 'c1', roleCode: 0, nodeId: 1, serverSlug: 's2', leafIndex: 0, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}', createdAt: '' },
       permissions: { pseudonymId: 'p-old', capabilities: { can_voice: true, can_moderate: true } } as unknown as IdentityInfo,
       permissionsStatus: 'ready',
       permissionsPseudonymId: 'p-old',
@@ -374,7 +375,7 @@ describe('identity store — a corrupt cached proof must not open the door', () 
     vi.resetModules();
     mockGetCurrentRoot.mockRejectedValueOnce(new Error('offline'));
     mockListIdentities.mockResolvedValueOnce([
-      { ...base, zkProofPayload: JSON.stringify({ root_hex: 'ROOT' }) },
+      { ...base, zkProofPayload: '{"version":3,"protocolVersion":"v2","root_hex":"1111111111111111111111111111111111111111111111111111111111111111","commitment_hex":"2222222222222222222222222222222222222222222222222222222222222222","topic":"annex-auth","publicSignals":["7719472615821079694904732333912527190217998977709370935963838933860875309329","15438945231642159389809464667825054380435997955418741871927677867721750618658","0","0","0"],"proof":{"protocol":"annex-membership-stark-v3","suite":"plonky3-0.8.0-hiding-fri-goldilocks5-sha512","circuit":"membership_v2","program_sha256":"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea","proof":"AAAA"},"assertionRef":"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691"}' },
     ]);
 
     const { useIdentityStore } = await import('./identity');

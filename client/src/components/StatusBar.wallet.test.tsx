@@ -55,8 +55,10 @@ describe('Annex backup destination', () => {
     expect(state.file).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Retry Array backup' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Export backup file instead' }));
-    await waitFor(() => expect(state.file).toHaveBeenCalledTimes(1));
-    await screen.findByText('Identity exported to /tmp/annex-backup.json');
+    // File export now opens the encrypted identity backup dialog; nothing is written until the user creates it.
+    await screen.findByRole('dialog', { name: 'Encrypted identity backup' });
+    expect(state.file).not.toHaveBeenCalled();
+    expect(state.save).toHaveBeenCalledTimes(1);
   });
 
   it('does not silently switch a dead managed connection to file storage', async () => {
@@ -73,7 +75,9 @@ describe('Annex backup destination', () => {
     state.status.mockResolvedValue({ managedBy: null, paired: false, available: false, accountLabel: null, message: null });
     render(<StatusBar />);
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
-    await waitFor(() => expect(state.file).toHaveBeenCalledTimes(1));
+    // Standalone launches export through the encrypted identity backup dialog.
+    await screen.findByRole('dialog', { name: 'Encrypted identity backup' });
+    expect(state.file).not.toHaveBeenCalled();
     expect(state.save).not.toHaveBeenCalled();
   });
 

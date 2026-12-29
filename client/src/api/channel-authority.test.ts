@@ -55,6 +55,7 @@ describe('explicit channel authority API', () => {
     let resolve!: (response: Response) => void;
     const fetch = vi.fn((url: string) => url.includes('/authority-peers/') ? new Promise<Response>(done => { resolve = done; }) : Promise.resolve(json({ token: 'grant', expiresInSecs: 300 })));
     const { api, core } = await setup(fetch); const pending = api.listAuthorityChannels('alice', peer);
+    await vi.waitFor(() => expect(resolve).toBeTypeOf('function'));
     core.setApiBaseUrl('https://another.example'); core.setSessionToken('another-token', 'alice');
     resolve(json({ peer, channels: [channel], next_after_channel_id: null }));
     await expect(pending).rejects.toThrow('superseded');

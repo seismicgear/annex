@@ -25,7 +25,7 @@ vi.mock('../lib/host-tunnel', async importOriginal => ({
 afterEach(() => { fixture.Tunnel.instances = []; vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('hosted transfer flow control', () => {
-  const url = 'https://www.monolithannex.com/host/' + 'a'.repeat(64) + '/api/file';
+  const url = 'https://www.monolithannex.com/host/' + 'a'.repeat(64) + '/pq/' + 'b'.repeat(64) + '/' + '0'.repeat(15) + '1/' + 'c'.repeat(64) + '/authority/' + 'd'.repeat(64) + '/' + '0'.repeat(15) + '1' + '/api/file';
   it('bounds an upload by recipient credit and acknowledges downloaded bytes', async () => {
     const directFetch = vi.fn(); vi.stubGlobal('fetch', directFetch);
     const result = transportFetch(url, { method: 'POST', body: new Uint8Array(5 * 64 * 1024) });

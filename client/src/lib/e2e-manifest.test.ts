@@ -1,22 +1,79 @@
 // @vitest-environment node
 import { readFileSync } from 'node:fs';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { certificateDigest } from './device-certificate';
-import { applyManifestEvent, checkManifestPin, checkManifestRecipient, emptyManifest, manifestProjection,
-  parseManifestEvent, verifyWrapAuthorization, type VerifiedManifest } from './e2e-manifest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { certificateDigest, installDeviceProofSource } from './device-certificate';
+import { installDeviceAuthorityResolver, installDeviceAuthorityRootSource } from './device-authority';
+import { verifyManifestHeadWitness, type VerifiedManifestHead } from './manifest-head';
+import {
+  applyManifestEvent, bindManifestHead, checkManifestPin, checkManifestRecipient, emptyManifest, manifestProjection,
+  parseManifestEvent, verifyWrapAuthorization, wrapAuthorizationDigest, type VerifiedManifest,
+} from './e2e-manifest';
 
-// Real pinned proof computation runs directly in this Node test environment.
+// Real pinned PQ STARK proof computation runs directly in this Node test environment.
 vi.mock('./membership-verification', () => import('./membership-verification-core'));
 
-// Genuine independently generated registry proofs, Ed25519 events, and Node
-// X25519 sealed wraps. This file contains no signing/decryption secrets.
+// Test-only v2 public fixture with genuine STARK proofs, dual Ed25519+ML-DSA-87
+// events, and wrap authorizations. Contains no signing/decryption secrets.
 const fixture = JSON.parse(readFileSync(new URL('./__fixtures__/signed-manifest-public.json', import.meta.url), 'utf8'));
 const states = new Map<number, VerifiedManifest>();
+let headWitness: VerifiedManifestHead | null = null;
+
+function ensureNodeTestEnv() {
+  if (!globalThis.navigator?.locks) {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        ...(globalThis.navigator ?? {}),
+        locks: {
+          request: async (name: string, optsOrCb: unknown, maybeCb?: unknown) => {
+            const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as (lock: { name: string }) => Promise<unknown>;
+            return cb({ name });
+          },
+        },
+      },
+    });
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (raw.includes('membership_proof_bg.wasm')) {
+      const fsPath = raw.replace(/^\/@fs\//, '').replace(/^file:\/\/\//, '').split('?')[0];
+      const bytes = readFileSync(fsPath);
+      return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+}
+
 beforeAll(async () => {
+  ensureNodeTestEnv();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime((fixture.fixture_time_sec + 5) * 1000);
+  installDeviceAuthorityRootSource(async id => (id === fixture.owner_root.server_identity ? fixture.owner_root : null));
+  installDeviceAuthorityResolver(async () => fixture.authority_evidence);
+  installDeviceProofSource(async ref => {
+    const raw = fixture.membership_proofs[ref.sha256];
+    if (raw) return raw;
+    throw new Error('Unknown proof reference: ' + ref.sha256);
+  });
+  const last = fixture.events[fixture.events.length - 1];
+  headWitness = await verifyManifestHeadWitness(fixture.head_witnesses[String(last.seq)], {
+    authorityIdentity: fixture.authority_identity, channelId: fixture.channel_id,
+    seq: last.seq, hash: last.event_hash, genesis: fixture.events[0].event_hash,
+  });
   let state = emptyManifest(fixture.authority_identity, fixture.channel_id);
   states.set(0, state);
-  for (const event of fixture.events) { state = await applyManifestEvent(state, event); states.set(event.seq, state); }
-}, 30000);
+  for (const event of fixture.events) {
+    state = await applyManifestEvent(state, event, headWitness);
+    states.set(event.seq, state);
+  }
+  bindManifestHead(states, state, headWitness);
+}, 60000);
+
+afterAll(() => {
+  headWitness?.close();
+  vi.useRealTimers();
+});
 
 describe('member-signed channel authorization', () => {
   it('independently verifies two actual ownership proofs and reconstructs all nine signed transitions', () => {
@@ -55,8 +112,11 @@ describe('member-signed channel authorization', () => {
   });
   it('never seals to a merely certified server-injected outsider', () => {
     const cert = fixture.certificates[1];
-    const recipient = { pseudonym_id: cert.pseudonym_id, device_id: cert.device_id, x25519_pub_hex: cert.x25519_pub_hex,
-      device_certificate: cert, certificate_sha256: certificateDigest(cert), has_current_wrap: false };
+    const recipient = {
+      pseudonym_id: cert.pseudonym_id, device_id: cert.device_id,
+      x25519_pub_hex: cert.x25519_pub_hex, ml_kem768_pub_hex: cert.ml_kem768_pub_hex,
+      device_certificate: cert, certificate_sha256: certificateDigest(cert), has_current_wrap: false,
+    };
     expect(() => checkManifestRecipient(states.get(1)!, recipient)).toThrow('outside');
     expect(() => checkManifestRecipient(states.get(2)!, recipient)).not.toThrow();
     expect(() => checkManifestRecipient(states.get(2)!, { ...recipient, device_certificate: null })).toThrow('outside');
@@ -72,7 +132,9 @@ describe('member-signed channel authorization', () => {
     const state = states.get(2)!;
     const ciphertext = Buffer.from(wraps[0].wrapped_key_b64, 'base64'); ciphertext[50] ^= 1;
     expect(() => verifyWrapAuthorization(receipt, state, { ...wraps[0], wrapped_key_b64: ciphertext.toString('base64') }, 1, receipt.key_id)).toThrow('wrap bytes');
-    expect(() => verifyWrapAuthorization({ ...receipt, signature_hex: '00'.repeat(64) }, state, wraps[0], 1, receipt.key_id)).toThrow('signature');
+    const badSig = { ...receipt, signature_hex: '00'.repeat(64) };
+    expect(() => verifyWrapAuthorization(badSig, state, wraps[0], 1, receipt.key_id)).toThrow('digest');
+    expect(() => verifyWrapAuthorization({ ...badSig, authorization_sha256: wrapAuthorizationDigest(badSig) }, state, wraps[0], 1, receipt.key_id)).toThrow('signature');
     expect(() => verifyWrapAuthorization(receipt, state, wraps[0], 2, receipt.key_id)).toThrow('another channel');
     expect(() => verifyWrapAuthorization(receipt, state, { ...wraps[0], recipient_device_id: '00'.repeat(32) }, 1, receipt.key_id)).toThrow('wrap bytes');
     expect(() => verifyWrapAuthorization(receipt, states.get(3)!, wraps[0], 1, receipt.key_id)).toThrow('manifest');
