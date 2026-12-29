@@ -62,6 +62,7 @@ describe('credentials are bound to one (server, identity) context', () => {
 
     // The refresh leaves for A and does not come back yet.
     const inFlight = core.refreshSessionToken();
+    await vi.waitFor(() => expect(fetchMock.mock.calls.some(c => String(c[0]).includes('/api/session/refresh'))).toBe(true));
     const refreshCalls = fetchMock.mock.calls.filter(
       (c) => String(c[0]).includes('/api/session/refresh'),
     );
@@ -104,7 +105,7 @@ describe('credentials are bound to one (server, identity) context', () => {
 
     core.setApiBaseUrl(A);
     core.setSessionToken('A-token', 'alice');
-    core.setZkProofPayload('{"root_hex":"aa"}');
+    core.setZkProofPayload("{\"version\":3,\"protocolVersion\":\"v2\",\"root_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"commitment_hex\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"topic\":\"annex-auth\",\"publicSignals\":[\"7719472615821079694904732333912527190217998977709370935963838933860875309329\",\"15438945231642159389809464667825054380435997955418741871927677867721750618658\",\"0\",\"0\",\"0\"],\"proof\":{\"protocol\":\"annex-membership-stark-v3\",\"suite\":\"plonky3-0.8.0-hiding-fri-goldilocks5-sha512\",\"circuit\":\"membership_v2\",\"program_sha256\":\"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea\",\"proof\":\"AAAA\"},\"assertionRef\":\"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691\"}");
     expect(core.authHeaders('alice').Authorization).toBe('Bearer A-token');
 
     core.setApiBaseUrl(B);

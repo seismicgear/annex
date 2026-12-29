@@ -592,7 +592,7 @@ describe('channels store', () => {
     expect(useChannelsStore.getState().unreadCounts.B).toBe(1);
   });
 
-  it('routes a transcription frame to the voice store instead of dropping it', async () => {
+  it('drops a legacy transcription signaling frame because captions arrive through native media', async () => {
     // The boundary that was not crossed. The server transcribes call audio
     // and sends `transcription` frames to every participant; `handleFrame`
     // had no branch for them, so each one arrived, passed validation, matched
@@ -631,12 +631,8 @@ describe('channels store', () => {
       text: 'can everyone hear me',
     });
 
-    expect(mockAppendTranscript).toHaveBeenCalledTimes(1);
-    expect(mockAppendTranscript.mock.calls[0][0]).toMatchObject({
-      channelId: 'voice-1',
-      speakerPseudonym: 'p2',
-      text: 'can everyone hear me',
-    });
+    expect(mockAppendTranscript).not.toHaveBeenCalled();
+    expect(useChannelsStore.getState().activeChannelId).toBe('A');
   });
 
   it('keeps clientRequestId on the confirmed message so its React key is stable', async () => {

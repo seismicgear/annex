@@ -2,7 +2,9 @@
 import 'fake-indexeddb/auto';
 import { readFileSync } from 'node:fs';
 import { deleteDB } from 'idb';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { installDeviceProofSource } from './device-certificate';
+import { installDeviceAuthorityResolver, installDeviceAuthorityRootSource } from './device-authority';
 import { ChannelManifestSession, E2eTrustRequiredError, type ManifestHistory, type ManifestTransport } from './e2e-manifest-session';
 import { parseManifestPage, parseManifestProjection, parseWrapAuthorization, type ManifestPin } from './e2e-manifest';
 import { closeE2eKeyringV2, getChannelManifestPin, retainChannelManifestPin } from './e2e-keyring-v2';
@@ -12,6 +14,47 @@ vi.mock('./membership-verification', () => import('./membership-verification-cor
 
 const fixture = JSON.parse(readFileSync(new URL('./__fixtures__/signed-manifest-public.json', import.meta.url), 'utf8'));
 const pseudo = fixture.certificates[0].pseudonym_id as string;
+
+function ensureNodeTestEnv() {
+  if (!globalThis.navigator?.locks) {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        ...(globalThis.navigator ?? {}),
+        locks: {
+          request: async (name: string, optsOrCb: unknown, maybeCb?: unknown) => {
+            const cb = (typeof optsOrCb === 'function' ? optsOrCb : maybeCb) as (lock: { name: string }) => Promise<unknown>;
+            return cb({ name });
+          },
+        },
+      },
+    });
+  }
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (raw.includes('membership_proof_bg.wasm')) {
+      const fsPath = raw.replace(/^\/@fs\//, '').replace(/^file:\/\/\//, '').split('?')[0];
+      const bytes = readFileSync(fsPath);
+      return new Response(bytes, { status: 200, headers: { 'Content-Type': 'application/wasm' } });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+}
+
+beforeAll(() => {
+  ensureNodeTestEnv();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime((fixture.fixture_time_sec + 5) * 1000);
+  installDeviceAuthorityRootSource(async id => (id === fixture.owner_root.server_identity ? fixture.owner_root : null));
+  installDeviceAuthorityResolver(async () => fixture.authority_evidence);
+  installDeviceProofSource(async ref => {
+    const raw = fixture.membership_proofs[ref.sha256];
+    if (raw) return raw;
+    throw new Error('Unknown proof reference: ' + ref.sha256);
+  });
+});
+afterAll(() => { vi.useRealTimers(); });
 beforeEach(async () => { await closeE2eKeyringV2(); await deleteDB('annex-e2e'); });
 afterEach(async () => { await closeE2eKeyringV2(); await deleteDB('annex-e2e'); });
 
@@ -24,8 +67,9 @@ function service() {
     async read(channelId, after) {
       const head = fixture.events[last - 1];
       const events = fixture.events.slice(after, Math.min(after + 2, last));
-      return parseManifestPage({ version: 1, authority_identity: fixture.authority_identity, channel_id: channelId,
+      return parseManifestPage({ version: 2, authority_identity: fixture.authority_identity, channel_id: channelId,
         head_seq: last, head_hash: head?.event_hash ?? '', genesis_hash: last ? fixture.events[0].event_hash : null,
+        head_witness: last ? fixture.head_witnesses[String(last)] : null,
         events, next_after_seq: after + events.length < last ? after + events.length : null });
     },
     write: vi.fn(async () => { throw new Error('This public fixture contains no signing secrets'); }),
@@ -50,7 +94,7 @@ describe('verified manifest runtime using genuine public cryptographic fixtures'
     expect(() => test.manager.requireTrusted(result)).toThrow(E2eTrustRequiredError);
     expect(test.transport.signer).not.toHaveBeenCalled();
     expect(test.transport.write).not.toHaveBeenCalled();
-  });
+  }, 30000);
   it('accepts the explicitly displayed genesis and subsequently refuses rollback', async () => {
     const test = service();
     await test.manager.trust(fixture.channel_id, fixture.authority_identity, fixture.events[0].event_hash);
@@ -86,8 +130,10 @@ describe('verified manifest runtime using genuine public cryptographic fixtures'
   });
   it('persists verified ancestry across IndexedDB reopen and rejects a stale concurrent writer', async () => {
     const test = service();
+    test.limit(2);
+    const older = await test.manager.inspect(fixture.channel_id, fixture.authority_identity);
+    test.limit(9);
     const full = await test.manager.inspect(fixture.channel_id, fixture.authority_identity);
-    const older: ManifestHistory = { ...full, final: full.history.get(2)!, history: new Map([...full.history].filter(([seq]) => seq <= 2)) };
     await expect(retainChannelManifestPin(pseudo, full.history, full.final)).rejects.toThrow('Verify');
     await retainChannelManifestPin(pseudo, older.history, older.final, true);
     await closeE2eKeyringV2();

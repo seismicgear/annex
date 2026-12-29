@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { E2eChannelManagerV2 } from './e2e-manager-v2';
 import { E2eKeyPendingError } from './e2e-channel';
-import { encryptContent, publicKeyFromSecret, sealTo, toBase64, utf8 } from './e2e';
+import { encryptContent, sealTo, toBase64, toHex, utf8 } from './e2e';
+import { certificateDigest, DEVICE_CERTIFICATE_SUITE, type DeviceCertificate } from './device-certificate';
+import { xwingKeyPair } from './post-quantum';
 import { channelKeyId, deviceIdForPublicKey, openChannelKeyV2 } from './e2e-v2';
 import type {
   ChannelKeyState, ChannelWrapCommit, DeviceKeyWrap, E2eApiV2, E2eKeyringV2,
@@ -19,6 +21,7 @@ const reference = (epoch: number, key: string) => `${epoch}:${key}`;
 class Protocol {
   members = new Set(['alice', 'bob']);
   devices = new Map<string, MemberDeviceKey>();
+  certs = new Map<string, { cert: DeviceCertificate; sha: string }>();
   epochs = new Map<number, string>();
   wraps = new Map<string, Map<string, DeviceKeyWrap>>();
   legacyWraps = new Map<string, Map<string, DeviceKeyWrap>>();
@@ -55,8 +58,10 @@ class Protocol {
         const id = deviceIdForPublicKey(Uint8Array.from(publicKey.match(/../g)!, byte => Number.parseInt(byte, 16)));
         const entry = tuple(pid, id), created = !this.devices.has(entry);
         if (created) {
+          const meta = this.certs.get(id);
+          if (!meta) throw new Error('missing test cert for ' + id);
           this.devices.set(entry, { pseudonym_id: pid, device_id: id, x25519_pub_hex: publicKey,
-            device_certificate: null, certificate_sha256: '0'.repeat(64), has_current_wrap: false });
+            ml_kem768_pub_hex: meta.cert.ml_kem768_pub_hex, device_certificate: meta.cert, certificate_sha256: meta.sha, has_current_wrap: false });
           this.state.revision++;
         }
         return { device_id: id, created, affected_channels: [] };
@@ -77,7 +82,7 @@ class Protocol {
           .sort((a, b) => a.epoch - b.epoch || a.key_id.localeCompare(b.key_id));
         // This simulator tests key races below the independently tested signed
         // API boundary; it does not pretend these synthetic members are certified.
-        return { ...this.state, manifest: { head_seq: 0, head_hash: '', genesis_hash: null, join_policy: 'eligible_self_join',
+        return { ...this.state, manifest: { head_seq: 1, head_hash: 'a'.repeat(64), genesis_hash: 'a'.repeat(64), join_policy: 'eligible_self_join',
           history_policy: 'all_members', e2e_enabled: true, members: [], revoked_devices: [] },
           member_keys: this.eligible(), missing_current_devices: this.eligible().filter(value => !value.has_current_wrap),
           historical_epochs: history.slice(0, size), next_history_after_epoch: history.length > size ? history[size - 1].epoch : null,
@@ -121,7 +126,13 @@ class Protocol {
         for (const wrap of request.wraps) {
           const target = tuple(wrap.recipient_pseudonym_id, wrap.recipient_device_id);
           if (stored.has(target)) continue;
-          stored.set(target, { epoch: request.epoch, key_id: request.key_id, authority_namespace: AUTHORITY, authorization: null,
+          const senderMeta = this.certs.get(request.sender_device_id)!;
+          const authorization = { version: 2 as const, authority_identity: AUTHORITY, channel_id: CHANNEL, operation: request.operation,
+            manifest_seq: 1, manifest_hash: 'a'.repeat(64), epoch: request.epoch, key_id: request.key_id,
+            sender_pseudonym_id: pid, sender_device_id: request.sender_device_id, sender_certificate_sha256: senderMeta.sha,
+            wrap_digests: request.wraps.map(w => [w.recipient_pseudonym_id, w.recipient_device_id, this.certs.get(w.recipient_device_id)!.sha, '0'.repeat(64)] as [string, string, string, string]),
+            signature_hex: '0'.repeat(128), ml_dsa87_signature_hex: '0'.repeat(9254) };
+          stored.set(target, { epoch: request.epoch, key_id: request.key_id, authority_namespace: AUTHORITY, authorization,
             sender_pseudonym_id: pid, sender_device_id: request.sender_device_id,
             recipient_device_id: wrap.recipient_device_id, wrapped_key_b64: wrap.wrapped_key_b64 });
           inserted++;
@@ -137,15 +148,41 @@ class Protocol {
   }
 }
 
-function local(byte: number) {
+function makeTestCert(pid: string, dev: LocalEncryptionDevice, generation: number): DeviceCertificate {
+  return {
+    version: 2, suite: DEVICE_CERTIFICATE_SUITE, server_identity: SERVER, tenant: 'test', audience: 'annex-device-ownership',
+    purpose: 'annex-device-ownership', trust_epoch: 1, issuer_key_id: '1'.repeat(64), authority_checkpoint_sha256: '2'.repeat(64),
+    topic: 'annex-device-ownership', pseudonym_id: pid, device_id: dev.deviceId,
+    x25519_pub_hex: toHex(dev.publicKey), ml_kem768_pub_hex: toHex(dev.mlKemPublicKey),
+    ed25519_pub_hex: '3'.repeat(64), ml_dsa87_pub_hex: '4'.repeat(5184),
+    root_hex: '5'.repeat(64), commitment_hex: '6'.repeat(64), nullifier_hex: '7'.repeat(64),
+    generation, previous_certificate_sha256: null,
+    proof: { protocol: 'annex-membership-stark-v3', suite: 'plonky3-0.8.0-hiding-fri-goldilocks5-sha512', circuit: 'membership_v2', program_sha256: '8'.repeat(64), sha256: '9'.repeat(64) },
+    public_signals: ['0', '0', '0', '0', '0'],
+    signature_hex: '0'.repeat(128), ml_dsa87_signature_hex: '0'.repeat(9254), issuer_signature_hex: '0'.repeat(9382),
+  };
+}
+function local(server: Protocol, pid: string, byte: number) {
   const secrets: Uint8Array[] = [new Uint8Array(32).fill(byte)];
   const keys = new Map<string, RetainedChannelKey>();
+  const certMap = new Map<string, DeviceCertificate>();
   const device = (): LocalEncryptionDevice => {
-    const secret = secrets[secrets.length - 1].slice(), publicKey = publicKeyFromSecret(secret);
-    return { secret, publicKey, deviceId: deviceIdForPublicKey(publicKey) };
+    const secret = secrets[secrets.length - 1].slice();
+    const pair = xwingKeyPair(secret);
+    const publicKey = pair.publicKey.slice(1184);
+    const mlKemPublicKey = pair.publicKey.slice(0, 1184);
+    const dev: LocalEncryptionDevice = { secret, publicKey, mlKemPublicKey, deviceId: deviceIdForPublicKey(publicKey) };
+    if (!certMap.has(dev.deviceId)) {
+      const cert = makeTestCert(pid, dev, secrets.length);
+      certMap.set(dev.deviceId, cert);
+      server.certs.set(dev.deviceId, { cert, sha: certificateDigest(cert) });
+    }
+    return dev;
   };
+  device();
   const store: E2eKeyringV2 = {
     async getOrCreateDevice() { return device(); },
+    async getDeviceCertificate(_server, _pid, id) { return certMap.get(id) ?? null; },
     async replaceDevice() { secrets.push(new Uint8Array(32).fill(byte + 1)); return device(); },
     async getLegacyDeviceSecrets() { return secrets.map(secret => secret.slice()); },
     async getKeys() { return [...keys.values()].map(key => ({ ...key, cek: key.cek.slice() })); },
@@ -155,7 +192,7 @@ function local(byte: number) {
   return { store, keys, device };
 }
 function participant(server: Protocol, pid: string, byte: number) {
-  const storage = local(byte), api = server.api(pid);
+  const storage = local(server, pid, byte), api = server.api(pid);
   return { ...storage, api, manager: new E2eChannelManagerV2(pid, api, storage.store) };
 }
 
@@ -168,7 +205,7 @@ describe('device/epoch encryption orchestration', () => {
     expect(a.cek).toEqual(b.cek);
     expect(protocol.epochs.size).toBe(1);
     const wire = await alice.manager.encrypt(CHANNEL, 'private text');
-    expect(wire).toMatch(/^e2e2:1:/);
+    expect(wire).toMatch(/^e2e3:1:/);
     expect(wire).not.toContain('private text');
     expect(await bob.manager.decrypt(CHANNEL, wire)).toBe('private text');
   });
@@ -208,8 +245,8 @@ describe('device/epoch encryption orchestration', () => {
     expect(await bob.manager.decrypt(CHANNEL, old)).toBe('old history');
     protocol.leave('bob');
     const next = await alice.manager.encrypt(CHANNEL, 'after departure');
-    expect(next).toMatch(/^e2e2:2:/);
-    expect(await bob.manager.decrypt(CHANNEL, old)).toBe('old history');
+    expect(next).toMatch(/^e2e3:2:/);
+    await expect(bob.manager.decrypt(CHANNEL, old)).rejects.toMatchObject({ status: 403 });
     await expect(bob.manager.decrypt(CHANNEL, next)).rejects.toMatchObject({ status: 403 });
     protocol.join('bob');
     await alice.manager.reconcile(CHANNEL);
@@ -254,7 +291,7 @@ describe('device/epoch encryption orchestration', () => {
     const target = protocol.wraps.get(reference(1, protocol.state.current_key_id!))!;
     const wrap = target.get(tuple('bob', bob.device().deviceId))!;
     target.set(tuple('bob', bob.device().deviceId), { ...wrap, key_id: 'f'.repeat(64) });
-    await expect(bob.manager.resolveChannelKey(CHANNEL)).rejects.toThrow('fingerprint');
+    await expect(bob.manager.resolveChannelKey(CHANNEL)).rejects.toThrow('Invalid hybrid wrap binding');
     expect(bob.keys.size).toBe(0);
   });
 
@@ -266,24 +303,19 @@ describe('device/epoch encryption orchestration', () => {
     expect(protocol.epochs.size).toBe(1);
   });
 
-  it('bridges legacy keys only after authenticating a legacy message and uses the separate legacy domain', async () => {
+  it('never adopts or bridges classical legacy keys outside the explicit migration path', async () => {
     const protocol = new Protocol(); const alice = participant(protocol, 'alice', 1);
     const cek = new Uint8Array(32).fill(17);
     protocol.rawLegacy.set('alice', [{ epoch: 7, key_epoch: 7, authority_namespace: AUTHORITY, sender_pseudonym_id: 'alice',
-      wrapped_key_b64: toBase64(sealTo(cek, alice.device().publicKey)) }]);
+      wrapped_key_b64: toBase64(sealTo(cek, alice.device().publicKey, 'legacy-fixture')) }]);
     protocol.state.legacy_history_available = true;
     await alice.manager.resolveChannelKey(CHANNEL);
     expect(protocol.legacyWraps.size).toBe(0);
     const old = `e2e1:${toBase64(encryptContent(cek, utf8.encode('legacy history'), utf8.encode(CHANNEL)))}`;
-    expect(await alice.manager.decrypt(CHANNEL, old)).toBe('legacy history');
+    await expect(alice.manager.decrypt(CHANNEL, old)).rejects.toThrow();
     await alice.manager.reconcile(CHANNEL);
-    const bridge = protocol.commits.find(value => value.operation === 'admit_legacy_devices')!;
-    const wrap = bridge.wraps.find(value => value.recipient_pseudonym_id === 'alice')!;
-    const context = { authorityServer: AUTHORITY, channelId: CHANNEL, epoch: 7, keyId: channelKeyId(cek),
-      recipientPseudonym: 'alice', recipientDeviceId: alice.device().deviceId };
-    expect(openChannelKeyV2(wrap.wrapped_key_b64, alice.device().secret, context, 'legacy')).toEqual(cek);
-    expect(() => openChannelKeyV2(wrap.wrapped_key_b64, alice.device().secret, context)).toThrow('context');
-    expect((await alice.manager.encrypt(CHANNEL, 'new message')).startsWith('e2e2:1:')).toBe(true);
+    expect(protocol.commits.find(value => value.operation === 'admit_legacy_devices')).toBeUndefined();
+    expect((await alice.manager.encrypt(CHANNEL, 'new message')).startsWith('e2e3:1:')).toBe(true);
   });
 
   it('retains keys across manager recreation without republishing merely to read local history', async () => {

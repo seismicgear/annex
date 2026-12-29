@@ -1,4 +1,74 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+type NativeClientCallbacks = {
+  connected: (generation: number) => void;
+  renew: () => void;
+  caption: (speaker: string, text: string) => void;
+  audio: (sender: string, generation: number, samples: Int16Array) => void;
+  video: (sender: string, generation: number, kind: number, frame: { close(): void }) => void;
+  failure: (error: Error) => void;
+};
+type NativeMediaCallbacks = {
+  audio: (sender: string, stream: MediaStream) => void;
+  video: (sender: string, kind: number, stream: MediaStream) => void;
+};
+
+let nativeCallbacks: NativeClientCallbacks | null = null;
+let mediaCallbacks: NativeMediaCallbacks | null = null;
+let senders: { track: MediaStreamTrack | null; replaceTrack: ReturnType<typeof vi.fn> }[] = [];
+const fakeCert = { version: 2, device_id: 'dev-1' } as never;
+const fakeAuthority = { version: 3 } as never;
+const fakeContext = { version: 3 } as never;
+const fakeOffer = { version: 3, offer: 'native-offer' } as never;
+
+vi.mock('./e2e-store', () => ({
+  getE2eControls: () => ({
+    ensureCertifiedDevice: vi.fn(async () => ({
+      device_id: 'dev-1',
+      server_identity: 'annex-server:' + 'a'.repeat(64),
+      certificate: fakeCert,
+    })),
+  }),
+}));
+
+vi.mock('./native-voice-client', () => ({
+  NATIVE_VOICE_LABEL: 'annex-native-voice',
+  NativeVoiceClient: {
+    create: vi.fn(async (_cert: unknown, _channelId: string, callbacks: NativeClientCallbacks) => {
+      nativeCallbacks = callbacks;
+      return {
+        prepare: vi.fn(async () => fakeOffer),
+        accept: vi.fn(async () => {}),
+        attachCarrier: vi.fn(async () => {}),
+        attachNativeCarrier: vi.fn(async () => {}),
+        close: vi.fn(),
+      };
+    }),
+  },
+}));
+
+vi.mock('./native-voice-media', () => ({
+  NativeVoiceMedia: {
+    create: vi.fn(async (_client: unknown, callbacks: NativeMediaCallbacks) => {
+      mediaCallbacks = callbacks;
+      senders = [0, 1, 2].map(() => {
+        const sender = {
+          track: null as MediaStreamTrack | null,
+          replaceTrack: vi.fn(async (value: MediaStreamTrack | null) => { sender.track = value; }),
+        };
+        return sender;
+      });
+      return {
+        publisher: vi.fn((slot: number) => senders[slot]),
+        restrict: vi.fn(),
+        receiveAudio: vi.fn(),
+        receiveVideo: vi.fn(),
+        close: vi.fn(),
+      };
+    }),
+  },
+}));
+
 import { TrackSource, WebRtcSession } from './webrtc';
 
 function track(kind: 'audio' | 'video') {
@@ -55,6 +125,8 @@ let pc: PeerConnection;
 let session: WebRtcSession;
 let sendOffer = vi.fn<(channelId: string, sdp: string) => void>();
 let sendAnswer = vi.fn<(channelId: string, sdp: string) => void>();
+let prepareNative = vi.fn();
+let connectNative = vi.fn();
 const sendMediaState = vi.fn();
 
 beforeEach(() => {
@@ -67,9 +139,14 @@ beforeEach(() => {
   });
   sendOffer = vi.fn();
   sendAnswer = vi.fn();
+  prepareNative = vi.fn();
+  connectNative = vi.fn();
   sendMediaState.mockReset();
+  nativeCallbacks = null;
+  mediaCallbacks = null;
+  senders = [];
   session = new WebRtcSession([], 'room', 'member', {
-    sendOffer, sendAnswer, sendMediaState, sendIceCandidate: vi.fn(),
+    sendOffer, sendAnswer, sendMediaState, prepareNative, connect: connectNative, sendIceCandidate: vi.fn(),
   });
 });
 
@@ -92,6 +169,7 @@ const sources = [
 describe('WebRTC publication lifecycle', () => {
   it('reports committed capture, immediate stop, and native capture loss for the admitted connection', async () => {
     await session.connect({ microphoneEnabled: false });
+    nativeCallbacks?.connected(7);
     session.handleMediaState({ channelId: 'room', peerId: 'member', generation: 7, revision: 0, present: true, state: null });
     expect(sendMediaState).toHaveBeenLastCalledWith('room', 7, { microphone: false, camera: false, screenShare: false });
     const camera = track('video');
@@ -106,7 +184,7 @@ describe('WebRTC publication lifecycle', () => {
     await session.setScreenShareEnabled(true);
     expect(sendMediaState.mock.lastCall?.[2].screenShare).toBe(true);
     const pending = deferred<void>();
-    pc.transceivers[2].sender.replaceTrack.mockImplementationOnce(() => pending.promise);
+    senders[2].replaceTrack.mockImplementationOnce(() => pending.promise);
     const stopping = session.setScreenShareEnabled(false);
     expect(sendMediaState.mock.lastCall?.[2].screenShare).toBe(false);
     pending.resolve();
@@ -116,7 +194,7 @@ describe('WebRTC publication lifecycle', () => {
   it('hides a stopped live receiver and resumes the same track without accepting stale connection events', async () => {
     await session.connect({ microphoneEnabled: false });
     const receiver = { ...track('video'), id: 'screen-peer', muted: false };
-    pc.ontrack?.({ track: receiver, streams: [stream(receiver)] } as unknown as RTCTrackEvent);
+    mediaCallbacks?.video('peer', 2, stream(receiver));
     const state = { channelId: 'room', peerId: 'peer', generation: 3, revision: 1, present: true,
       state: { microphone: true, camera: true, screenShare: false } };
     session.handleMediaState(state);
@@ -136,20 +214,20 @@ describe('WebRTC publication lifecycle', () => {
 
   it('waits for the server offer and answers without reversing negotiation roles', async () => {
     const connect = vi.fn();
+    const prepare = vi.fn();
     session = new WebRtcSession([], 'room', 'member', {
-      sendOffer, connect, sendAnswer, sendIceCandidate: vi.fn(),
+      sendOffer, prepareNative: prepare, connect, sendAnswer, sendIceCandidate: vi.fn(),
     });
     await session.connect({ microphoneEnabled: false });
-    expect(connect).toHaveBeenCalledWith('room');
+    expect(prepare).toHaveBeenCalledWith('room', fakeCert);
+    await session.handleNativeContext(fakeContext);
+    expect(connect).toHaveBeenCalledWith('room', fakeOffer);
+    expect(prepareNative).not.toHaveBeenCalled();
     expect(sendOffer).not.toHaveBeenCalled();
     expect(pc.createOffer).not.toHaveBeenCalled();
-    expect(pc.transceivers).toHaveLength(0);
-    const offered = ['audio', 'video', 'video'].map((kind, index) =>
-      Object.assign(pc.addTransceiver(kind), { mid: String(index) }));
-    await session.handleRemoteOffer('server-initial-offer');
-    await session.handleRemoteOffer('server-added-participant');
-    expect(offered.map(item => item.direction)).toEqual(['sendonly', 'sendonly', 'sendonly']);
-    expect(sendAnswer).toHaveBeenCalledTimes(2);
+    await session.handleRemoteOffer('server-initial-offer', fakeAuthority);
+    expect(sendAnswer).toHaveBeenCalledTimes(1);
+    await expect(session.handleRemoteOffer('server-duplicate-offer', fakeAuthority)).rejects.toThrow('native media answer');
     expect(pc.createOffer).not.toHaveBeenCalled();
   });
   it('retains capture through temporary transport loss and cancels the recovery deadline on reconnect', async () => {
@@ -158,6 +236,7 @@ describe('WebRTC publication lifecycle', () => {
     const camera = track('video');
     getUserMedia.mockResolvedValueOnce(stream(camera));
     await session.setCameraEnabled(true);
+    nativeCallbacks?.connected(1);
     pc.connectionState = 'connected';
     pc.onconnectionstatechange?.();
     pc.connectionState = 'disconnected';
@@ -191,9 +270,13 @@ describe('WebRTC publication lifecycle', () => {
     it(`keeps one ${kind} publication when rejoin repeats a receiver event`, async () => {
       await session.connect({ microphoneEnabled: false });
       const remote = { ...track(kind), id: `${kind}-peer` };
-      const event = { track: remote, streams: [stream(remote)] } as unknown as RTCTrackEvent;
-      pc.ontrack?.(event);
-      pc.ontrack?.(event);
+      if (kind === 'audio') {
+        mediaCallbacks?.audio('peer', stream(remote));
+        mediaCallbacks?.audio('peer', stream(remote));
+      } else {
+        mediaCallbacks?.video('peer', 1, stream(remote));
+        mediaCallbacks?.video('peer', 1, stream(remote));
+      }
       const publications = kind === 'audio' ? session.remoteAudioTracks : session.remoteVideoTracks;
       expect(publications).toHaveLength(1);
       expect(publications[0].track).toBe(remote);
@@ -203,9 +286,11 @@ describe('WebRTC publication lifecycle', () => {
       await session.connect({ microphoneEnabled: false });
       const previous = { ...track(kind), id: `${kind}-peer` };
       const replacement = { ...track(kind), id: `${kind}-peer` };
-      pc.ontrack?.({ track: previous, streams: [stream(previous)] } as unknown as RTCTrackEvent);
+      if (kind === 'audio') mediaCallbacks?.audio('peer', stream(previous));
+      else mediaCallbacks?.video('peer', 1, stream(previous));
       const staleEnd = previous.onended;
-      pc.ontrack?.({ track: replacement, streams: [stream(replacement)] } as unknown as RTCTrackEvent);
+      if (kind === 'audio') mediaCallbacks?.audio('peer', stream(replacement));
+      else mediaCallbacks?.video('peer', 1, stream(replacement));
       staleEnd?.();
       const publications = kind === 'audio' ? session.remoteAudioTracks : session.remoteVideoTracks;
       expect(publications).toHaveLength(1);
@@ -213,38 +298,34 @@ describe('WebRTC publication lifecycle', () => {
     });
   }
 
-  it('applies the initial answer before a follow-up offer and drains early ICE in wire order', async () => {
+  it('applies the server offer before answering and drains early ICE in wire order', async () => {
     await session.connect({ microphoneEnabled: false });
     const earlyCandidate = { candidate: 'early', sdpMid: '0' };
     await session.handleIceCandidate(earlyCandidate);
     expect(pc.addIceCandidate).not.toHaveBeenCalled();
-    const answerGate = deferred<void>();
-    pc.setRemoteDescription.mockReturnValueOnce(answerGate.promise);
-    const initialAnswer = session.handleAnswer('initial-answer');
-    const followup = session.handleRemoteOffer('follow-up-offer');
+    const offerGate = deferred<void>();
+    pc.setRemoteDescription.mockReturnValueOnce(offerGate.promise);
+    const serverOffer = session.handleRemoteOffer('server-offer', fakeAuthority);
     const laterCandidate = session.handleIceCandidate({ candidate: 'later', sdpMid: '3' });
-    await Promise.resolve();
-    expect(pc.setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'answer', sdp: 'initial-answer' });
+    await vi.waitFor(() => expect(pc.setRemoteDescription).toHaveBeenCalledTimes(1));
+    expect(pc.setRemoteDescription).toHaveBeenCalledExactlyOnceWith({ type: 'offer', sdp: 'server-offer' });
     expect(pc.createAnswer).not.toHaveBeenCalled();
-    answerGate.resolve(undefined);
-    await Promise.all([initialAnswer, followup, laterCandidate]);
-    expect(pc.setRemoteDescription.mock.calls).toEqual([
-      [{ type: 'answer', sdp: 'initial-answer' }], [{ type: 'offer', sdp: 'follow-up-offer' }],
-    ]);
+    offerGate.resolve(undefined);
+    await Promise.all([serverOffer, laterCandidate]);
     expect(pc.addIceCandidate.mock.calls).toEqual([[earlyCandidate], [{ candidate: 'later', sdpMid: '3' }]]);
     expect(sendAnswer).toHaveBeenCalledExactlyOnceWith('room', 'answer-sdp');
+    await expect(session.handleAnswer('legacy-answer')).rejects.toThrow('server offer');
   });
 
-  it('discards queued offers when the call ends during SDP processing', async () => {
+  it('discards answer creation when the call ends during SDP processing', async () => {
     await session.connect({ microphoneEnabled: false });
-    const answerGate = deferred<void>();
-    pc.setRemoteDescription.mockReturnValueOnce(answerGate.promise);
-    const initialAnswer = session.handleAnswer('initial-answer');
-    const followup = session.handleRemoteOffer('follow-up-offer');
-    await Promise.resolve();
+    const offerGate = deferred<void>();
+    pc.setRemoteDescription.mockReturnValueOnce(offerGate.promise);
+    const serverOffer = session.handleRemoteOffer('server-offer', fakeAuthority);
+    await vi.waitFor(() => expect(pc.setRemoteDescription).toHaveBeenCalledTimes(1));
     session.disconnect();
-    answerGate.resolve(undefined);
-    await Promise.all([initialAnswer, followup]);
+    offerGate.resolve(undefined);
+    await serverOffer;
     expect(pc.setRemoteDescription).toHaveBeenCalledTimes(1);
     expect(pc.createAnswer).not.toHaveBeenCalled();
     expect(sendAnswer).not.toHaveBeenCalled();
@@ -253,20 +334,17 @@ describe('WebRTC publication lifecycle', () => {
   it('negotiates independent camera and screen slots before either is enabled', async () => {
     await session.connect({ microphoneEnabled: false });
     expect(getUserMedia).not.toHaveBeenCalled();
-    expect(pc.transceivers.map((entry) => entry.kind)).toEqual(['audio', 'video', 'video']);
-    // Remote publications must arrive on server-created receiving sections,
-    // where the track IDs identify their actual sender, even for a late join.
-    expect(pc.transceivers.map((entry) => entry.direction)).toEqual(['sendonly', 'sendonly', 'sendonly']);
+    expect(senders).toHaveLength(3);
     const camera = track('video');
     const screen = track('video');
     getUserMedia.mockResolvedValueOnce(stream(camera));
     getDisplayMedia.mockResolvedValueOnce(stream(screen));
     await session.setCameraEnabled(true);
     await session.setScreenShareEnabled(true);
-    expect(pc.transceivers[1].sender.track).toBe(camera);
-    expect(pc.transceivers[2].sender.track).toBe(screen);
+    expect(senders[1].track).toBe(camera);
+    expect(senders[2].track).toBe(screen);
     expect(pc.addTrack).not.toHaveBeenCalled();
-    expect(sendOffer).toHaveBeenCalledTimes(1);
+    expect(prepareNative).toHaveBeenCalledTimes(1);
   });
 
   it('uses the selected microphone for the initial call capture', async () => {
@@ -281,6 +359,7 @@ describe('WebRTC publication lifecycle', () => {
     const capture = deferred<MediaStream>();
     getUserMedia.mockReturnValueOnce(capture.promise);
     const connecting = session.connect();
+    await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalledOnce());
     session.disconnect();
     const microphone = track('audio');
     capture.resolve(stream(microphone));
@@ -300,7 +379,7 @@ describe('WebRTC publication lifecycle', () => {
         media.capture.mockResolvedValueOnce(stream(working)).mockResolvedValueOnce(stream(ended));
         await media.set(true);
         await expect(media.set(true)).rejects.toThrow('stopped before it could be published');
-        expect(pc.transceivers[media.index].sender.track).toBe(working);
+        expect(senders[media.index].track).toBe(working);
         expect(working.stop).not.toHaveBeenCalled();
         expect(ended.stop).toHaveBeenCalledOnce();
       });
@@ -311,7 +390,7 @@ describe('WebRTC publication lifecycle', () => {
         const ended = track(media.kind);
         media.capture.mockResolvedValueOnce(stream(working)).mockResolvedValueOnce(stream(ended));
         await media.set(true);
-        const sender = pc.transceivers[media.index].sender;
+        const sender = senders[media.index];
         sender.replaceTrack.mockImplementationOnce(async (value: MediaStreamTrack | null) => {
           sender.track = value;
           ended.readyState = 'ended';
@@ -336,14 +415,14 @@ describe('WebRTC publication lifecycle', () => {
           expect(session.localMediaError).toContain('capture stopped unexpectedly');
           expect(session.wasMediaInterrupted(media.source)).toBe(true);
           expect(changed).toHaveBeenCalled();
-          await vi.waitFor(() => expect(pc.transceivers[media.index].sender.track).toBeNull());
+          await vi.waitFor(() => expect(senders[media.index].track).toBeNull());
           await media.set(true);
           expect(session.trackPublications.get(media.source)?.track?.mediaStreamTrack).toBe(replacement);
           expect(session.localMediaError).toBeNull();
           expect(session.wasMediaInterrupted(media.source)).toBe(false);
           // A queued old native event must not unpublish the replacement.
           captured.onended?.();
-          expect(pc.transceivers[media.index].sender.track).toBe(replacement);
+          expect(senders[media.index].track).toBe(replacement);
         });
 
         it('does not detach a new device when the old source ends during a pending switch', async () => {
@@ -353,7 +432,7 @@ describe('WebRTC publication lifecycle', () => {
           media.capture.mockResolvedValueOnce(stream(old)).mockResolvedValueOnce(stream(replacement));
           await media.set(true);
           const gate = deferred<void>();
-          const sender = pc.transceivers[media.index].sender;
+          const sender = senders[media.index];
           sender.replaceTrack.mockImplementationOnce(async (value: MediaStreamTrack | null) => {
             await gate.promise;
             sender.track = value;
@@ -377,7 +456,7 @@ describe('WebRTC publication lifecycle', () => {
         const captured = track(media.kind);
         media.capture.mockResolvedValueOnce(stream(captured));
         const gate = deferred<void>();
-        const sender = pc.transceivers[media.index].sender;
+        const sender = senders[media.index];
         sender.replaceTrack.mockImplementationOnce(async (value: MediaStreamTrack | null) => {
           await gate.promise;
           sender.track = value;
@@ -399,7 +478,7 @@ describe('WebRTC publication lifecycle', () => {
         media.capture.mockResolvedValueOnce(stream(working)).mockResolvedValueOnce(stream(provisional));
         await media.set(true);
         const gate = deferred<void>();
-        const sender = pc.transceivers[media.index].sender;
+        const sender = senders[media.index];
         sender.replaceTrack.mockImplementationOnce(async (value: MediaStreamTrack | null) => {
           await gate.promise;
           sender.track = value;
@@ -421,7 +500,7 @@ describe('WebRTC publication lifecycle', () => {
         const replacement = track(media.kind);
         media.capture.mockResolvedValueOnce(stream(working)).mockResolvedValueOnce(stream(replacement));
         await media.set(true);
-        pc.transceivers[media.index].sender.replaceTrack.mockRejectedValueOnce(new Error('device rejected'));
+        senders[media.index].replaceTrack.mockRejectedValueOnce(new Error('device rejected'));
         await expect(media.set(true)).rejects.toThrow('device rejected');
         expect(working.stop).not.toHaveBeenCalled();
         expect(replacement.stop).toHaveBeenCalledTimes(1);
@@ -438,7 +517,7 @@ describe('WebRTC publication lifecycle', () => {
         capture.resolve(stream(captured));
         await enabling;
         expect(captured.stop).toHaveBeenCalledTimes(1);
-        expect(pc.transceivers[media.index].sender.track).toBeNull();
+        expect(senders[media.index].track).toBeNull();
         expect(session.trackPublications.has(media.source)).toBe(false);
       });
 
@@ -467,7 +546,7 @@ describe('WebRTC publication lifecycle', () => {
         await first;
         expect(oldTrack.stop).toHaveBeenCalledTimes(1);
         expect(latestTrack.stop).not.toHaveBeenCalled();
-        expect(pc.transceivers[media.index].sender.track).toBe(latestTrack);
+        expect(senders[media.index].track).toBe(latestTrack);
         expect(session.trackPublications.get(media.source)?.track?.mediaStreamTrack).toBe(latestTrack);
       });
     });
