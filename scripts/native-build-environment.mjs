@@ -88,7 +88,7 @@ export async function admitBuildSource(sourceRoot, environment = process.env) {
   const result = spawnSync(runtime.executable, [value.bootstrapFile, '--configuration', configurationPath,
     '--source-root', source, '--repository', 'seismicgear/annex', '--package-version', '0.1.3'], {
     cwd: path.dirname(value.bootstrapFile), env: childEnvironment,
-    stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 120000, maxBuffer: 8192, windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 600000, maxBuffer: 8192, windowsHide: true,
   });
   if (result.error || result.status !== 0 || !result.stdout || Buffer.byteLength(result.stdout) > 8192)
     throw new Error('ANNEX_SOURCE_ADMISSION_REFUSED');
