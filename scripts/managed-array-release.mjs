@@ -56,8 +56,9 @@ export async function verifySourceGates({productDir,sourceRevision,run,env,execu
   }
   const cargoOptions={cwd:cargoRoot,env:{...env,CARGO_TARGET_DIR:targetDir}};
   try{
-    // Serialize build_gate-protected native crates so parallel build scripts do not starve under load.
-    await run('cargo',['build','--locked','--lib','-j','1','-p','rtc-dtls','-p','rtc','-p','webrtc@0.20.0-beta.2'],cargoOptions);
+    // Warm non-WebRTC workspace crates in parallel, then serialize full workspace test compilation so build_gate-protected native crates run with the exact workspace-unified feature graph.
+    await run('cargo',['build','--locked','--tests','--workspace','--exclude','annex-desktop','--exclude','annex-voice','--exclude','annex-server','--exclude','annex-federation'],cargoOptions);
+    await run('cargo',['test','--locked','--workspace','--exclude','annex-desktop','--no-run','-j','1'],cargoOptions);
     await run('cargo',['test','--locked','--workspace','--exclude','annex-desktop'],cargoOptions);
     await run('cargo',['test','--locked','--manifest-path','scripts/array-update-regressions/Cargo.toml'],cargoOptions);
   }finally{
@@ -142,7 +143,8 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
     await run('powershell.exe',prepArgs,options);
     await run(process.execPath,verifyAssetArgs,options);
     await run('cargo',['metadata','--locked','--no-deps','--format-version','1'],options);
-    await run('cargo',['build','--locked','--release','--lib','--target','x86_64-pc-windows-msvc','-j','1','-p','rtc-dtls','-p','rtc','-p','webrtc@0.20.0-beta.2'],options);
+    await run('cargo',['build','--locked','--release','--target','x86_64-pc-windows-msvc','--workspace','--exclude','annex-desktop','--exclude','annex-voice','--exclude','annex-server','--exclude','annex-federation'],options);
+    await run('cargo',['build','--locked','--release','--target','x86_64-pc-windows-msvc','-j','1','-p','annex-desktop'],options);
     const desktop=path.join(source,'crates/annex-desktop');
     const tauri=path.join(useAdmitted?productDir:source,'tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js');
     const sourceConfig=JSON.parse(await fs.readFile(path.join(desktop,'tauri.conf.json'),'utf8'));
