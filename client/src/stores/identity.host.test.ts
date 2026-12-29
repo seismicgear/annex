@@ -14,14 +14,14 @@ vi.mock('@/lib/zk', async () => ({
 }));
 vi.mock('@/lib/api', () => ({
   setSessionToken: vi.fn(), setZkProofPayload: vi.fn(),
-  getCurrentRoot: vi.fn(async () => ({ rootHex: 'host-root' })),
+  getCurrentRoot: vi.fn(async () => ({ rootHex: '1111111111111111111111111111111111111111111111111111111111111111' })),
 }));
 vi.mock('./voice', () => ({ useVoiceStore: { getState: () => ({ forceReset: vi.fn() }) } }));
 
 const record = (id: string, server: string, pseudonym: string | null): StoredIdentity => ({
   id, sk: '1234', roleCode: 1, nodeId: 1, commitmentHex: 'commitment', serverSlug: server,
   pseudonymId: pseudonym, sessionToken: pseudonym ? 'token-' + id : null, leafIndex: pseudonym ? 0 : null,
-  zkProofPayload: pseudonym ? JSON.stringify({ root_hex: 'host-root' }) : null,
+  zkProofPayload: pseudonym ? "{\"version\":3,\"protocolVersion\":\"v2\",\"root_hex\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"commitment_hex\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"topic\":\"annex-auth\",\"publicSignals\":[\"7719472615821079694904732333912527190217998977709370935963838933860875309329\",\"15438945231642159389809464667825054380435997955418741871927677867721750618658\",\"0\",\"0\",\"0\"],\"proof\":{\"protocol\":\"annex-membership-stark-v3\",\"suite\":\"plonky3-0.8.0-hiding-fri-goldilocks5-sha512\",\"circuit\":\"membership_v2\",\"program_sha256\":\"b7514580fbc516bda9ad88c50d4155e7468ce1a8ac1771a250764ba0dd3128ea\",\"proof\":\"AAAA\"},\"assertionRef\":\"pq3:cb6630453a2fdc5041655ae75493ef116358f24fd46f539c161cf6e799c64691\"}" : null,
   createdAt: '2026-10-15T00:00:00Z',
 });
 

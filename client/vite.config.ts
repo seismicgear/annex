@@ -18,6 +18,10 @@ export default defineConfig({
       '@annex-membership-proof/provider': path.join(generated.membershipProof, 'provider.ts'),
       '@annex-browser-dtls': generated.browserDtls,
       '@annex-browser-media': generated.browserMedia,
+      // Generated providers live outside the client tree; bare shim imports injected there must still resolve.
+      'vite-plugin-node-polyfills/shims/buffer': path.resolve(__dirname, 'node_modules/vite-plugin-node-polyfills/shims/buffer/dist/index.js'),
+      'vite-plugin-node-polyfills/shims/global': path.resolve(__dirname, 'node_modules/vite-plugin-node-polyfills/shims/global/dist/index.js'),
+      'vite-plugin-node-polyfills/shims/process': path.resolve(__dirname, 'node_modules/vite-plugin-node-polyfills/shims/process/dist/index.js'),
     },
   },
   server: {

@@ -49,7 +49,7 @@ async function fixture(t) {
     if (signed) await writeFile(`${file}.sig`, signer.signature(bytes));
     written.push(file);
   }
-  return { root, artifacts, signer, written, options: { artifacts, output: join(root, 'release'), version: '0.1.0', tag: 'v0.1.0', publicKey: signer.key, sourceCommit: 'a'.repeat(40), publishedAt: '2026-10-13T00:00:00Z' } };
+  return { root, artifacts, signer, written, options: { artifacts, output: join(root, 'release'), version: '0.1.0', tag: 'v0.1.0', publicKey: signer.key, sourceCommit: 'a'.repeat(40), publishedAt: '2026-10-13T00:00:00Z', componentFixture: true } };
 }
 
 test('stages all native Tauri2 formats with independently verified signatures and final checksums', async t => {

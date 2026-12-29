@@ -48,6 +48,8 @@ function attachFakePc(session: WebRtcSession) {
     getSenders: vi.fn(() => []),
   };
   (session as unknown as { pc: unknown }).pc = pc;
+  (session as unknown as { micSender: unknown }).micSender = { replaceTrack: vi.fn(async () => {}) };
+  (session as unknown as { cameraSender: unknown }).cameraSender = { replaceTrack: vi.fn(async () => {}) };
   return pc;
 }
 

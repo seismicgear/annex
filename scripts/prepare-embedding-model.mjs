@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {admitBuildSource,buildPaths} from './native-build-environment.mjs';
 import {boundedFile,sha256} from './browser-build-tools.mjs';
 import {downloadHybrid} from './release-hybrid-http.mjs';
+import { protectCreatedSdkRuntimePath } from '../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 const source=fileURLToPath(new URL('..',import.meta.url));
 const revision='389b9f64be5aa4ae7a6bc6fe95ef20ce485ae5da';
 const files={
@@ -24,7 +25,7 @@ async function main(){
       try{const old=await boundedFile(destination,64*1024*1024);exists=true;if(sha256(old)===pin)continue;}
       catch(error){if(error.code!=='ENOENT')throw error;}
       if(args.length)throw new Error('ANNEX_EMBEDDING_PIN');
-      const work=await fs.mkdtemp(path.join(selected.root,'embedding-acquire-'));
+      const work=await fs.mkdtemp(path.join(selected.root,'embedding-acquire-'));protectCreatedSdkRuntimePath(work,true);
       try{
         const temporary=path.join(work,name);
         await downloadHybrid('https://huggingface.co/minishlab/potion-base-2M/resolve/'+revision+'/'+name,

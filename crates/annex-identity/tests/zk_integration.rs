@@ -1,57 +1,81 @@
-use annex_identity::zk::{parse_proof, parse_public_signals, parse_verification_key, verify_proof};
-use ark_bn254::Fr;
-use ark_ff::Field;
+use annex_identity::zk::{
+    parse_proof, parse_public_signals, proof_descriptor, verify_proof, verify_stark_proof, Circuit,
+};
 use serde_json::json;
 
-// This module declaration will look for `tests/common.rs` or `tests/common/mod.rs`.
-// Since we have `tests/common.rs`, it works, but `common.rs` is also compiled as a test binary.
-// To avoid that warnings/duplicate compilation, usually `tests/common/mod.rs` is preferred and NOT having `tests/common.rs`.
-// But for now this is fine.
-mod common;
-use common::{generate_proof, get_verification_key};
-
 #[test]
-fn test_identity_commitment_proof_verification() {
-    let sk = "123456789";
-    let role_code = "1";
-    let node_id = "42";
+fn test_stark_descriptors_and_strict_envelope_validation() {
+    let circuits = [
+        Circuit::MembershipV2,
+        Circuit::ChannelEligibility,
+        Circuit::LinkPseudonyms,
+        Circuit::FederationAttestation,
+    ];
+    let mut hashes = std::collections::BTreeSet::new();
+    for circuit in circuits {
+        let desc = proof_descriptor(circuit).expect("descriptor should build");
+        assert_eq!(desc.protocol, annex_membership_proof::PROTOCOL);
+        assert_eq!(desc.suite, annex_membership_proof::SUITE);
+        assert_eq!(desc.circuit, circuit);
+        assert_eq!(desc.program_sha256.len(), 64);
+        assert!(hashes.insert(desc.program_sha256));
+    }
 
-    let input = json!({
-        "sk": sk,
-        "roleCode": role_code,
-        "nodeId": node_id
+    let desc = proof_descriptor(Circuit::LinkPseudonyms).expect("link_pseudonyms descriptor");
+    let forged_envelope = json!({
+        "protocol": desc.protocol,
+        "suite": desc.suite,
+        "circuit": "link_pseudonyms",
+        "program_sha256": desc.program_sha256,
+        "proof": "AAAA"
     });
+    let signals_json = json!(["1", "2", "3", "4"]);
 
-    println!("Generating proof...");
-    let (proof_json, public_json) = generate_proof("identity", &input);
-    println!("Proof generated.");
+    let proof = parse_proof(&forged_envelope.to_string()).expect("well-formed STARK envelope parses");
+    let signals = parse_public_signals(&signals_json.to_string()).expect("canonical signals parse");
+    assert_eq!(signals.len(), Circuit::LinkPseudonyms.public_count());
 
-    // Parse proof and public signals
-    let proof = parse_proof(&proof_json.to_string()).expect("failed to parse proof");
-    let public_signals =
-        parse_public_signals(&public_json.to_string()).expect("failed to parse public signals");
+    // Forged proof bytes must never verify.
+    assert!(!matches!(verify_proof(&desc, &proof, &signals), Ok(true)));
+    assert!(!matches!(
+        verify_stark_proof(
+            &forged_envelope,
+            &["1".into(), "2".into(), "3".into(), "4".into()],
+            Circuit::LinkPseudonyms,
+        ),
+        Ok(true)
+    ));
 
-    // Load verification key
-    let vkey_json = get_verification_key("identity");
-    let vkey = parse_verification_key(&vkey_json).expect("failed to parse verification key");
+    // Wrong circuit or wrong signal count must fail closed.
+    assert!(verify_stark_proof(
+        &forged_envelope,
+        &["1".into(), "2".into(), "3".into()],
+        Circuit::LinkPseudonyms,
+    )
+    .is_err());
+    assert!(verify_stark_proof(
+        &forged_envelope,
+        &["1".into(), "2".into(), "3".into(), "4".into()],
+        Circuit::ChannelEligibility,
+    )
+    .is_err());
 
-    // Verify valid proof
-    let result = verify_proof(&vkey, &proof, &public_signals);
-    assert!(
-        result.is_ok(),
-        "verification failed with error: {:?}",
-        result.err()
-    );
-    assert!(result.unwrap(), "proof verification returned false");
+    // Legacy Groth16 envelope must be rejected.
+    let legacy_groth16 = json!({
+        "pi_a": ["1", "2", "1"],
+        "pi_b": [["1", "2"], ["3", "4"], ["1", "0"]],
+        "pi_c": ["5", "6", "1"],
+        "protocol": "groth16",
+        "curve": "bn128"
+    });
+    assert!(parse_proof(&legacy_groth16.to_string()).is_err());
+    assert!(verify_stark_proof(
+        &legacy_groth16,
+        &["1".into(), "2".into(), "3".into(), "4".into()],
+        Circuit::LinkPseudonyms,
+    )
+    .is_err());
 
-    // Tamper with public input
-    // public_signals[0] is the commitment.
-    let mut tampered_signals = public_signals.clone();
-    tampered_signals[0] += Fr::ONE; // Add 1 to commitment
-
-    // Verify invalid proof — tampered public signals must be rejected.
-    // Arkworks verify returns Ok(false) for well-formed but invalid proofs.
-    let result = verify_proof(&vkey, &proof, &tampered_signals);
-    let valid = result.expect("tampered proof verification should return Ok, not Err");
-    assert!(!valid, "tampered proof verified successfully!");
+    // Non-canonical public signal must be rejected.
+    assert!(parse_public_signals(r#"["01"]"#).is_err());
 }

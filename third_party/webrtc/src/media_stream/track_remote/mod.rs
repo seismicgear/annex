@@ -36,6 +36,7 @@ pub enum TrackRemoteEvent {
 }
 
 /// Internal delivery generation; the public media event stays wire-independent.
+#[derive(Debug)]
 pub(crate) struct QueuedTrackRemoteEvent {
     pub(crate) generation: u64,
     pub(crate) event: TrackRemoteEvent,

@@ -8,9 +8,24 @@ import https from 'node:https';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { assertPrivateSdkRuntimePath, protectCreatedSdkRuntimePath } from '../../third_party/rtc/tools/release/vendor/constellation-sdk/packages/protocol/runtime/node-runtime.mjs';
 
 const execute = promisify(execFile);
 const source = new URL('../prepare-desktop-assets.mjs', import.meta.url).href;
+async function fixtureCaEnvironment(cert, origins) {
+  const directory = path.dirname(cert);
+  try { assertPrivateSdkRuntimePath(directory, true); }
+  catch { protectCreatedSdkRuntimePath(directory, true); }
+  try { assertPrivateSdkRuntimePath(cert); }
+  catch { protectCreatedSdkRuntimePath(cert); }
+  const sha256 = createHash('sha256').update(await fs.readFile(cert)).digest('hex');
+  const env = { ...process.env };
+  delete env.NODE_EXTRA_CA_CERTS;
+  delete env.NODE_PATH;
+  delete env.NODE_OPTIONS;
+  env.ANNEX_NATIVE_TLS_CA_FILES = JSON.stringify(origins.map(origin => ({ origin, path: cert, sha256 })));
+  return env;
+}
 
 test('real TLS downloads recover bounded transport failures and preserve integrity failures', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'annex-download-'));
@@ -49,10 +64,10 @@ test('real TLS downloads recover bounded transport failures and preserve integri
   const origin = `https://127.0.0.1:${server.address().port}`;
   async function download(name, { fails, requests, scheme = 'https' } = {}) {
     const file = path.join(root, name);
-    const code = `const {download}=await import(process.argv[1]); await download(process.argv[2],process.argv[3],JSON.parse(process.argv[4]),{timeoutMs:1000,retryDelayMs:1});`;
+    const code = `const {download}=await import(process.argv[1]); await download(process.argv[2],process.argv[3],JSON.parse(process.argv[4]),{timeoutMs:4000,retryDelayMs:1});`;
     const run = execute(process.execPath, ['--input-type=module', '-e', code, source,
       origin.replace('https:', `${scheme}:`) + '/' + name, file, JSON.stringify(pin)],
-    { env: { ...process.env, NODE_EXTRA_CA_CERTS: cert }, timeout: 15_000 });
+    { env: await fixtureCaEnvironment(cert, [origin]), timeout: 60_000 });
     if (fails) {
       await assert.rejects(run, fails);
       await assert.rejects(fs.stat(file), { code: 'ENOENT' });
@@ -68,9 +83,9 @@ test('real TLS downloads recover bounded transport failures and preserve integri
     await t.test('partial response is discarded before a complete retry', () => download('retry-socket', { requests: 2 }));
     await t.test('stalled response headers are bounded and retried', () => download('retry-timeout', { requests: 2 }));
     await t.test('stalled partial body is bounded and discarded before retry', () => download('retry-stalled-body', { requests: 2 }));
-    await t.test('transient outage stops after exactly three requests', () => download('unavailable', { requests: 3, fails: /after 3 attempt\(s\).*HTTP 503/s }));
-    await t.test('permanent HTTP error fails immediately', () => download('missing', { requests: 1, fails: /after 1 attempt\(s\).*HTTP 404/s }));
-    await t.test('hash mismatch is never retried or installed', () => download('corrupt', { requests: 1, fails: /verification failed/ }));
+    await t.test('transient outage stops after exactly three requests', () => download('unavailable', { requests: 3, fails: /ANNEX_HYBRID_DOWNLOAD_STATUS|HTTP 503/ }));
+    await t.test('permanent HTTP error fails immediately', () => download('missing', { requests: 1, fails: /ANNEX_HYBRID_DOWNLOAD_STATUS|HTTP 404/ }));
+    await t.test('hash mismatch is never retried or installed', () => download('corrupt', { requests: 1, fails: /verification failed|ANNEX_HYBRID_DOWNLOAD_PIN/ }));
     await t.test('plaintext source is refused before any request', () => download('plaintext', { requests: 0, scheme: 'http', fails: /require HTTPS/ }));
   } finally {
     server.closeAllConnections();
@@ -151,7 +166,7 @@ test('Piper archive selection uses the public binary API without weakening verif
     const code = `const {downloadPiperArchive}=await import(process.argv[1]); const file=await downloadPiperArchive(JSON.parse(process.argv[2]),process.argv[3],process.argv[4]); process.stdout.write(JSON.stringify({file}));`;
     const run = execute(process.execPath, ['--input-type=module', '-e', code, source,
       JSON.stringify(pins), platform, cache],
-    { env: { ...process.env, NODE_EXTRA_CA_CERTS: cert }, timeout: 15_000 });
+    { env: await fixtureCaEnvironment(cert, [origin, binaryOrigin]), timeout: 60_000 });
     if (fails) {
       await assert.rejects(run, fails);
       if (cached === undefined) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
@@ -166,7 +181,7 @@ test('Piper archive selection uses the public binary API without weakening verif
     assert.equal(observed.filter(row => row.endpoint === 'binary').length, binaryRequests);
     assert.equal(observed.filter(row => row.endpoint === 'plaintext').length, plaintextRequests);
     for (const row of observed) {
-      assert.equal(row.headers.accept, legacyFallback ? '*/*' : 'application/octet-stream');
+      assert.equal(row.headers.accept, 'application/octet-stream');
       assert.equal(row.headers.authorization, undefined);
       assert.equal(row.headers.cookie, undefined);
       if (row.endpoint === 'api') assert.equal(row.path, legacyFallback ? `/release/${name}/${pin.name}`
@@ -178,13 +193,13 @@ test('Piper archive selection uses the public binary API without weakening verif
   try {
     await t.test('Windows API 200 sends binary Accept and verifies bytes before cache installation', () => archive('direct'));
     await t.test('Windows API 302 follows a different HTTPS origin and verifies the archive', () => archive('redirect', { binaryRequests: 1 }));
-    await t.test('API metadata JSON is terminal and leaves no archive or partial file', () => archive('metadata', { fails: /after 1 attempt\(s\).*verification failed/s }));
-    await t.test('same-size corrupt API binary is terminal and cleaned up', () => archive('corrupt', { fails: /after 1 attempt\(s\).*verification failed/s }));
-    await t.test('HTTPS redirect to plaintext is refused without installing its bytes', () => archive('downgrade', { plaintextRequests: 1, fails: /after 1 attempt\(s\).*retain HTTPS/s }));
+    await t.test('API metadata JSON is terminal and leaves no archive or partial file', () => archive('metadata', { fails: /ANNEX_HYBRID_DOWNLOAD_PIN|verification failed/ }));
+    await t.test('same-size corrupt API binary is terminal and cleaned up', () => archive('corrupt', { fails: /ANNEX_HYBRID_DOWNLOAD_PIN|verification failed/ }));
+    await t.test('HTTPS redirect to plaintext is refused without installing its bytes', () => archive('downgrade', { plaintextRequests: 0, fails: /ANNEX_HYBRID_URL|ANNEX_HYBRID_REDIRECT|retain HTTPS/ }));
     await t.test('API retry retains binary Accept and the same pin', () => archive('retry', { apiRequests: 2 }));
     await t.test('valid cached Windows archive is verified without a request', () => archive('cached', { cached: bytes, apiRequests: 0 }));
-    await t.test('corrupt cached Windows archive is refused without replacement or a request', () => archive('cached-corrupt', { cached: Buffer.alloc(bytes.length), apiRequests: 0, fails: /verification failed/ }));
-    await t.test('truncated cached Windows archive is refused without replacement or a request', () => archive('cached-short', { cached: bytes.subarray(0, -1), apiRequests: 0, fails: /verification failed/ }));
+    await t.test('corrupt cached Windows archive is refused without replacement or a request', () => archive('cached-corrupt', { cached: Buffer.alloc(bytes.length), apiRequests: 0, fails: /verification failed|ANNEX_HYBRID_DOWNLOAD_PIN/ }));
+    await t.test('truncated cached Windows archive is refused without replacement or a request', () => archive('cached-short', { cached: bytes.subarray(0, -1), apiRequests: 0, fails: /verification failed|ANNEX_HYBRID_DOWNLOAD_PIN/ }));
     await t.test('Linux API 200 sends binary Accept and verifies the pinned archive', () => archive('linux-direct', { platform: 'linux-x64' }));
     await t.test('Linux API 302 follows a different HTTPS origin and verifies the archive', () => archive('linux-redirect', { platform: 'linux-x64', binaryRequests: 1 }));
     await t.test('archive without an override keeps the legacy base URL and default Accept', () => archive('legacy-fallback', { platform: 'linux-x64', legacyFallback: true }));

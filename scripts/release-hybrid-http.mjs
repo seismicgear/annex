@@ -121,10 +121,14 @@ function publicCa(url) {
 function timing(options) {
   const timeout = options.timeoutMs ?? 30000;
   if (!Number.isSafeInteger(timeout)||timeout<1||timeout>30*60*1000) fail('ANNEX_HYBRID_DEADLINE');
-  const until = Date.now()+timeout;
+  // The deadline bounds the network exchange. Admitting the pinned runtime
+  // (owner-only path checks) happens first and is not part of that budget.
+  let until;
   return () => {
     assertHybridRuntime();
-    if (options.signal?.aborted || Date.now()>=until) fail('ANNEX_HYBRID_CANCELLED');
+    until ??= Date.now()+timeout;
+    if (options.signal?.aborted) fail('ANNEX_HYBRID_CANCELLED');
+    if (Date.now()>=until) fail('ANNEX_HYBRID_TIMEOUT');
     options.assertCurrent?.();
   };
 }
@@ -262,7 +266,7 @@ export async function hybridFetch(value,options={}) {
           else resolve(new Response(stream,{status:response.statusCode,headers:resultHeaders}));
         }catch(error){cleanup(error);reject(error);}
       });
-    const timer=setTimeout(()=>cleanup(new Error('ANNEX_HYBRID_TIMEOUT')),options.timeoutMs??30000);
+    const timer=setTimeout(()=>cleanup(Object.assign(new Error('ANNEX_HYBRID_TIMEOUT'),{code:'ANNEX_HYBRID_TIMEOUT'})),options.timeoutMs??30000);
     const aborted=()=>cleanup(new Error('ANNEX_HYBRID_CANCELLED'));
     const cleanup=error=>{
       if(finished)return;finished=true;clearTimeout(timer);options.signal?.removeEventListener('abort',aborted);
@@ -291,6 +295,7 @@ export async function downloadHybrid(value,{destination,expectedSha256,maximumBy
   try{
     protectCreatedSdkRuntimePath(temporary);
     const current=timing({timeoutMs,signal,assertCurrent});
+    assertHybridRuntime();
     const until=Date.now()+timeoutMs;
     let target=endpoint(value),response,redirects=0;
     if(target.protocol!=='https:')fail('ANNEX_HYBRID_HTTP_URL');
@@ -310,7 +315,10 @@ export async function downloadHybrid(value,{destination,expectedSha256,maximumBy
       // Each hop gets only the fixed public Accept header. Credentials and
       // response cookies are never forwarded to the newly admitted socket.
     }
-    if(response.status!==200||!response.body){await response.body?.cancel();fail('ANNEX_HYBRID_DOWNLOAD_STATUS');}
+    if(response.status!==200||!response.body){await response.body?.cancel();
+      // Same transient statuses the previous fetch-based downloader retried.
+      throw Object.assign(new Error('ANNEX_HYBRID_DOWNLOAD_STATUS'),{code:'ANNEX_HYBRID_DOWNLOAD_STATUS',status:response.status,
+        retryable:[408,425,429].includes(response.status)||response.status>=500});}
     const hash=createHash('sha256');
     for await(const bytes of response.body){
       current();total+=bytes.length;if(total>maximum)fail('ANNEX_HYBRID_DOWNLOAD_SIZE');hash.update(bytes);

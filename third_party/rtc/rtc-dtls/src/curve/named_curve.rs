@@ -1,6 +1,28 @@
+use p256::elliptic_curve::Generate;
 use rand_core::OsRng; // requires 'getrandom' feature
 
 use shared::error::*;
+
+struct OsRngBridge;
+
+impl x25519_dalek::rand_core::TryRng for OsRngBridge {
+    type Error = x25519_dalek::rand_core::Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        Ok(rand_core::RngCore::next_u32(&mut OsRng))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        Ok(rand_core::RngCore::next_u64(&mut OsRng))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        rand_core::RngCore::fill_bytes(&mut OsRng, dst);
+        Ok(())
+    }
+}
+
+impl x25519_dalek::rand_core::TryCryptoRng for OsRngBridge {}
 
 // https://www.iana.org/assignments/tls-parameters/tls-parameters.xml#tls-parameters-8
 #[repr(u16)]
@@ -36,25 +58,26 @@ pub struct NamedCurveKeypair {
 }
 
 fn elliptic_curve_keypair(curve: NamedCurve) -> Result<NamedCurveKeypair> {
+    let mut rng = OsRngBridge;
     let (public_key, private_key) = match curve {
         NamedCurve::P256 => {
-            let secret_key = p256::ecdh::EphemeralSecret::random(&mut OsRng);
-            let public_key = p256::EncodedPoint::from(secret_key.public_key());
+            let secret_key = p256::ecdh::EphemeralSecret::generate_from_rng(&mut rng);
+            let public_key = secret_key.public_key().to_sec1_bytes();
             (
-                public_key.as_bytes().to_vec(),
+                public_key.into_vec(),
                 NamedCurvePrivateKey::EphemeralSecretP256(secret_key),
             )
         }
         NamedCurve::P384 => {
-            let secret_key = p384::ecdh::EphemeralSecret::random(&mut OsRng);
-            let public_key = p384::EncodedPoint::from(secret_key.public_key());
+            let secret_key = p384::ecdh::EphemeralSecret::generate_from_rng(&mut rng);
+            let public_key = secret_key.public_key().to_sec1_bytes();
             (
-                public_key.as_bytes().to_vec(),
+                public_key.into_vec(),
                 NamedCurvePrivateKey::EphemeralSecretP384(secret_key),
             )
         }
         NamedCurve::X25519 => {
-            let secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+            let secret_key = x25519_dalek::StaticSecret::random_from_rng(&mut rng);
             let public_key = x25519_dalek::PublicKey::from(&secret_key);
             (
                 public_key.as_bytes().to_vec(),

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { transportFetch } from '@/api/hosted-fetch';
 import { HostedDownload, HostedImage } from './HostedAsset';
 vi.mock('@/api/hosted-fetch', () => ({ transportFetch: vi.fn() }));
-const source = 'https://www.monolithannex.com/host/' + 'a'.repeat(64) + '/uploads/file.png';
+const source = 'https://www.monolithannex.com/host/' + 'a'.repeat(64) + '/pq/' + 'b'.repeat(64) + '/0000000000000001/' + 'c'.repeat(64) + '/authority/' + 'd'.repeat(64) + '/0000000000000001/uploads/file.png';
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
 describe('encrypted hosted assets', () => {
   it('shows a usable retry after an encrypted image request fails', async () => {

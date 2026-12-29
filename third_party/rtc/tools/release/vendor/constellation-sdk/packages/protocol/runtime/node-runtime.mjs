@@ -1,6 +1,7 @@
 // Built-ins only: this file runs before SDK/client/key modules on a bootstrap Node.
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import {
   chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
   openSync, readSync, realpathSync, renameSync, rmSync, writeSync,
@@ -40,18 +41,46 @@ function ordinary(file, directory = false) {
   if ((directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1) || realpathSync(file) !== file) fail('SDK_RUNTIME_PATH_INVALID');
   return stat;
 }
+let windowsAclWorker = null;
+function startWindowsAclWorker(executable, root) {
+  const signalBuf = new SharedArrayBuffer(8);
+  const signal = new Int32Array(signalBuf);
+  const script = "$ErrorActionPreference='Stop';$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;while($null -ne ($line=[Console]::In.ReadLine())){try{$p=ConvertFrom-Json $line;$f=[IO.Path]::GetFullPath($p.path);if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($f)).DriveType-eq[IO.DriveType]::Network){throw 'network'};$n=$f;while($n){$i=Get-Item -LiteralPath $n -Force;if(($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne 0){throw 'reparse'};$n=[IO.Path]::GetDirectoryName($n)};$i=Get-Item -LiteralPath $f -Force;if([bool]$i.PSIsContainer-ne[bool]$p.directory){throw 'kind'};$a=Get-Acl -LiteralPath $f;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value-ne$sid.Value){throw 'owner'};if($p.created){$a.SetAccessRuleProtection($true,$false);foreach($r in @($a.Access)){$a.RemoveAccessRuleSpecific($r)};$inh=if($p.directory){[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}else{[Security.AccessControl.InheritanceFlags]::None};$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inh,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow));Set-Acl -LiteralPath $f -AclObject $a;$a=Get-Acl -LiteralPath $f};if(-not$a.AreAccessRulesProtected){throw 'inheritance'};$rs=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($rs.Count-ne 1-or$rs[0].IdentityReference.Value-ne$sid.Value-or$rs[0].AccessControlType-ne[Security.AccessControl.AccessControlType]::Allow-or$rs[0].FileSystemRights-ne[Security.AccessControl.FileSystemRights]::FullControl){throw 'acl'};[Console]::Out.WriteLine('private')}catch{[Console]::Out.WriteLine('error')}[Console]::Out.Flush()}";
+  const workerCode = "const { parentPort, workerData } = require('node:worker_threads');\nconst { spawn } = require('node:child_process');\nconst signal = new Int32Array(workerData.signalBuf);\nconst child = spawn(workerData.executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', workerData.script], {\n  stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,\n  env: { SystemRoot: workerData.root, WINDIR: workerData.root },\n});\nAtomics.store(signal, 1, child.pid || 0); child.unref();\nlet buffer = '', waiting = false;\nfunction finish(code) { if (!waiting) return; waiting = false; Atomics.store(signal, 0, code); Atomics.notify(signal, 0, 1); }\nchild.stdout.setEncoding('utf8');\nchild.stdout.on('data', chunk => {\n  buffer += chunk;\n  const nl = buffer.indexOf('\\n');\n  if (nl !== -1) { const line = buffer.slice(0, nl).trim(); buffer = buffer.slice(nl + 1); finish(line === 'private' ? 1 : 2); }\n});\nchild.on('error', () => finish(2));\nchild.on('exit', () => finish(2));\nparentPort.on('message', line => { waiting = true; try { child.stdin.write(line + '\\n'); } catch { finish(2); } });";
+  const worker = new Worker(workerCode, { eval: true, execArgv: [], workerData: { executable, root, script, signalBuf } });
+  worker.unref();
+  worker.on('error', () => { if (windowsAclWorker?.worker === worker) windowsAclWorker = null; });
+  worker.on('exit', () => { if (windowsAclWorker?.worker === worker) windowsAclWorker = null; });
+  const cleanup = () => { const pid = Atomics.load(signal, 1); if (pid > 0) { try { process.kill(pid); } catch {} } try { worker.terminate(); } catch {} }; process.once('exit', cleanup); windowsAclWorker = { worker, signal, executable, root, cleanup };
+  return windowsAclWorker;
+}
 function windowsPrivate(file, directory, created = false) {
   const root = process.env.SystemRoot ?? process.env.WINDIR;
   if (!root || !/^[A-Za-z]:\\/.test(root) || path.resolve(root) !== root ||
       process.env.SystemRoot && process.env.WINDIR && process.env.SystemRoot.toLowerCase() !== process.env.WINDIR.toLowerCase()) fail('SDK_RUNTIME_PATH_INVALID');
-  ordinary(root, true);
-  const executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); ordinary(executable);
-  const script = `$ErrorActionPreference='Stop';$p=ConvertFrom-Json ([Console]::In.ReadToEnd());$f=[IO.Path]::GetFullPath($p.path);if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($f)).DriveType-eq[IO.DriveType]::Network){throw 'network'};$n=$f;while($n){$i=Get-Item -LiteralPath $n -Force;if(($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne 0){throw 'reparse'};$n=[IO.Path]::GetDirectoryName($n)};$i=Get-Item -LiteralPath $f -Force;if([bool]$i.PSIsContainer-ne[bool]$p.directory){throw 'kind'};$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$a=Get-Acl -LiteralPath $f;if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value-ne$sid.Value){throw 'owner'};if($p.created){$a.SetAccessRuleProtection($true,$false);foreach($r in @($a.Access)){$a.RemoveAccessRuleSpecific($r)};$inh=if($p.directory){[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}else{[Security.AccessControl.InheritanceFlags]::None};$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inh,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow));Set-Acl -LiteralPath $f -AclObject $a;$a=Get-Acl -LiteralPath $f};if(-not$a.AreAccessRulesProtected){throw 'inheritance'};$rs=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));if($rs.Count-ne 1-or$rs[0].IdentityReference.Value-ne$sid.Value-or$rs[0].AccessControlType-ne[Security.AccessControl.AccessControlType]::Allow-or$rs[0].FileSystemRights-ne[Security.AccessControl.FileSystemRights]::FullControl){throw 'acl'};[Console]::Out.Write('private')`;
-  const result = spawnSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-    input: JSON.stringify({ path: file, directory, created }), encoding: 'utf8', windowsHide: true,
-    timeout: 15000, maxBuffer: 16384, env: { SystemRoot: root, WINDIR: root },
-  });
-  if (result.error || result.status !== 0 || result.stdout !== 'private') fail('SDK_RUNTIME_PERMISSIONS');
+  let active = windowsAclWorker;
+  if (!active || active.root !== root) {
+    ordinary(root, true);
+    let executable = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    // Windows servicing hardlinks the inbox powershell.exe into WinSxS, so its link
+    // count is not 1. Use the installed PowerShell 7 binary for the same ACL check
+    // when that happens, and still require an ordinary single-link executable.
+    if (lstatSync(executable).nlink !== 1) {
+      const alternate = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
+      if (!existsSync(alternate) || lstatSync(alternate).nlink !== 1) fail('SDK_RUNTIME_PATH_INVALID');
+      executable = alternate;
+    }
+    ordinary(executable);
+    active = startWindowsAclWorker(executable, root);
+  }
+  Atomics.store(active.signal, 0, 0);
+  active.worker.postMessage(JSON.stringify({ path: file, directory, created }));
+  const waited = Atomics.wait(active.signal, 0, 0, 15000);
+  if (waited === 'timed-out' || Atomics.load(active.signal, 0) !== 1) {
+    active.cleanup();
+    if (windowsAclWorker === active) windowsAclWorker = null;
+    fail('SDK_RUNTIME_PERMISSIONS');
+  }
 }
 function privatePath(file, directory = false) {
   const stat = ordinary(file, directory);
@@ -205,7 +234,7 @@ export function installSdkRuntime(options) {
       const from = path.join(path.dirname(source), entry.path), to = path.join(stage, entry.path);
       const fd = openSync(to, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, entry.mode);
       try {
-        if (process.platform === 'win32') windowsPrivate(to, false, true); privatePath(to);
+        if (process.platform === 'win32') windowsPrivate(to, false, true); else privatePath(to);
         const actual = transfer(from, entry.bytes, fd);
         if (actual.bytes !== entry.bytes || actual.sha256 !== entry.sha256) fail('SDK_RUNTIME_BINARY_PIN_MISMATCH');
         fsyncSync(fd);

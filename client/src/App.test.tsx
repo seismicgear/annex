@@ -23,6 +23,7 @@ import type { StoredIdentity } from '@/types';
 // ── Mock IndexedDB-backed modules (jsdom has no IndexedDB) ──
 
 vi.mock('@/lib/db', () => ({
+  recordIdentityUse: vi.fn(async (_id: string, _at: string, assertCurrent: () => void) => { assertCurrent(); }),
   listIdentities: vi.fn(async () => []),
   saveIdentity: vi.fn(async () => {}),
   getIdentity: vi.fn(async () => undefined),
@@ -101,7 +102,7 @@ vi.mock('@/components/StatusBar', () => ({ StatusBar: () => <div data-testid="st
 vi.mock('@/components/FederationPanel', () => ({ FederationPanel: () => <div data-testid="federation-panel" /> }));
 vi.mock('@/components/EventLog', () => ({ EventLog: () => <div data-testid="event-log" /> }));
 vi.mock('@/components/AdminPanel', () => ({ AdminPanel: () => <div data-testid="admin-panel" /> }));
-vi.mock('@/components/ServerHub', () => ({ ServerHub: () => <div data-testid="server-hub" /> }));
+vi.mock('@/components/ServerHub', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/components/ServerHub')>()), ServerHub: () => <div data-testid="server-hub" /> }));
 vi.mock('@/components/DeviceLinkDialog', () => ({ DeviceLinkDialog: () => null }));
 
 vi.mock('@/lib/startup-prefs', () => ({ clearWebStartupMode: vi.fn(), saveWebStartupMode: vi.fn() }));

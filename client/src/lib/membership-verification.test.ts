@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Groth16Proof } from 'snarkjs';
+import { MEMBERSHIP_PROOF_PROTOCOL, MEMBERSHIP_PROOF_SUITE, type MembershipStarkProof } from './membership-verification-input';
 import { cancelMembershipVerifications, MEMBERSHIP_VERIFICATION_TIMEOUT_MS, verifyMembershipProof } from './membership-verification';
 
-const proof = { protocol: 'groth16', curve: 'bn128', pi_a: ['1', '2', '1'], pi_b: [['1', '2'], ['3', '4'], ['1', '0']], pi_c: ['1', '2', '1'] } as Groth16Proof;
+const proof: MembershipStarkProof = { protocol: MEMBERSHIP_PROOF_PROTOCOL, suite: MEMBERSHIP_PROOF_SUITE, circuit: 'membership_v2', program_sha256: 'a'.repeat(64), proof: 'AAAA' };
 const signals = ['1', '2', '3', '4', '5'];
 class TestWorker {
   static instances: TestWorker[] = [];
@@ -36,7 +36,7 @@ describe('bounded browser membership verification', () => {
       ['21888242871839275222246405745257275088548364400416034343698204186575808495617', ...signals.slice(1)]]) {
       expect(() => verifyMembershipProof(invalid, proof)).toThrow('canonical');
     }
-    expect(() => verifyMembershipProof(signals, { ...proof, pi_c: ['1', '2', '0'] })).toThrow('Invalid membership proof');
+    expect(() => verifyMembershipProof(signals, { ...proof, proof: 'not valid base64!' })).toThrow();
     expect(TestWorker.instances).toHaveLength(0);
   });
   it('returns an invalid proof result without accepting an unrelated worker message', async () => {

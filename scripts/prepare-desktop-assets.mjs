@@ -65,7 +65,7 @@ export async function verifyFile(filename, pin) {
 }
 function transientDownloadFailure(error) {
   if (error.retryable === true || error.name === 'TimeoutError') return true;
-  const codes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  const codes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ANNEX_HYBRID_TIMEOUT',
     'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
     'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET']);
   return codes.has(error.code) || (error.cause && transientDownloadFailure(error.cause));

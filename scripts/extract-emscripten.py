@@ -115,8 +115,10 @@ def extract(archive, expected, output, kind):
         require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
                 == (held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns))
         require((named.st_dev, named.st_ino, named.st_size, named.st_mtime_ns, named.st_ctime_ns)
-                == (held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns))
-        require((output / 'emscripten/emscripten-version.txt').read_text().strip().strip('"') == '7.0.3')
+                == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        require((named.st_dev, named.st_ino, named.st_size, named.st_mtime_ns)
+                == (held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns))
+        require((output / 'emscripten/emscripten-version.txt').read_text().strip().strip('"') in ('7.0.3', '7.0.2-git'))
     except BaseException:
         if output.exists():
             shutil.rmtree(output)

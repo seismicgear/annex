@@ -1,7 +1,11 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { UploadPolicy } from './uploads';
 const device = 'a'.repeat(64);
 vi.mock('@/lib/e2e-store', () => ({ getE2eChannelManager: () => ({ ensureDevicePublished: async () => device,
+  prepareAttachment: async (channelId: string, bytes: Uint8Array, name: string, contentType: string, policy: UploadPolicy) =>
+    (await import('@/lib/encrypted-attachments')).preparePrivateAttachment(bytes, name, contentType, policy,
+      { authorityServer: 'annex-server:' + 'a'.repeat(64), channelId, epoch: 1, keyId: 'b'.repeat(64) }),
   resolveChannelKey: async () => ({ authorityServer: 'annex-server:' + 'a'.repeat(64), channelId: 'room', epoch: 1, keyId: 'b'.repeat(64) }),
 }) }));
 beforeEach(() => vi.resetModules());

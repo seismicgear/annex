@@ -4,6 +4,7 @@
 import 'fake-indexeddb/auto';
 import { deleteDB, openDB } from 'idb';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { E2E_CUSTODY_VERSION } from './e2e-custody-schema';
 import { channelKeyId } from './e2e-v2';
 import { closeE2eKeyringV2, getDeviceSigningMaterial, indexedDbKeyringV2, pinEncryptionServer } from './e2e-keyring-v2';
 import type { RetainedChannelKey } from './e2e-v2-protocol';
@@ -53,10 +54,12 @@ describe('durable device/epoch keyring migration', () => {
 
     const ring = indexedDbKeyringV2();
     const device = await ring.getOrCreateDevice(server, 'alice');
-    expect(device.secret).toEqual(secret);
-    expect(await ring.getUnscopedLegacyKey('alice', 'channel')).toEqual(oldKey);
+    // Classical archived seeds are never interpreted as new XWing seeds.
+    expect(device.secret).not.toEqual(secret);
+    expect(device.mlKemPublicKey).toHaveLength(1184);
+    expect(await ring.getUnscopedLegacyKey('alice', 'channel')).toBeNull();
     await closeE2eKeyringV2();
-    const raw = await openDB('annex-e2e', 4);
+    const raw = await openDB('annex-e2e', E2E_CUSTODY_VERSION);
     try {
       expect(await raw.get('device_secrets', 'alice')).toEqual(secret);
       expect(await raw.get('channel_keys', 'alice:channel')).toEqual(oldKey);
@@ -108,17 +111,18 @@ describe('durable device/epoch keyring migration', () => {
     expect(await indexedDbKeyringV2().getOrCreateDevice(server, 'alice')).toEqual(devices[0]);
   });
 
-  it('fails on corrupt legacy material instead of silently generating a replacement', async () => {
+  it('isolates corrupt legacy material without mutating it and fails on corrupt v3 device material', async () => {
     const old = await legacyDatabase();
     await old.put('device_secrets', new Uint8Array(31), 'alice');
     old.close();
-    await expect(indexedDbKeyringV2().getOrCreateDevice(server, 'alice')).rejects.toThrow('invalid');
+    const device = await indexedDbKeyringV2().getOrCreateDevice(server, 'alice');
     await closeE2eKeyringV2();
-    const raw = await openDB('annex-e2e', 4);
+    const raw = await openDB('annex-e2e', E2E_CUSTODY_VERSION);
     try {
-      expect(await raw.count('device_keys_v2')).toBe(0);
       expect(await raw.get('device_secrets', 'alice')).toEqual(new Uint8Array(31));
+      await raw.put('device_keys_v3', new Uint8Array(31), [server, 'alice', device.deviceId]);
     } finally { raw.close(); }
+    await expect(indexedDbKeyringV2().getOrCreateDevice(server, 'alice')).rejects.toThrow('invalid');
   });
 
   it('explicit replacement preserves the retired secret and prevents stale-window replacement', async () => {
@@ -127,7 +131,13 @@ describe('durable device/epoch keyring migration', () => {
     const second = await ring.replaceDevice(server, 'alice', first.deviceId);
     expect(second.deviceId).not.toBe(first.deviceId);
     expect(await ring.getOrCreateDevice(server, 'alice')).toEqual(second);
-    expect(await ring.getLegacyDeviceSecrets(server, 'alice')).toEqual(expect.arrayContaining([first.secret, second.secret]));
+    await expect(ring.getLegacyDeviceSecrets(server, 'alice')).rejects.toThrow('explicit content migration worker');
+    await closeE2eKeyringV2();
+    const raw = await openDB('annex-e2e', E2E_CUSTODY_VERSION);
+    try {
+      expect(await raw.get('device_keys_v3', [server, 'alice', first.deviceId])).toEqual(first.secret);
+      expect(await raw.get('device_keys_v3', [server, 'alice', second.deviceId])).toEqual(second.secret);
+    } finally { raw.close(); }
     await expect(ring.replaceDevice(server, 'alice', first.deviceId)).rejects.toThrow('already replaced');
     expect(await ring.getOrCreateDevice(server, 'alice')).toEqual(second);
   });

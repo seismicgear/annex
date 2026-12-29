@@ -20,9 +20,12 @@
 // Mutable assets, frontend dependencies and generated providers are staged outside
 // the independently admitted source tree.
 
-const { execFileSync } = require("child_process");
-const fs = require("fs");
-const path = require("path");
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const isWindows = process.platform === "win32";
 
