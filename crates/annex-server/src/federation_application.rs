@@ -231,7 +231,7 @@ pub async fn receive(state:Arc<AppState>,routing_key:Option<&str>,endpoint:&str,
         federation_authority::with_transaction(&state,||{
             admission.check(&state)?;let mut conn=state.pool.get()?;let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             admission.peer.check_db(&tx)?;
-            tx.execute("DELETE FROM pq_federation_application_nonces WHERE server_id=?1 AND expires_at<?2",params![state.server_id,device_authority::now()?])?;
+            tx.execute("DELETE FROM pq_federation_application_nonces WHERE server_id=?1 AND expires_at<?2",params![state.server_id,i64::try_from(device_authority::now()?)?])?;
             tx.execute("INSERT INTO pq_federation_application_nonces(server_id,issuer,nonce,request_sha256,expires_at) VALUES(?1,?2,?3,?4,?5)",
                 params![state.server_id,admission.envelope.issuer,admission.envelope.nonce,admission.envelope.request_digest(),admission.envelope.expires_at])?;
             federation_authority::before_commit(&state)?;tx.commit()?;Ok(())

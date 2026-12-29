@@ -745,6 +745,7 @@ mod window_tests {
             pcm_s16le: (0..960)
                 .flat_map(|i| (((i % 200) as i16 - 100) * 90).to_le_bytes())
                 .collect(),
+            authority: crate::service::VoiceSource::for_test(room, speaker),
         }
     }
 
@@ -942,6 +943,7 @@ open(sys.argv[sys.argv.index("-of")+1]+".txt", "w").write("heard %d frames" % fr
                 channel_id: "room-real-context".to_string(),
                 speaker_pseudonym: "actual-speaker".to_string(),
                 pcm_s16le: pcm.to_vec(),
+                authority: crate::service::VoiceSource::for_test("room-real-context", "actual-speaker"),
             });
         }
         let event = tokio::time::timeout(Duration::from_secs(30), rx.recv())

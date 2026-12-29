@@ -98,7 +98,7 @@ pub fn retain(conn: &Connection, state: &AppState, pid: &str, proof: &PreparedAs
     anyhow::ensure!(owner.pseudonym_id.as_deref() == Some(pid)
         && owner.commitment_hex.as_deref() == Some(proof.commitment.as_str()), "assertion ownership");
     let clock = now()?;
-    conn.execute("DELETE FROM pq_membership_assertions WHERE expires_at < ?1", [clock])?;
+    conn.execute("DELETE FROM pq_membership_assertions WHERE expires_at < ?1", [i64::try_from(clock)?])?;
     let count: i64 = conn.query_row("SELECT count(*) FROM pq_membership_assertions", [], |r| r.get(0))?;
     let own: i64 = conn.query_row(
         "SELECT count(*) FROM pq_membership_assertions WHERE server_id=?1 AND pseudonym_id=?2",
@@ -119,7 +119,7 @@ pub fn retain(conn: &Connection, state: &AppState, pid: &str, proof: &PreparedAs
         "INSERT INTO pq_membership_assertions(server_id,reference,pseudonym_id,expires_at,receipt_json,receipt_mac)
          VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(server_id,reference) DO UPDATE SET
          expires_at=excluded.expires_at,receipt_json=excluded.receipt_json,receipt_mac=excluded.receipt_mac",
-        params![state.server_id,proof.reference,pid,expires_at,bytes,mac])?;
+        params![state.server_id,proof.reference,pid,i64::try_from(expires_at)?,bytes,mac])?;
     Ok(AssertionResponse { version:3,assertion_ref:proof.reference.clone(),expires_at })
 }
 pub fn prepared_reference(proof: &PreparedAssertion) -> &str { &proof.reference }

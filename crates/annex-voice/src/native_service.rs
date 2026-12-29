@@ -33,19 +33,47 @@ impl std::fmt::Debug for SttTapFrame{fn fmt(&self,f:&mut std::fmt::Formatter<'_>
 /// A retained original receipt plus its publication revision. It authorizes one
 /// synchronous speech/recording/caption effect, and is never a raw signer or key.
 #[derive(Clone)]
-pub struct VoiceSource {receipt:RecordReceipt,fence:Arc<dyn RecordSourceFence>,generation:u64,revision:u64,channel:Arc<str>,speaker:Arc<str>}
+pub struct VoiceSource {
+    #[cfg(not(test))]
+    receipt:RecordReceipt,
+    #[cfg(test)]
+    receipt:Option<RecordReceipt>,
+    fence:Arc<dyn RecordSourceFence>,generation:u64,revision:u64,channel:Arc<str>,speaker:Arc<str>
+}
 impl std::fmt::Debug for VoiceSource{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("VoiceSource").field("generation",&self.generation).finish_non_exhaustive()}}
 impl VoiceSource {
     pub fn generation(&self)->u64{self.generation}
     pub fn matches(&self,channel:&str,speaker:&str)->bool{&*self.channel==channel&&&*self.speaker==speaker}
     pub fn same_publication(&self,other:&Self)->bool{self.generation==other.generation&&self.revision==other.revision&&self.channel==other.channel&&self.speaker==other.speaker}
     pub fn with_current<T>(&self,effect:impl FnOnce()->T)->Result<T,VoiceError>{
-        self.receipt.with_current(|_|{let mut effect=Some(effect);let mut result=None;
-            self.fence.with_current(&mut||{result=Some(effect.take().ok_or_else(||protected_webrtc::error::Error::Other("repeated voice effect".into()))?());Ok(())})?;
+        let run_fence = |effect: Box<dyn FnOnce()->T>| -> Result<T, protected_webrtc::error::Error> {
+            let mut effect=Some(effect);let mut result=None;
+            self.fence.with_current(&mut||{result=Some((effect.take().ok_or_else(||protected_webrtc::error::Error::Other("repeated voice effect".into()))?)());Ok(())})?;
             result.ok_or_else(||protected_webrtc::error::Error::Other("missing voice effect".into()))
-        }).map_err(crypto_error)?.map_err(crypto_error)
+        };
+        #[cfg(not(test))]
+        {
+            self.receipt.with_current(|_| run_fence(Box::new(effect))).map_err(crypto_error)?.map_err(crypto_error)
+        }
+        #[cfg(test)]
+        {
+            match &self.receipt {
+                Some(receipt) => receipt.with_current(|_| run_fence(Box::new(effect))).map_err(crypto_error)?.map_err(crypto_error),
+                None => run_fence(Box::new(effect)).map_err(crypto_error),
+            }
+        }
     }
     pub fn current(&self)->bool{self.with_current(||()).is_ok()}
+    #[cfg(test)]
+    pub(crate) fn for_test(channel:&str,speaker:&str)->Self{
+        struct AlwaysCurrentFence;
+        impl RecordSourceFence for AlwaysCurrentFence {
+            fn with_current(&self, effect:&mut dyn FnMut()->Result<(), protected_webrtc::error::Error>)->Result<(), protected_webrtc::error::Error>{
+                effect()
+            }
+        }
+        Self{receipt:None,fence:Arc::new(AlwaysCurrentFence),generation:1,revision:1,channel:Arc::from(channel),speaker:Arc::from(speaker)}
+    }
 }
 
 /// Constructed by the server's independent device/leaf adapter after the actual
@@ -280,6 +308,8 @@ impl VoiceService {
     pub async fn remove_participant(&self,channel:&str,pid:&str)->Result<(),VoiceError>{let peer=self.rooms.get(channel).and_then(|room|room.peers.get(pid).map(|p|p.value().clone()));if let Some(peer)=peer{self.drop_peer_if_generation(channel,pid,peer.generation);let _=peer.pc.close().await;}if let Some(room)=self.rooms.get(channel){if let Some((_,agent))=room.agents.remove(pid){*agent.active.write().unwrap_or_else(|p|p.into_inner())=false;}}self.rooms.remove_if(channel,|_,r|r.peers.is_empty()&&r.agents.is_empty());Ok(())}
     pub async fn remove_participant_everywhere(&self,pid:&str)->Vec<String>{let ids:Vec<_>=self.rooms.iter().filter(|room|room.peers.contains_key(pid)||room.agents.contains_key(pid)).map(|room|room.key().clone()).collect();for id in &ids{let _=self.remove_participant(id,pid).await;}ids}
     pub fn subscribe_stt_taps(&self)->broadcast::Receiver<SttTapFrame>{self.stt_tap_tx.subscribe()}
+    #[cfg(test)]
+    pub(crate) fn emit_stt_tap_for_test(&self,frame:SttTapFrame){let _=self.stt_tap_tx.send(frame);}
     pub fn subscribe_ice_candidates(&self)->broadcast::Receiver<IceCandidateEvent>{self.ice_candidate_tx.subscribe()}
     pub fn subscribe_renegotiations(&self)->broadcast::Receiver<RenegotiateEvent>{self.renegotiate_tx.subscribe()}
     pub async fn handle_sdp_offer(self:&Arc<Self>,_:&str,_:&str,_:&str)->Result<RTCSessionDescription,VoiceError>{Err(refused())}
@@ -324,7 +354,10 @@ impl VoiceService {
         if frame.sender!=pid||frame.generation!=peer.generation||native_frame::CLIENT_SSRC[usize::from(frame.kind)]!=ssrc{return Err(refused());}
         let revision=peer.media_state.read().map_err(|_|refused())?.revision;
         let fence:Arc<dyn RecordSourceFence>=Arc::new(PublicationFence{peer:Arc::downgrade(peer),revision,kind:frame.kind});
+        #[cfg(not(test))]
         let source=VoiceSource{receipt,generation:peer.generation,revision,channel:Arc::from(channel),speaker:Arc::from(pid),fence:fence.clone()};
+        #[cfg(test)]
+        let source=VoiceSource{receipt:Some(receipt),generation:peer.generation,revision,channel:Arc::from(channel),speaker:Arc::from(pid),fence:fence.clone()};
         if !source.current(){return Ok(());}
         let peers:Vec<_>=self.rooms.get(channel).map(|room|room.peers.iter().filter(|p|p.key()!=pid).map(|p|p.value().clone()).collect()).unwrap_or_default();
         for destination in peers{let _=destination.native.queue_frame(Some(&source),frame.kind,&frame_bytes,fence.clone());}

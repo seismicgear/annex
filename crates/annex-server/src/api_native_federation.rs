@@ -154,7 +154,7 @@ pub async fn attest_outgoing(
     let peer_id=request.peer_id;
     let working=state.clone();let captured_identity=identity.clone();let captured_headers=headers.clone();
     let (mut outgoing,gate)=application::spawn_blocking(state.clone(),move||{
-        let fields=zk::parse_public_signals(&request.public_signals).map_err(|_|malformed())?;
+        let fields=request.public_signals.iter().map(|s|zk::parse_fr(s)).collect::<Result<Vec<_>,_>>().map_err(|_|malformed())?;
         if fields.len()!=5||fields.iter().zip(&request.public_signals).any(|(field,text)|field.to_string()!=*text)
             ||fields[3]!=zk::topic_hash_for_v2(&request.topic).map_err(|_|malformed())?{return Err(malformed());}
         let root=zk::fr_to_canonical_hex(fields[0]);

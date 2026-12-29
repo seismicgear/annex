@@ -4,7 +4,7 @@ pub use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use std::str::FromStr;
 use thiserror::Error;
-pub use annex_membership_proof::{Circuit, Proof, ProofDescriptor};
+pub use annex_membership_proof::{Circuit, MAX_PROOF_WIRE_BYTES, Proof, ProofDescriptor};
 #[cfg(feature = "legacy-proof-migration")]
 #[path = "zk_legacy.rs"]
 pub mod legacy;

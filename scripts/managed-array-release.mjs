@@ -144,7 +144,6 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
     await run(process.execPath,verifyAssetArgs,options);
     await run('cargo',['metadata','--locked','--no-deps','--format-version','1'],options);
     await run('cargo',['build','--locked','--release','--target','x86_64-pc-windows-msvc','--workspace','--exclude','annex-desktop','--exclude','annex-voice','--exclude','annex-server','--exclude','annex-federation'],options);
-    await run('cargo',['build','--locked','--release','--target','x86_64-pc-windows-msvc','-j','1','-p','annex-desktop'],options);
     const desktop=path.join(source,'crates/annex-desktop');
     const tauri=path.join(useAdmitted?productDir:source,'tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js');
     const sourceConfig=JSON.parse(await fs.readFile(path.join(desktop,'tauri.conf.json'),'utf8'));
@@ -166,7 +165,7 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
     const configurationFile=path.join(work,'managed-tauri.json');
     await fs.writeFile(configurationFile,JSON.stringify(tauriConfig),{flag:'wx'});
     const common=['--target','x86_64-pc-windows-msvc','--config',configurationFile];
-    await run(process.execPath,[tauri,'build','--no-bundle',...common,'--','--locked'],{cwd:desktop,env:buildEnv});
+    await run(process.execPath,[tauri,'build','--no-bundle',...common,'--','-j','1','--locked'],{cwd:desktop,env:buildEnv});
     await run(process.execPath,[tauri,'bundle',...common,'--bundles','nsis'],{cwd:desktop,env:buildEnv});
     const release=path.join(targetDir,'x86_64-pc-windows-msvc/release');
     await run(process.execPath,['scripts/windows-runtime.mjs','--directory',release],options);

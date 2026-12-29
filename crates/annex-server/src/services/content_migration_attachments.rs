@@ -104,7 +104,7 @@ pub fn receipt(conn:&Connection,state:&AppState,channel:&str,pid:&str,id:&str,q:
 struct Stage{source:String,target:String,total:u64,received:u64,epoch:i64,key:String,filename:String,expires:u64,committed:bool,owner:String}
 fn stage_row(conn:&Connection,state:&AppState,channel:&str,id:&str,stage:&str)->Result<Option<Stage>,E2eError>{
     conn.query_row("SELECT source_sha256,target_sha256,ciphertext_bytes,received_bytes,target_epoch,target_key_id,filename,expires_at,committed_at,staged_by FROM pq_attachment_migration_stages WHERE server_id=?1 AND channel_id=?2 AND attachment_id=?3 AND stage_id=?4",
-        params![state.server_id,channel,id,stage],|r|Ok(Stage{source:r.get(0)?,target:r.get(1)?,total:r.get(2)?,received:r.get(3)?,epoch:r.get(4)?,key:r.get(5)?,filename:r.get(6)?,expires:r.get(7)?,committed:r.get::<_,Option<String>>(8)?.is_some(),owner:r.get(9)?})).optional().map_err(E2eError::from)
+        params![state.server_id,channel,id,stage],|r|Ok(Stage{source:r.get(0)?,target:r.get(1)?,total:u64::try_from(r.get::<_,i64>(2)?).map_err(|_|rusqlite::Error::IntegralValueOutOfRange(2,0))?,received:u64::try_from(r.get::<_,i64>(3)?).map_err(|_|rusqlite::Error::IntegralValueOutOfRange(3,0))?,epoch:r.get(4)?,key:r.get(5)?,filename:r.get(6)?,expires:u64::try_from(r.get::<_,i64>(7)?).map_err(|_|rusqlite::Error::IntegralValueOutOfRange(7,0))?,committed:r.get::<_,Option<String>>(8)?.is_some(),owner:r.get(9)?})).optional().map_err(E2eError::from)
 }
 fn stage_response(state:&AppState,id:&str,stage:&str,value:&Stage,reserved:bool,complete:bool,source:&Source)->Value{
     json!({"version":3,"stage_id":stage,"attachment_id":id,"source_sha256":value.source,"target_sha256":value.target,
@@ -127,11 +127,11 @@ pub fn stage(tx:&Transaction<'_>,state:&AppState,channel:&str,pid:&str,id:&str,q
     let now=native::now().map_err(mapped)?;
     let Some(mut current)=stage_row(tx,state,channel,id,stage_id)? else{
         if offset!=0{return Err(bad("a staged ciphertext starts at offset zero"));}
-        let count:i64=tx.query_row("SELECT COUNT(*) FROM pq_attachment_migration_stages WHERE server_id=?1 AND committed_at IS NULL AND expires_at>?2",params![state.server_id,now],|r|r.get(0))?;
+        let count:i64=tx.query_row("SELECT COUNT(*) FROM pq_attachment_migration_stages WHERE server_id=?1 AND committed_at IS NULL AND expires_at>?2",params![state.server_id,i64::try_from(now).map_err(mapped)?],|r|r.get(0))?;
         if count>=256{return Err(denied("retained staging capacity requires cleanup"));}
         let filename=format!("pq-migration/{stage_id}.bin");
         tx.execute("INSERT INTO pq_attachment_migration_stages(server_id,channel_id,stage_id,attachment_id,source_sha256,target_sha256,ciphertext_bytes,received_bytes,target_epoch,target_key_id,staged_by,filename,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12)",
-            params![state.server_id,channel,stage_id,id,q.source_sha256,target,total,epoch,key,pid,filename,now+3600])?;
+            params![state.server_id,channel,stage_id,id,q.source_sha256,target,i64::try_from(total).map_err(mapped)?,epoch,key,pid,filename,i64::try_from(now+3600).map_err(mapped)?])?;
         let current=Stage{source:q.source_sha256.clone(),target:target.into(),total,received:0,epoch,key:key.into(),filename,expires:now+3600,committed:false,owner:pid.into()};
         // This reply commits the intent before any file exists. The bounded
         // producer resends the same first chunk in a separate admitted call.
@@ -190,7 +190,7 @@ pub fn commit(tx:&Transaction<'_>,state:&AppState,channel:&str,pid:&str,item:&It
     if held.len()!=stage.total||hex::encode(held.sha256().map_err(mapped)?)!=stage.target{return Err(denied("attachment target changed before publication"));}
     held.check().map_err(mapped)?;
     let changed=tx.execute("UPDATE uploads SET storage_path=?4,staging_path=NULL,size_bytes=?5,ciphertext_sha256=?6,epoch=?7,key_id=?8,encrypted=1,crypto_version=2,lifecycle='ready' WHERE server_id=?1 AND channel_id=?2 AND upload_id=?3 AND storage_path=?9",
-        params![state.server_id,channel,item.object_id,stage.filename,stage.total,stage.target,stage.epoch,stage.key,original.path])?;
+        params![state.server_id,channel,item.object_id,stage.filename,i64::try_from(stage.total).map_err(mapped)?,stage.target,stage.epoch,stage.key,original.path])?;
     if changed!=1{return Err(denied("attachment publication CAS lost its original object"));}
     tx.execute("INSERT OR IGNORE INTO upload_deletion_queue(server_id,relative_path) VALUES(?1,?2)",params![state.server_id,original.path])?;
     tx.execute("INSERT OR IGNORE INTO pq_migration_cleanup(server_id,channel_id,relative_path,source_sha256) VALUES(?1,?2,?3,?4)",
@@ -208,7 +208,7 @@ pub fn commit(tx:&Transaction<'_>,state:&AppState,channel:&str,pid:&str,item:&It
 pub(crate) fn cleanup(tx:&Transaction<'_>,state:&AppState,channel:&str)->Result<usize,E2eError>{
     let now=native::now().map_err(mapped)?;
     let mut expired=tx.prepare("SELECT stage_id,filename,source_sha256 FROM pq_attachment_migration_stages WHERE server_id=?1 AND channel_id=?2 AND committed_at IS NULL AND expires_at<=?3 ORDER BY stage_id LIMIT 32")?;
-    let rows=expired.query_map(params![state.server_id,channel,now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+    let rows=expired.query_map(params![state.server_id,channel,i64::try_from(now).map_err(mapped)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
     for(id,path,digest)in &rows{
         tx.execute("INSERT OR IGNORE INTO upload_deletion_queue(server_id,relative_path) VALUES(?1,?2)",params![state.server_id,path])?;
         tx.execute("INSERT OR IGNORE INTO pq_migration_cleanup(server_id,channel_id,relative_path,source_sha256) VALUES(?1,?2,?3,?4)",params![state.server_id,channel,path,digest])?;

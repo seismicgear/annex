@@ -247,7 +247,6 @@ fn pool_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> FederationErr
 /// signature-bearing endpoints (handshake, attestation, message,
 /// channel-join, RTX) go through this helper so the hex/length/verify
 /// chain is implemented once.
-#[cfg(test)]
 pub(crate) fn verify_ed25519(
     public_key_hex: &str,
     signature_hex: &str,

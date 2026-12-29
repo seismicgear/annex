@@ -50,7 +50,7 @@ fn structural(c:&DeviceCertificate,pid:&str)->Result<(),E2eError>{
         ||c.topic.is_empty()||c.topic.len()>2048||c.topic.chars().any(char::is_control)||c.tenant.is_empty()||c.tenant.len()>256
         ||c.trust_epoch==0||c.trust_epoch>9_007_199_254_740_991||c.generation==0||c.generation>9_007_199_254_740_991
         ||(c.generation==1)!=c.previous_certificate_sha256.is_none()||c.public_signals.len()!=5
-        ||c.proof.protocol!=descriptor.protocol||c.proof.suite!=descriptor.suite||c.proof.circuit!=descriptor.circuit
+        ||c.proof.protocol!=descriptor.protocol||c.proof.suite!=descriptor.suite||serde_json::from_value::<Circuit>(json!(&c.proof.circuit)).ok()!=Some(descriptor.circuit)
         ||c.proof.program_sha256!=descriptor.program_sha256||serde_json::to_vec(c).map_err(mapped)?.len()>64*1024
     {return Err(invalid());}
     for(value,length)in [(&c.issuer_key_id,32),(&c.authority_checkpoint_sha256,32),(&c.device_id,32),(&c.pseudonym_id,32),

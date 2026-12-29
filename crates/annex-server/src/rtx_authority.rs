@@ -546,9 +546,10 @@ pub fn activate_registration(conn:&Connection,state:&AppState,subject:&str,
             }
         },
         (None,"recover")=>{
-            let (generation,digest,old_floor,old_enrollment):(u64,String,String,String)=conn.query_row(
+            let (generation_i64,digest,old_floor,old_enrollment):(i64,String,String,String)=conn.query_row(
                 "SELECT generation,enrollment_sha256,floor_sha256,enrollment_json FROM pq_rtx_authors WHERE server_id=?1 AND subject=?2",
                 params![state.server_id,subject],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+            let generation=u64::try_from(generation_i64).context("invalid author generation")?;
             let original:AuthorEnrollment=serde_json::from_str(&old_enrollment)?;
             if request.generation!=generation.checked_add(1).context("author generation exhausted")?
                 || request.previous_enrollment_sha256.as_deref()!=Some(digest.as_str())
@@ -640,9 +641,10 @@ pub fn registration_context(conn:&Connection,state:&AppState,subject:&str,token_
         (Some(current.enrollment.clone()),Some(json!({"generation":current.generation,"status":current.status,
             "sha256":digest,"enrollment_sha256":current.enrollment_sha256})))
     }else{
-        let retained:Option<(String,u64,String,String)>=conn.query_row(
+        let retained:Option<(String,i64,String,String)>=conn.query_row(
             "SELECT enrollment_json,generation,floor_sha256,enrollment_sha256 FROM pq_rtx_authors WHERE server_id=?1 AND subject=?2",
             params![state.server_id,subject],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
+        let retained=match retained{Some((e,g,f,ed))=>Some((e,u64::try_from(g).context("invalid retained author generation")?,f,ed)),None=>None};
         if let Some((enrollment,generation,digest,enrollment_digest))=retained {
             let retained:AuthorEnrollment=serde_json::from_str(&enrollment)?;
             if retained.subject!=subject || retained.context.server_identity!=context.server_identity

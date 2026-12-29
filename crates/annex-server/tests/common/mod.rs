@@ -8,7 +8,7 @@
 pub mod process_fixture;
 
 use annex_db::{create_pool, run_migrations, DbPool, DbRuntimeSettings};
-use annex_identity::zk::{Bn254, VerifyingKey};
+use annex_identity::zk::{Circuit, ProofDescriptor};
 use annex_identity::MerkleTree;
 use annex_server::api_link_preview::PreviewCache;
 use annex_server::api_ws::ConnectionManager;
@@ -17,19 +17,9 @@ use annex_server::{app, AppState};
 use annex_types::ServerPolicy;
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Loads the real ZK verification key if available, otherwise falls back to a dummy.
-pub fn load_vkey_or_dummy() -> Arc<VerifyingKey<Bn254>> {
-    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let path = manifest.join("../../zk/keys/membership_vkey.json");
-
-    match std::fs::read_to_string(&path) {
-        Ok(json) => {
-            let vk =
-                annex_identity::zk::parse_verification_key(&json).expect("failed to parse vkey");
-            Arc::new(vk)
-        }
-        Err(_) => Arc::new(annex_identity::zk::generate_dummy_vkey()),
-    }
+/// Loads the compiled STARK membership proof descriptor.
+pub fn load_vkey_or_dummy() -> Arc<ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(Circuit::MembershipV2).expect("membership descriptor"))
 }
 
 /// Creates a test app with in-memory SQLite, default policy, and a seeded server row.

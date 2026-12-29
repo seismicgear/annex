@@ -262,7 +262,7 @@ fn rows(conn:&Connection,state:&AppState,channel:&str,kind:&str,after:i64,maximu
         _=>return Err(bad("unknown migration phase")),
     };
     let mut stmt=conn.prepare(sql)?;
-    let result=stmt.query_map(params![state.server_id,channel,after,maximum],|r|r.get(0))?.collect::<Result<Vec<_>,_>>()?;Ok(result)
+    let result=stmt.query_map(params![state.server_id,channel,after,i64::try_from(maximum).map_err(mapped)?],|r|r.get(0))?.collect::<Result<Vec<_>,_>>()?;Ok(result)
 }
 fn page(conn:&Connection,state:&AppState,channel:&str,pid:&str,query:&PageQuery)->Result<Value,E2eError>{
     if query.purpose!=PURPOSE||query.after_kind.is_some()!=query.after_id.is_some(){return Err(bad("explicit bounded migration cursor is required"));}
@@ -445,8 +445,9 @@ fn generation(conn:&Connection,state:&AppState,channel:&str)->Result<i64,E2eErro
 struct Inventory{digest:String,remaining:i64,capsules:i64,pending:bool,cleanup:i64}
 fn inventory(tx:&Transaction<'_>,state:&AppState,channel:&str)->Result<Inventory,E2eError>{
     let current=generation(tx,state,channel)?;
-    let prior:Option<(i64,usize,i64,bool)>=tx.query_row("SELECT generation,phase,row_cursor,complete FROM pq_content_census WHERE server_id=?1 AND channel_id=?2",
+    let prior:Option<(i64,i64,i64,bool)>=tx.query_row("SELECT generation,phase,row_cursor,complete FROM pq_content_census WHERE server_id=?1 AND channel_id=?2",
         params![state.server_id,channel],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    let prior=match prior{Some((g,p,a,c))=>Some((g,usize::try_from(p).map_err(mapped)?,a,c)),None=>None};
     let (mut phase,mut after,mut complete)=match prior{
         Some((same,phase,after,complete))if same==current=>(phase,after,complete),
         _=>{
@@ -477,13 +478,13 @@ fn inventory(tx:&Transaction<'_>,state:&AppState,channel:&str)->Result<Inventory
                 (sha(bytes.as_bytes()),0,vec![(String::new(),sha(bytes.as_bytes()))])
             };
             tx.execute("INSERT OR REPLACE INTO pq_content_census_rows(server_id,channel_id,object_kind,object_row,source_sha256,remaining,capsule_count,capsules_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![state.server_id,channel,kind,id,source,remaining,capsules.len(),serde_json::to_string(&capsules).map_err(mapped)?])?;
+                params![state.server_id,channel,kind,id,source,remaining,i64::try_from(capsules.len()).map_err(mapped)?,serde_json::to_string(&capsules).map_err(mapped)?])?;
             after=id;work+=1;if work>=64||read_bytes>=MAX_REQUEST_BYTES{break;}
         }
     }
     if phase==CENSUS_KINDS.len(){complete=true;}
     tx.execute("UPDATE pq_content_census SET phase=?3,row_cursor=?4,complete=?5 WHERE server_id=?1 AND channel_id=?2",
-        params![state.server_id,channel,phase,after,complete])?;
+        params![state.server_id,channel,i64::try_from(phase).map_err(mapped)?,after,complete])?;
     let (remaining,capsules):(i64,i64)=tx.query_row("SELECT COALESCE(SUM(remaining),0),COALESCE(SUM(capsule_count),0) FROM pq_content_census_rows WHERE server_id=?1 AND channel_id=?2",
         params![state.server_id,channel],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let cleanup:i64=tx.query_row("SELECT COUNT(*) FROM pq_migration_cleanup WHERE server_id=?1 AND channel_id=?2",params![state.server_id,channel],|r|r.get(0))?;
@@ -526,7 +527,7 @@ fn retire_capsules(tx:&Transaction<'_>,state:&AppState,channel:&str)->Result<Vec
     for(kind,id,source,raw)in rows{
         let capsules:Vec<(String,String)>=serde_json::from_str(&raw).map_err(mapped)?;
         if capsules.len()>4096{return Err(denied("retained capsule inventory exceeds its bound"));}
-        let context=if KINDS.contains(&kind){
+        let context=if KINDS.contains(&kind.as_str()){
             let mut container=load(tx,state,channel,&kind,id)?;
             if sha(&canonical(&container.body))!=source{return Err(denied("retained capsule source changed"));}
             for(pointer,digest)in &capsules{

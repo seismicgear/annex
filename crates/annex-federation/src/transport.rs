@@ -1172,6 +1172,20 @@ impl FederationTransport {
         Ok(())
     }
 
+    /// Like request, but enforces gate on every poll so no lease crosses Pending.
+    pub async fn request_guarded(
+        &self,
+        remote_slug: &str,
+        remote_key: &str,
+        endpoint: &str,
+        body: &str,
+        gate: crate::host_authority::EffectGate,
+    ) -> Result<String, TransportError> {
+        gate.run(self.request(remote_slug, remote_key, endpoint, body))
+            .await
+            .map_err(TransportError::Protocol)?
+    }
+
     /// Returns only after the peer's authenticated handler has completed. This
     /// is the only operation the durable outbox may treat as delivered.
     pub async fn request(
