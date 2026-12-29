@@ -41,6 +41,6 @@ impl<'a> Frame<'a>{
         bytes.extend_from_slice(&[1,self.kind]);bytes.extend_from_slice(&(self.sender.len()as u16).to_be_bytes());
         bytes.extend_from_slice(&self.generation.to_be_bytes());bytes.extend_from_slice(&self.timestamp_us.to_be_bytes());bytes.extend_from_slice(&self.duration_us.to_be_bytes());
         bytes.extend_from_slice(&[u8::from(self.key_frame),0,0,0]);bytes.extend_from_slice(self.sender.as_bytes());bytes.extend_from_slice(self.encoded);
-        Self::parse(&bytes)?;Ok(bytes)
+        Frame::parse(&bytes)?;Ok(bytes)
     }
 }
