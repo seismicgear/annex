@@ -235,7 +235,7 @@ mod windows_custody {
             let mut ace: *mut c_void = ptr::null_mut();
             if unsafe { GetAce(acl, index, &mut ace) } == 0 || ace.is_null() { return Err(CustodyError::Custody); }
             let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-            if header.AceFlags & INHERIT_ONLY_ACE != 0 { continue; }
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 { continue; }
             match header.AceType {
                 1 => continue, // ACCESS_DENIED_ACE_TYPE cannot grant a capability.
                 0 => {},       // ACCESS_ALLOWED_ACE_TYPE.

@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-import {prepareAnnexSource,workspaceVersion,dependencyLocks,sha256} from './managed-array-source.mjs';
+import {prepareAnnexSource,workspaceVersion,dependencyLocks,sha256,allocatedIdentity} from './managed-array-source.mjs';
 
 export const product='annex';
 export async function baseVersion({productDir,sourceRevision}){
@@ -13,6 +13,7 @@ export async function baseVersion({productDir,sourceRevision}){
 }
 const moduleAt=(root,name)=>import(pathToFileURL(path.join(root,name)).href);
 const ordinary=async file=>{const s=await fs.lstat(file);if(!s.isFile()||s.isSymbolicLink())throw Error('A release input must be an ordinary file.');return s;};
+const inside=(parent,child)=>{const rel=path.relative(parent,child);return rel===''||(!rel.startsWith('..')&&!path.isAbsolute(rel));};
 
 // Match the pinned tool and blocking locked command in the existing Linux CI
 // gate. Windows uses its installed native executable, never the Linux binary.
@@ -44,9 +45,24 @@ export async function verifySourceGates({productDir,sourceRevision,run,env,execu
   await run('bash',['scripts/verify-production-rejects-dev-fixtures.sh'],options);
   const tests=['managed-array-release','desktop-assets','desktop-download','pinned-git-source','desktop-release','windows-runtime','release-write-eligibility','release-draft-upload'];
   await run(process.execPath,['--test',...tests.map(name=>'scripts/tests/'+name+'.test.mjs')],options);
-  await run('npm',['--prefix','client','test'],options);
-  await run('cargo',['test','--locked','--workspace','--exclude','annex-desktop'],options);
-  await run('cargo',['test','--locked','--manifest-path','scripts/array-update-regressions/Cargo.toml'],options);
+  await run('npm',['--prefix','client','test'],{cwd:productDir,env:{...env,VITEST_MAX_WORKERS:env?.VITEST_MAX_WORKERS||'4'}});
+  const admittedRoot=env?.ANNEX_ADMITTED_SOURCE_ROOT?path.resolve(env.ANNEX_ADMITTED_SOURCE_ROOT):null;
+  const cargoRoot=admittedRoot||productDir;
+  let tempTarget=null;
+  let targetDir=env?.CARGO_TARGET_DIR?path.resolve(env.CARGO_TARGET_DIR):null;
+  if(!targetDir||inside(cargoRoot,targetDir)){
+    tempTarget=await fs.mkdtemp(path.join(os.tmpdir(),'annex-verify-target-'));
+    targetDir=tempTarget;
+  }
+  const cargoOptions={cwd:cargoRoot,env:{...env,CARGO_TARGET_DIR:targetDir}};
+  try{
+    // Serialize build_gate-protected native crates so parallel build scripts do not starve under load.
+    await run('cargo',['build','--locked','--lib','-j','1','-p','rtc-dtls','-p','rtc','-p','webrtc@0.20.0-beta.2'],cargoOptions);
+    await run('cargo',['test','--locked','--workspace','--exclude','annex-desktop'],cargoOptions);
+    await run('cargo',['test','--locked','--manifest-path','scripts/array-update-regressions/Cargo.toml'],cargoOptions);
+  }finally{
+    if(tempTarget)await fs.rm(tempTarget,{recursive:true,force:true});
+  }
   if(execute('git',['rev-parse','HEAD'],options).toString().trim()!==sourceRevision)throw Error('Annex source changed during verification.');
 }
 
@@ -58,6 +74,24 @@ export async function verifyProduct({productDir,sourceRevision,arrayDir,run,env}
 
 export function managedTauriConfiguration({version}){
   return {version,bundle:{targets:['nsis'],createUpdaterArtifacts:false,windows:{signCommand:null,certificateThumbprint:null}},plugins:{updater:null}};
+}
+
+async function admittedSourceReceipt({productDir,admittedRoot,identity}){
+  const lockHashes={};
+  for(const name of dependencyLocks){
+    const admittedHash=sha256(await fs.readFile(path.join(admittedRoot,name)));
+    const productHash=sha256(await fs.readFile(path.join(productDir,name)));
+    if(admittedHash!==productHash)throw Error('Admitted dependency lock does not match verified source: '+name+'.');
+    lockHashes[name]=admittedHash;
+  }
+  return {
+    ...identity,
+    versionOverride:null,
+    sourceFiles:{...lockHashes},
+    packagedFiles:{...lockHashes},
+    sourceDependencyLocks:{...lockHashes},
+    packagedDependencyLocks:{...lockHashes},
+  };
 }
 
 export async function buildProduct({productDir,sourceRevision,version,buildId,builtAt,out,policyFile,arrayDir,run,env}){
@@ -73,31 +107,66 @@ export async function buildProduct({productDir,sourceRevision,version,buildId,bu
   await fs.mkdir(out,{recursive:true});if((await fs.readdir(out)).length)throw Error('Choose a new empty managed Annex artifact directory.');
   const work=await fs.mkdtemp(path.join(os.tmpdir(),'annex-array-release-'));
   try{
-    const {source,receipt}=await prepareAnnexSource({productDir,sourceRevision,version,buildId,builtAt,destination:path.join(work,'source'),run,env:clean});
-    // Reuse only dependencies installed by npm ci against the recorded source
-    // locks. The version transformation does not change a dependency entry.
-    for(const prefix of ['client','zk','tools/tauri-cli']){
-      const lock=prefix+'/package-lock.json';
-      if(sha256(await fs.readFile(path.join(productDir,lock)))!==receipt.sourceDependencyLocks[lock])throw Error('Verified dependency lock changed before packaging.');
-      await fs.symlink(path.join(productDir,prefix,'node_modules'),path.join(source,prefix,'node_modules'),'junction');
+    const admittedRoot=clean.ANNEX_ADMITTED_SOURCE_ROOT?path.resolve(clean.ANNEX_ADMITTED_SOURCE_ROOT):null;
+    const useAdmitted=Boolean(admittedRoot&&workspaceVersion(await fs.readFile(path.join(admittedRoot,'Cargo.toml'),'utf8'))===version);
+    const identity=allocatedIdentity({sourceRevision,version,buildId,builtAt});
+    let source,receipt;
+    if(useAdmitted){
+      source=admittedRoot;
+      receipt=await admittedSourceReceipt({productDir,admittedRoot,identity});
+    }else{
+      ({source,receipt}=await prepareAnnexSource({productDir,sourceRevision,version,buildId,builtAt,destination:path.join(work,'source'),run,env:clean}));
+      // Reuse only dependencies installed by npm ci against the recorded source
+      // locks. The version transformation does not change a dependency entry.
+      for(const prefix of ['client','zk','tools/tauri-cli']){
+        const lock=prefix+'/package-lock.json';
+        if(sha256(await fs.readFile(path.join(productDir,lock)))!==receipt.sourceDependencyLocks[lock])throw Error('Verified dependency lock changed before packaging.');
+        await fs.symlink(path.join(productDir,prefix,'node_modules'),path.join(source,prefix,'node_modules'),'junction');
+      }
     }
+    const targetDir=clean.CARGO_TARGET_DIR&&!inside(source,path.resolve(clean.CARGO_TARGET_DIR))
+      ?path.resolve(clean.CARGO_TARGET_DIR):path.join(work,'target');
     const buildEnv={...clean,ANNEX_BUILD_PROFILE:'production',CMAKE_ARGS:'-DCMAKE_POLICY_VERSION_MINIMUM=3.5',
-      CARGO_TARGET_DIR:path.join(work,'target'),ANNEX_RELEASE_BUILD_ID:buildId,ANNEX_RELEASE_SOURCE_REVISION:sourceRevision};
+      CARGO_TARGET_DIR:targetDir,ANNEX_RELEASE_BUILD_ID:buildId,ANNEX_RELEASE_SOURCE_REVISION:sourceRevision};
     const options={cwd:source,env:buildEnv};
-    await run(process.execPath,['scripts/verify-artifacts.js','--all'],{cwd:path.join(source,'zk'),env:buildEnv});
-    await run(process.execPath,['scripts/verify-ceremony.js'],{cwd:path.join(source,'zk'),env:buildEnv});
-    await run('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','scripts/prepare-desktop-assets.ps1','-WorkDir',path.join(work,'native-assets')],options);
-    await run(process.execPath,['scripts/prepare-desktop-assets.mjs','--verify','--target','x86_64-pc-windows-msvc'],options);
+    await run(process.execPath,['scripts/verify-artifacts.js','--all'],{cwd:path.join(useAdmitted?productDir:source,'zk'),env:buildEnv});
+    await run(process.execPath,['scripts/verify-ceremony.js'],{cwd:path.join(useAdmitted?productDir:source,'zk'),env:buildEnv});
+    const assetsDir=useAdmitted?path.join(work,'desktop-assets'):null;
+    const prepArgs=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','scripts/prepare-desktop-assets.ps1','-WorkDir',path.join(work,'native-assets')];
+    const verifyAssetArgs=['scripts/prepare-desktop-assets.mjs','--verify','--target','x86_64-pc-windows-msvc'];
+    if(assetsDir){
+      await fs.mkdir(assetsDir,{recursive:true});
+      prepArgs.push('-AssetsDir',assetsDir);
+      verifyAssetArgs.push('--assets-dir',assetsDir);
+    }
+    await run('powershell.exe',prepArgs,options);
+    await run(process.execPath,verifyAssetArgs,options);
     await run('cargo',['metadata','--locked','--no-deps','--format-version','1'],options);
-    const desktop=path.join(source,'crates/annex-desktop'),tauri=path.join(source,'tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js');
+    await run('cargo',['build','--locked','--release','--lib','--target','x86_64-pc-windows-msvc','-j','1','-p','rtc-dtls','-p','rtc','-p','webrtc@0.20.0-beta.2'],options);
+    const desktop=path.join(source,'crates/annex-desktop');
+    const tauri=path.join(useAdmitted?productDir:source,'tools/tauri-cli/node_modules/@tauri-apps/cli/tauri.js');
     const sourceConfig=JSON.parse(await fs.readFile(path.join(desktop,'tauri.conf.json'),'utf8'));
     if(sourceConfig.build?.beforeBundleCommand)throw Error('A new beforeBundleCommand needs explicit credential-free staging before managed packaging.');
+    const tauriConfig=managedTauriConfiguration({version});
+    if(useAdmitted){
+      const clientDist=path.join(work,'client-dist');
+      await run('npm',['--prefix',path.join(productDir,'client'),'run','build','--','--outDir',clientDist],{cwd:productDir,env:buildEnv});
+      const winResources=JSON.parse(await fs.readFile(path.join(desktop,'tauri.windows.conf.json'),'utf8')).bundle.resources;
+      const resources={};
+      for(const [item,destination] of Object.entries(winResources)){
+        const asset=item.startsWith('../../assets/');
+        const from=asset?path.join(assetsDir,item.slice('../../assets/'.length)):path.resolve(desktop,item);
+        resources[from+(item.endsWith('/')?path.sep:'')]=destination;
+      }
+      tauriConfig.build={frontendDist:clientDist,beforeBuildCommand:null};
+      tauriConfig.bundle={...tauriConfig.bundle,resources};
+    }
     const configurationFile=path.join(work,'managed-tauri.json');
-    await fs.writeFile(configurationFile,JSON.stringify(managedTauriConfiguration({version})),{flag:'wx'});
+    await fs.writeFile(configurationFile,JSON.stringify(tauriConfig),{flag:'wx'});
     const common=['--target','x86_64-pc-windows-msvc','--config',configurationFile];
     await run(process.execPath,[tauri,'build','--no-bundle',...common,'--','--locked'],{cwd:desktop,env:buildEnv});
     await run(process.execPath,[tauri,'bundle',...common,'--bundles','nsis'],{cwd:desktop,env:buildEnv});
-    const release=path.join(work,'target/x86_64-pc-windows-msvc/release');
+    const release=path.join(targetDir,'x86_64-pc-windows-msvc/release');
     await run(process.execPath,['scripts/windows-runtime.mjs','--directory',release],options);
     await run('powershell.exe',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','scripts/verify-webview2-bundle.ps1','-BuildDir',release],options);
     const installers=(await fs.readdir(path.join(release,'bundle/nsis'))).filter(name=>name.endsWith('.exe'));
