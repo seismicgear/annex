@@ -70,6 +70,8 @@ use std::sync::{
 use thiserror::Error;
 use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
 use tokio::time::{timeout, Duration};
+// The 0.11 ICE/data-channel carrier is renamed in Cargo.toml; alias it as direct_peer.rs does.
+use untrusted_webrtc_carrier as webrtc;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
