@@ -50,7 +50,7 @@ async fn request_inner(state:Arc<AppState>,peer_id:i64,endpoint:&str,body:&str,e
     if endpoint=="/api/federation/rtx"{
         if body.len()>application::plain_request_limit(endpoint){return Err("RTX request exceeds its bound".into());}
         let envelope:annex_federation::FederatedRtxEnvelope=serde_json::from_str(body).map_err(|e|e.to_string())?;
-        crate::rtx_authority::refresh_for_delivery(state.clone(),&envelope.bundle).await.map_err(|e|e.to_string())?;
+        Box::pin(crate::rtx_authority::refresh_for_delivery(state.clone(),&envelope.bundle)).await.map_err(|e|e.to_string())?;
         let author=crate::rtx_authority::author_effect_gate(state.clone(),&envelope.bundle).map_err(|e|e.to_string())?;
         extra=Some(match extra{Some(existing)=>existing.and(author),None=>author});
     }

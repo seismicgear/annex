@@ -165,7 +165,7 @@ pub fn stage(tx:&Transaction<'_>,state:&AppState,channel:&str,pid:&str,id:&str,q
         held.check().map_err(mapped)?;
     }
     tx.execute("UPDATE pq_attachment_migration_stages SET received_bytes=?3 WHERE server_id=?1 AND stage_id=?2 AND received_bytes<=?3",
-        params![state.server_id,stage_id,current.received])?;
+        params![state.server_id,stage_id,i64::try_from(current.received).map_err(mapped)?])?;
     Ok(stage_response(state,id,stage_id,&current,false,complete,&original))
 }
 pub fn commit(tx:&Transaction<'_>,state:&AppState,channel:&str,pid:&str,item:&Item)->Result<Value,E2eError>{

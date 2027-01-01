@@ -52,7 +52,6 @@ use annex_observe::EventPayload;
 use annex_rtx::{check_redacted_topics, enforce_transfer_scope, validate_bundle_structure};
 use annex_types::NodeType;
 use annex_vrp::{VrpTransferScope, VrpValidationReport};
-#[cfg(test)]
 use ed25519_dalek::{Signature, Verifier, VerifyingKey as EdVerifyingKey};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
