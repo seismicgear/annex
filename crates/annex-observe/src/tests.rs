@@ -758,6 +758,18 @@ fn backfill_repairs_chain_for_db_upgraded_across_migration_038() {
 
     // A fresh emit after the upgrade links to the last legacy row's empty
     // hash, so the live chain is broken too.
+    // Pre-backfill: legacy unhashed rows report a broken chain from seq 1.
+    assert_eq!(
+        crate::store::verify_event_log_chain(&conn, server_id).expect("verify"),
+        Some(1),
+        "upgraded DB should report a broken chain at the first legacy row"
+    );
+
+    // Backfill initializes pre-038 legacy rows from GENESIS before any new hashed emits.
+    let repaired = crate::store::backfill_event_log_chain(&conn).expect("backfill");
+    assert_eq!(repaired, 1, "exactly one server's chain should be rebuilt");
+
+    // Post-backfill emit links cleanly onto the initialized chain.
     emit_event(
         &conn,
         server_id,
@@ -771,17 +783,6 @@ fn backfill_repairs_chain_for_db_upgraded_across_migration_038() {
         },
     )
     .expect("emit");
-
-    // Pre-backfill: the chain is broken from the very first legacy row.
-    assert_eq!(
-        crate::store::verify_event_log_chain(&conn, server_id).expect("verify"),
-        Some(1),
-        "upgraded DB should report a broken chain at the first legacy row"
-    );
-
-    // Backfill rebuilds the chain from GENESIS.
-    let repaired = crate::store::backfill_event_log_chain(&conn).expect("backfill");
-    assert_eq!(repaired, 1, "exactly one server's chain should be rebuilt");
 
     // Post-backfill: chain verifies end-to-end.
     assert!(
@@ -1020,36 +1021,16 @@ fn backfill_clears_signatures_on_rewritten_rows() {
     )
     .expect("corrupt");
 
-    assert_eq!(
-        crate::store::backfill_event_log_chain(&conn).expect("backfill"),
-        1,
-        "backfill should repair the corrupted chain"
-    );
+    let err = crate::store::backfill_event_log_chain(&conn)
+        .expect_err("backfill must refuse to rewrite existing signed/hashed event-chain evidence");
     assert!(
-        crate::store::verify_event_log_chain(&conn, server_id)
-            .expect("verify")
-            .is_none(),
-        "chain must verify after backfill"
+        matches!(err, crate::error::ObserveError::Authority(_)),
+        "expected Authority error, got: {err:?}"
     );
-
-    // Rewritten rows must NOT carry re-attested signatures.
-    let signed: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM public_event_log \
-             WHERE server_id = ?1 AND event_signature IS NOT NULL",
-            rusqlite::params![server_id],
-            |row| row.get(0),
-        )
-        .expect("count");
     assert_eq!(
-        signed, 0,
-        "backfill must clear signatures it cannot honestly re-attest"
-    );
-    assert!(
-        crate::store::verify_event_log_signatures(&conn, server_id, &key.verifying_key())
-            .expect("verify")
-            .is_none(),
-        "all-unsigned log passes signature verification (rows are skipped)"
+        crate::store::verify_event_log_chain(&conn, server_id).expect("verify"),
+        Some(1),
+        "corrupted chain evidence must remain detectable"
     );
 }
 

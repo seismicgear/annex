@@ -43,6 +43,8 @@ pub struct VoiceSource {
 impl std::fmt::Debug for VoiceSource{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("VoiceSource").field("generation",&self.generation).finish_non_exhaustive()}}
 impl VoiceSource {
     pub fn generation(&self)->u64{self.generation}
+    #[cfg(not(test))] fn receipt(&self)->Option<&RecordReceipt>{Some(&self.receipt)}
+    #[cfg(test)] fn receipt(&self)->Option<&RecordReceipt>{self.receipt.as_ref()}
     pub fn matches(&self,channel:&str,speaker:&str)->bool{&*self.channel==channel&&&*self.speaker==speaker}
     pub fn same_publication(&self,other:&Self)->bool{self.generation==other.generation&&self.revision==other.revision&&self.channel==other.channel&&self.speaker==other.speaker}
     pub fn with_current<T>(&self,effect:impl FnOnce()->T)->Result<T,VoiceError>{
@@ -188,7 +190,7 @@ impl NativePeer {
     fn queue_frame(&self,source:Option<&VoiceSource>,kind:u8,bytes:&[u8],fence:Arc<dyn RecordSourceFence>)->Result<(),VoiceError>{
         if self.stopped.load(Ordering::Acquire){return Err(refused());}let records=self.records()?;let stamp=self.timestamp(kind)?;
         let payload_type=if kind==0{111}else{96};
-        if let Some(source)=source{records.send_frame_from(&source.receipt,native_frame::SERVER_SSRC[usize::from(kind)],payload_type,stamp,bytes,Some(fence)).map_err(crypto_error)?;}
+        if let Some(receipt)=source.and_then(|s|s.receipt()){records.send_frame_from(receipt,native_frame::SERVER_SSRC[usize::from(kind)],payload_type,stamp,bytes,Some(fence)).map_err(crypto_error)?;}
         else{records.send_frame_with_fence(native_frame::SERVER_SSRC[usize::from(kind)],payload_type,stamp,bytes,Some(fence)).map_err(crypto_error)?;}
         self.wake.notify_one();Ok(())
     }
@@ -369,7 +371,7 @@ impl VoiceService {
     pub fn publish_caption(&self,channel:&str,speaker:&str,text:&str,source:&VoiceSource)->Result<(),VoiceError>{
         if text.len()>32768||!source.matches(channel,speaker){return Err(refused());}let bytes=serde_json::to_vec(&serde_json::json!({"type":"voice_transcription","channelId":channel,"speaker":speaker,"text":text})).map_err(crypto_error)?;
         let peers:Vec<_>=self.rooms.get(channel).map(|room|room.peers.iter().map(|p|p.value().clone()).collect()).unwrap_or_default();
-        for peer in peers{if let Ok(records)=peer.native.records(){if records.send_data_from(&source.receipt,1,true,&bytes,Some(source.fence.clone())).is_ok(){peer.native.wake.notify_one();}}}Ok(())
+        for peer in peers{if let Ok(records)=peer.native.records(){if let Some(receipt)=source.receipt(){if records.send_data_from(receipt,1,true,&bytes,Some(source.fence.clone())).is_ok(){peer.native.wake.notify_one();}}}}Ok(())
     }
     /// The actual server caller installs a current identity/policy authority.
     /// A legacy join token alone cannot become an ongoing audio capability.

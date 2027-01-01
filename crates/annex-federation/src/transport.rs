@@ -1360,6 +1360,7 @@ mod tests {
     // transfer, just as they are in the deployed server.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_data_channel_waits_for_commit_chunks_large_payload_and_enforces_revocation() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let admitted = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let gate = admitted.clone();
         let authorize: PeerAuthorizer = Arc::new(move |_| {
@@ -1477,6 +1478,7 @@ mod tests {
 
     #[tokio::test]
     async fn actual_data_channel_preserves_signed_terminal_and_transient_refusal_status() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let a = transport(
             41,
             Arc::new(|_, _, body| Box::pin(async move { Ok(body) })),
