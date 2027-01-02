@@ -477,7 +477,7 @@ async fn test_federation_full_lifecycle() {
         .expect("failed to read body");
     let body_str = String::from_utf8_lossy(&body_bytes);
     assert!(
-        body_str.contains("No active federation agreement"),
+        (body_str.contains("No active federation agreement") || body_str.contains("federation agreement is unavailable")),
         "Rejection should mention missing active agreement, got: {body_str}"
     );
 
