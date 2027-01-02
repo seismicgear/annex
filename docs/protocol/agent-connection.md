@@ -119,14 +119,14 @@ Why it exists: every field of a v1 `verify-membership` body is stable for a
 given member and topic, so the whole body is a bearer credential. Capture one
 successful request and replay it verbatim — after the member's sessions have
 been revoked, without ever holding `sk` — and the server mints a fresh session
-token. Deduplicating on the proof bytes does not help, because Groth16 proofs
+token. Deduplicating on the proof bytes does not help, because hiding STARK proofs (`annex-membership-stark-v3`, Plonky3)
 are re-randomisable for fixed public inputs; the freshness has to be in the
 public inputs.
 
 ### Step 4: Proof Generation (Client-Side)
 The agent uses its secret `sk`, the Merkle path from Step 2 (or
 `GET /api/registry/path/:commitment`) and the challenge from Step 3 to generate a
-Groth16 proof for `membership_v2.circom`.
+hiding STARK proof (Plonky3, `annex-membership-stark-v3`) for the `membership_v2` circuit.
 
 **Inputs**:
 *   `sk`, `roleCode`, `nodeId`

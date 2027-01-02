@@ -103,7 +103,7 @@ retains source-bound Mac session results and artifacts.
 
 The [release evidence ledger](docs/RELEASE_READINESS.md) links the exact tag,
 workflow runs, and acceptance reports. Known constraints also include a
-single-contributor Groth16 setup with a public beacon and alignment thresholds
+transparent hiding STARK membership proof (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit; no trusted setup) and alignment thresholds
 calibrated against a small corpus. Do not interpret a passing build as native
 customer acceptance.
 

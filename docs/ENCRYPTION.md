@@ -29,7 +29,7 @@ paths, and `tests/api_at_rest.rs` under the server crate.
 The shipped v2 client implements:
 
 - **Certified devices.** Device certificates bind an encryption key to a
-  pseudonym and identity proof, with challenge-bound Groth16 ownership and
+  pseudonym and identity proof, with challenge-bound hiding STARK membership (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit) and ownership and
   Ed25519 proof of key possession. The client verifies against its pinned
   verifier, not an arbitrary key returned by the server.
 - **Signed membership state.** Manifests bind members, certified devices,
@@ -84,7 +84,7 @@ box representation in the Rust and TypeScript implementations.
 6. **Live media.** WebRTC encrypts transport, but the SFU and configured speech
    pipeline remain within the media trust boundary. Channel E2EE for text/files
    is not an end-to-end encryption claim for voice, camera, or screen sharing.
-7. **Cryptographic qualification.** The production Groth16 artifacts use a
+7. **Cryptographic qualification.** The production membership proof uses a transparent, post-quantum hiding STARK (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit; no trusted setup). Auxiliary/legacy artifacts previously used a
    single-contributor setup with a public beacon. There is extensive automated
    negative-path testing, but no evidenced independent comprehensive audit or
    multi-party ceremony. Broad multi-device and federated topology acceptance

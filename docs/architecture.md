@@ -17,7 +17,7 @@ package; deploy a web build separately if you need browser access.
 
 | Area | Implementation | Qualification boundary |
 | --- | --- | --- |
-| Identity | Local secrets, Poseidon commitments, Groth16 membership, challenge-bound sessions, device linking/recovery | Single-contributor setup plus beacon; not a multi-party ceremony or independent audit |
+| Identity | Local secrets, Poseidon2 commitments, hiding STARK membership (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit), challenge-bound sessions, device linking/recovery | Transparent STARK (no trusted setup); awaiting independent external audit |
 | Messaging | Channels, history, edits/replies, permissions, attachments, WebSocket events | Broad internet/load/soak acceptance remains incomplete |
 | Privacy | ChaCha20-Poly1305 at-rest message bodies; opt-in client E2EE with certified devices, manifests, epochs, private attachments | See [encryption](ENCRYPTION.md); no blanket metadata, endpoint, or media secrecy claim |
 | Live media | Native WebRTC SFU, voice rooms, camera, screen share | Network/ICE/TURN and OS permissions matter; platform/provider matrix remains partial |

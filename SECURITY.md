@@ -45,7 +45,7 @@ The following components are in scope for security reports:
 
 Annex includes several security-critical subsystems that carry higher risk than typical web application code:
 
-- **Groth16 ZK proofs** — soundness and zero-knowledge properties are foundational to the identity plane
+- **Hiding STARK ZK proofs (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit)** — transparent post-quantum soundness and zero-knowledge properties are foundational to the identity plane
 - **VRP trust negotiation** — alignment classification gates channel access and knowledge transfer
 - **Federation signatures** — Ed25519 signed envelopes are the trust boundary between servers
 - **Pseudonym derivation** — unlinkability across topics depends on correct nullifier scoping

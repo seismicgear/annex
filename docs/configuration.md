@@ -27,8 +27,8 @@ The deploy scripts generate a `config.toml` in your data directory. You can also
 | `ANNEX_LOG_LEVEL` | `info` | Log level or tracing directive |
 | `ANNEX_LOG_JSON` | `false` | Structured JSON output |
 | `ANNEX_SIGNING_KEY` | *(`{data_dir}/signing.key`, generated and persisted mode 0600 on first boot)* | Ed25519 secret key (hex). Not ephemeral: an ephemeral key rotates on restart and invalidates every session token, voice-join token and federation signature the server ever issued. **Back the file up with the database** — see [Deployment](deployment.md) |
-| `ANNEX_ZK_KEY_PATH` | `zk/keys/membership_vkey.json` | v1 Groth16 verification key (loaded only when `enabled_zk_versions` includes `"v1"`) |
-| `ANNEX_ZK_KEY_PATH_V2` | `zk/keys/membership_v2_vkey.json` | v2 Groth16 verification key — required under the default posture |
+| `ANNEX_ZK_KEY_PATH` | `zk/keys/membership_vkey.json` | legacy v1 verification key descriptor (loaded only when `enabled_zk_versions` includes `"v1"`) |
+| `ANNEX_ZK_KEY_PATH_V2` | `zk/keys/membership_v2_vkey.json` | v2 hiding STARK (`annex-membership-stark-v3`, Plonky3, `membership_v2` circuit) verification descriptor — required under the default posture |
 | `ANNEX_EMBEDDING_MODEL_DIR` | `assets/embedding` | Pinned VRP alignment model. A production profile refuses to start without it |
 | `ANNEX_CONFIG_PATH` | `config.toml` | Config file path |
 | `ANNEX_MERKLE_TREE_DEPTH` | `20` | Merkle tree depth (1-30) |

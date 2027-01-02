@@ -98,7 +98,7 @@ match wins ([`src/app/StartupGate.tsx`](src/app/StartupGate.tsx)):
    then registering → proving → verifying, with a distinct error gate.
 
 Only after step 5 resolves does the chat UI render. Step 5 is where the real
-Groth16 proof happens, which is why it is a gate and not a spinner.
+hiding STARK membership proof (Plonky3, `annex-membership-stark-v3`, `membership_v2` circuit) happens, which is why it is a gate and not a spinner.
 
 Two hooks carry it. `useAppBootstrap` runs the cold start — load identities,
 load the saved server list, and the Tauri fresh-install cleanup — which is what
@@ -117,12 +117,12 @@ Cross-cutting state (`serverReady`, password, pending invite codes) is owned by
 | `src/stores/` | Zustand stores: identity, channels, servers, voice, usernames. |
 | `src/api/` | Typed wrappers per API area; `src/lib/api.ts` re-exports them. |
 | `src/lib/` | Crypto, IndexedDB, ZK proving, personas, invites. |
-| `src/workers/` | The Groth16 proof worker, kept off the main thread. |
+| `src/workers/` | The hiding STARK (`annex-membership-stark-v3`, Plonky3) proof worker, kept off the main thread. |
 | `e2e/audit/` | The UI audit harness: surface manifest, capture runner, checks. |
 
 ## Things that will surprise you
 
-- **Reaching the main UI costs a real Groth16 proof** — 30–60s in the browser on
+- **Reaching the main UI costs a real hiding STARK proof (`annex-membership-stark-v3`, Plonky3, `membership_v2` circuit)** — 30–60s in the browser on
   a first run, with no client-side bypass. `ANNEX_ENFORCE_ZK_PROOFS=false`
   relaxes only the *server*. Identity, keys and the proof are cached in
   IndexedDB, which is how the audit skips it.
