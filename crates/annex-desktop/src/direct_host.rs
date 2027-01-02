@@ -195,7 +195,7 @@ impl Registration<'_> {
                             answers.spawn(async move {
                                 let result = async {
                                     let (peer, answer) = direct_peer::answer(offer, handler,gate).await?;
-                                    let mut packets = cipher.seal(&answer)?;
+                                    let packets = cipher.seal(&answer)?;
                                     if packets.is_empty()||packets.len()>2 { return Err("Direct answer exceeds its limit".to_string()); }
                                     Ok((peer, packets))
                                 }.await;

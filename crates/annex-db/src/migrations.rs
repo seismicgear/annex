@@ -2,7 +2,7 @@
 //!
 //! Migrations are SQL files embedded at compile time. They run sequentially
 //! on startup, tracked by the `_annex_migrations` table. Each migration
-//! runs exactly once — if it has already been applied, it is skipped.
+//! runs exactly once â€” if it has already been applied, it is skipped.
 
 use rusqlite::Connection;
 use thiserror::Error;
@@ -331,7 +331,7 @@ pub enum MigrationError {
 
     /// An already-applied migration's recorded SHA-256 does not match
     /// the embedded SQL. Indicates that somebody edited a committed
-    /// migration after it was applied — explicitly forbidden by
+    /// migration after it was applied â€” explicitly forbidden by
     /// invariant I-DB-1.
     #[error(
         "migration '{name}' has been edited after being applied (db sha256={db_sha256}, embedded sha256={embedded_sha256})"
@@ -347,8 +347,21 @@ pub enum MigrationError {
 /// integrity check.
 fn migration_sha256(sql: &str) -> String {
     use sha2::{Digest, Sha256};
+    let canonical = sql.replace("\r\n", "\n");
     let mut hasher = Sha256::new();
-    hasher.update(sql.as_bytes());
+    hasher.update(canonical.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Legacy SHA-256 computed over CRLF-encoded SQL by earlier Windows checkouts
+/// before line-ending canonicalization. Accepted only when it matches the exact
+/// CRLF representation of the unmodified embedded SQL, and immediately upgraded
+/// to the canonical LF checksum.
+fn migration_sha256_crlf(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let crlf = sql.replace("\r\n", "\n").replace('\n', "\r\n");
+    let mut hasher = Sha256::new();
+    hasher.update(crlf.as_bytes());
     format!("{:x}", hasher.finalize())
 }
 
@@ -421,7 +434,7 @@ fn run_migrations_from_list(
         source: e,
     })?;
 
-    // 2. Integrity check on already-applied migrations — only runs
+    // 2. Integrity check on already-applied migrations â€” only runs
     //    after migration 039 has added the `sha256_hex` column.
     //    On a fresh DB the column does not exist yet; we skip the
     //    check (there are no applied rows to verify anyway) and the
@@ -443,7 +456,7 @@ fn run_migrations_from_list(
                 .map_err(MigrationError::StateQuery)?;
 
             match recorded {
-                None => {} // not yet applied — handled below
+                None => {} // not yet applied â€” handled below
                 Some(None) => {
                     // Backfill rows written before 039.
                     conn.execute(
@@ -457,13 +470,24 @@ fn run_migrations_from_list(
                     })?;
                 }
                 Some(Some(db_hex)) if db_hex != embedded_hex => {
-                    return Err(MigrationError::ChecksumMismatch {
-                        name: m.name.to_string(),
-                        db_sha256: db_hex,
-                        embedded_sha256: embedded_hex,
-                    });
+                    if db_hex == migration_sha256_crlf(m.sql) {
+                        conn.execute(
+                            "UPDATE _annex_migrations SET sha256_hex = ?1 WHERE name = ?2",
+                            rusqlite::params![&embedded_hex, m.name],
+                        )
+                        .map_err(|e| MigrationError::ExecutionFailed {
+                            name: m.name.to_string(),
+                            source: e,
+                        })?;
+                    } else {
+                        return Err(MigrationError::ChecksumMismatch {
+                            name: m.name.to_string(),
+                            db_sha256: db_hex,
+                            embedded_sha256: embedded_hex,
+                        });
+                    }
                 }
-                Some(Some(_)) => {} // match — good
+                Some(Some(_)) => {} // match â€” good
             }
         }
     }
@@ -492,7 +516,7 @@ fn run_migrations_from_list(
         // IMMEDIATE. Every write transaction in this codebase takes the
         // RESERVED lock at BEGIN: a DEFERRED one reads a WAL snapshot first
         // and then has to upgrade, and if another connection committed in
-        // between SQLite answers SQLITE_BUSY_SNAPSHOT immediately — the busy
+        // between SQLite answers SQLITE_BUSY_SNAPSHOT immediately â€” the busy
         // handler is never called, so `busy_timeout` cannot help. That is
         // what made message sends fail intermittently with "database is
         // locked"; see `ws_send_immediate_tx.rs`.
@@ -804,7 +828,7 @@ mod tests {
         assert!(exists, "server_policy_versions table should exist");
     }
 
-    // ── Migration integrity (introduced by migration 039) ──────────────
+    // â”€â”€ Migration integrity (introduced by migration 039) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     #[test]
     fn parse_ordinal_extracts_leading_number() {
@@ -837,7 +861,7 @@ mod tests {
     /// columns so the checksum check actually fires. In production
     /// this is migration 039; in unit tests we synthesise an
     /// earlier `000_integrity_columns` step so the columns exist
-    /// before any other migration is applied — keeping rows from
+    /// before any other migration is applied â€” keeping rows from
     /// landing with NULL `sha256_hex`, which the runner would
     /// otherwise backfill against the (possibly edited) embedded SQL
     /// on a later boot and mask the very mismatch we are testing for.
@@ -886,6 +910,42 @@ mod tests {
         assert_eq!(run_migrations_from_list(&conn, &migs).unwrap(), migs.len());
         // Re-running the same set is a no-op and must not error.
         assert_eq!(run_migrations_from_list(&conn, &migs).unwrap(), 0);
+    }
+
+    #[test]
+    fn crlf_applied_migration_upgrades_to_lf_checksum_without_weakening_edit_check() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql_lf = "CREATE TABLE t(\n    x INTEGER\n);\n";
+        let migs = migs_with_integrity(Migration {
+            name: "001_create_t",
+            sql: sql_lf,
+        });
+        assert_eq!(run_migrations_from_list(&conn, &migs).unwrap(), migs.len());
+        let crlf_hex = migration_sha256_crlf(sql_lf);
+        let lf_hex = migration_sha256(sql_lf);
+        assert_ne!(crlf_hex, lf_hex);
+        conn.execute(
+            "UPDATE _annex_migrations SET sha256_hex = ?1 WHERE name = '001_create_t'",
+            [&crlf_hex],
+        )
+        .unwrap();
+        assert_eq!(run_migrations_from_list(&conn, &migs).unwrap(), 0);
+        let upgraded: String = conn
+            .query_row(
+                "SELECT sha256_hex FROM _annex_migrations WHERE name = '001_create_t'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(upgraded, lf_hex);
+        let edited = migs_with_integrity(Migration {
+            name: "001_create_t",
+            sql: "CREATE TABLE t(\n    x INTEGER,\n    y TEXT\n);\n",
+        });
+        assert!(matches!(
+            run_migrations_from_list(&conn, &edited),
+            Err(MigrationError::ChecksumMismatch { .. })
+        ));
     }
 
     /// Everything up to, but not including, the named migration.

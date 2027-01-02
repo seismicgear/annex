@@ -11,7 +11,7 @@
   pointer-events: none;
 }
 
-/* ── Onboarding ─────────────────────────────────────────── */
+/* â”€â”€ Onboarding â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 .annex-onboarding {
   position: relative;
   isolation: isolate;
@@ -67,6 +67,9 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 6.75rem;
+  box-sizing: border-box;
 }
 
 .annex-onboarding__content > .app { flex: 1; background: transparent; }
@@ -88,7 +91,7 @@
 .annex-onboarding .identity-setup,
 .annex-onboarding .startup-mode-selector {
   position: relative;
-  padding: 2.25rem 2.25rem 2rem;
+  padding: 1.5rem 2rem 1.4rem;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: linear-gradient(180deg, rgba(16, 12, 14, 0.86), rgba(8, 6, 7, 0.9));
@@ -224,7 +227,7 @@
 /* Leave room for the rail and caption under tall setup forms. */
 .annex-onboarding .product-legal-footer { margin-bottom: 5.2rem; }
 
-/* ── Subtle treatment: session reconnect + empty states ───── */
+/* â”€â”€ Subtle treatment: session reconnect + empty states â”€â”€â”€â”€â”€ */
 .annex-ambient {
   position: relative;
   isolation: isolate;
@@ -272,7 +275,7 @@
   letter-spacing: 0.02em;
 }
 
-/* ── General polish ─────────────────────────────────────── */
+/* â”€â”€ General polish â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 :root {
   --annex-hairline: rgba(255, 255, 255, 0.07);
   --annex-accent-glow: rgba(230, 57, 70, 0.35);
