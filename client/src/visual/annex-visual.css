@@ -1,0 +1,303 @@
+/* Annex visual identity: matrix rain + monoliths, ported from monolithannex.com
+   and the KI Store membership monoliths. Layouts are unchanged; this file only
+   adds the backdrop layers and a higher-end finish to the existing surfaces. */
+
+.annex-matrix-rain {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* ── Onboarding ─────────────────────────────────────────── */
+.annex-onboarding {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: #0a0a0a;
+  overflow: hidden;
+}
+
+.annex-onboarding > .app {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  background: transparent;
+}
+
+.annex-onboarding .app-main.setup {
+  background: transparent;
+}
+
+.annex-onboarding__stage {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  top: 46%;
+  width: min(980px, 92vw);
+  height: min(620px, 74vh);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 900ms ease;
+  /* Fade the stone into the rain at its edges. */
+  -webkit-mask-image: radial-gradient(ellipse 62% 70% at 50% 50%, #000 55%, transparent 100%);
+  mask-image: radial-gradient(ellipse 62% 70% at 50% 50%, #000 55%, transparent 100%);
+}
+
+.annex-onboarding__stage.is-painted { opacity: 0.34; }
+.annex-onboarding--ceremony .annex-onboarding__stage.is-painted { opacity: 0.92; }
+.annex-onboarding--failed .annex-onboarding__stage.is-painted { opacity: 0.5; }
+
+.annex-onboarding__stage .annex-monolith-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.annex-onboarding__content {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.annex-onboarding__content > .app { flex: 1; background: transparent; }
+
+/* The ceremony layout: monolith field on the left, the existing setup panel on the right. */
+@media (min-width: 1080px) {
+  .annex-onboarding--ceremony .annex-onboarding__stage {
+    left: 30%;
+    top: 48%;
+    width: min(720px, 56vw);
+  }
+  .annex-onboarding--ceremony .annex-onboarding__content .app-main.setup {
+    justify-content: flex-end;
+    padding-right: clamp(3rem, 9vw, 9rem);
+  }
+}
+
+/* Glass panel finish for the existing setup cards. */
+.annex-onboarding .identity-setup,
+.annex-onboarding .startup-mode-selector {
+  position: relative;
+  padding: 2.25rem 2.25rem 2rem;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: linear-gradient(180deg, rgba(16, 12, 14, 0.86), rgba(8, 6, 7, 0.9));
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(230, 57, 70, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  backdrop-filter: blur(14px) saturate(1.1);
+}
+
+.annex-onboarding .identity-setup::before,
+.annex-onboarding .startup-mode-selector::before {
+  content: '';
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  top: -1px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 120, 120, 0.75), transparent);
+}
+
+.annex-onboarding h1,
+.annex-onboarding h2 {
+  letter-spacing: 0.01em;
+  font-weight: 600;
+}
+
+.annex-onboarding .startup-mode-selector h1,
+.annex-onboarding .app-header h1 {
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 1.05rem;
+}
+
+.annex-onboarding button {
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.annex-onboarding button:not(:disabled):hover {
+  box-shadow: 0 0 0 1px rgba(230, 57, 70, 0.45), 0 8px 24px rgba(230, 57, 70, 0.12);
+}
+
+.annex-onboarding .phase-status {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+/* Step rail */
+.annex-step-rail {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: 3.4rem;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  list-style: none;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(6, 5, 6, 0.72);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  max-width: calc(100vw - 2rem);
+}
+
+.annex-step {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+  border-radius: 999px;
+  color: rgba(255, 255, 255, 0.48);
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.annex-step__marker {
+  display: inline-grid;
+  place-items: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.annex-step--done { color: rgba(255, 255, 255, 0.82); }
+.annex-step--done .annex-step__marker {
+  border-color: rgba(230, 57, 70, 0.7);
+  background: rgba(230, 57, 70, 0.22);
+  color: #ffb4b8;
+}
+
+.annex-step--active { color: #fff; background: rgba(230, 57, 70, 0.12); }
+.annex-step--active .annex-step__marker {
+  border-color: #ff6b74;
+  color: #fff;
+  box-shadow: 0 0 14px rgba(255, 60, 70, 0.55);
+  animation: annex-step-pulse 1.8s ease-in-out infinite;
+}
+
+.annex-step--error { color: #ffd0d3; background: rgba(230, 57, 70, 0.2); }
+.annex-step--error .annex-step__marker { border-color: #ff4164; background: #b3202c; color: #fff; }
+
+@keyframes annex-step-pulse {
+  0%, 100% { box-shadow: 0 0 8px rgba(255, 60, 70, 0.35); }
+  50% { box-shadow: 0 0 18px rgba(255, 60, 70, 0.8); }
+}
+
+.annex-ceremony-caption {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: 1.55rem;
+  transform: translateX(-50%);
+  margin: 0;
+  font-size: 0.78rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(255, 190, 190, 0.78);
+  white-space: nowrap;
+}
+
+.annex-onboarding--failed .annex-ceremony-caption { color: #ff8a92; }
+
+@media (max-width: 760px) {
+  .annex-step__label { display: none; }
+  .annex-step { padding: 0.2rem; }
+}
+
+/* Leave room for the rail and caption under tall setup forms. */
+.annex-onboarding .product-legal-footer { margin-bottom: 5.2rem; }
+
+/* ── Subtle treatment: session reconnect + empty states ───── */
+.annex-ambient {
+  position: relative;
+  isolation: isolate;
+  background: #0a0a0a;
+}
+
+.annex-ambient > :not(.annex-matrix-rain):not(.annex-ambient__monolith) {
+  position: relative;
+  z-index: 1;
+}
+
+.annex-ambient__monolith {
+  position: absolute;
+  z-index: 0;
+  left: 50%;
+  top: 50%;
+  width: min(520px, 70vw);
+  height: min(560px, 76vh);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 1200ms ease;
+  -webkit-mask-image: radial-gradient(ellipse 60% 64% at 50% 50%, #000 40%, transparent 100%);
+  mask-image: radial-gradient(ellipse 60% 64% at 50% 50%, #000 40%, transparent 100%);
+}
+.annex-ambient__monolith.is-painted { opacity: 0.22; }
+.annex-ambient__monolith .annex-monolith-canvas { display: block; width: 100%; height: 100%; }
+
+.message-view.empty { position: relative; isolation: isolate; }
+.message-view.empty > .annex-empty-visual {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.message-view.empty > :not(.annex-empty-visual) { position: relative; z-index: 1; }
+.annex-empty-visual .annex-matrix-rain { position: absolute; }
+.annex-empty-visual .annex-ambient__monolith { width: min(420px, 60%); height: min(520px, 80%); }
+.annex-empty-visual .annex-ambient__monolith.is-painted { opacity: 0.16; }
+.message-view.empty > p {
+  padding: 0.55rem 1rem;
+  border-radius: 999px;
+  background: rgba(6, 5, 6, 0.6);
+  letter-spacing: 0.02em;
+}
+
+/* ── General polish ─────────────────────────────────────── */
+:root {
+  --annex-hairline: rgba(255, 255, 255, 0.07);
+  --annex-accent-glow: rgba(230, 57, 70, 0.35);
+}
+
+.app-header {
+  border-bottom: 1px solid var(--annex-hairline);
+  background: linear-gradient(180deg, rgba(18, 14, 16, 0.96), rgba(8, 7, 8, 0.96));
+}
+
+.sidebar-left, .sidebar-right {
+  background: linear-gradient(180deg, #090808, #060606);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid rgba(255, 107, 116, 0.85);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .annex-step--active .annex-step__marker { animation: none; }
+  .annex-onboarding__stage,
+  .annex-ambient__monolith,
+  .annex-onboarding button { transition: none; }
+}

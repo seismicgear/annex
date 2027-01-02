@@ -25,6 +25,7 @@ import { cancelMembershipProofGeneration, isProofGenerationInFlight } from '@/li
 
 import { MainLayout, type AppView } from './MainLayout';
 import { StartupGate } from './StartupGate';
+import { AmbientScreen } from '@/visual/AmbientVisual';
 import { useAppBootstrap } from './useAppBootstrap';
 import { useInviteFlow } from './useInviteFlow';
 import { useNotificationPermission } from './useNotificationPermission';
@@ -336,7 +337,7 @@ export default function App() {
   // Child views make authenticated reads as soon as they mount. A restored
   // identity can be ready while its expired session is still being renewed.
   if (!sessionReady) {
-    return <main className="startup-mode-selector"><h1>Annex</h1><p className="startup-loading" role="status">Connecting to server...</p></main>;
+    return <AmbientScreen><h1>Annex</h1><p className="startup-loading" role="status">Connecting to server...</p></AmbientScreen>;
   }
 
   return (

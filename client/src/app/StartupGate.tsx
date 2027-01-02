@@ -22,6 +22,7 @@ import { clearAllDatabases } from '@/lib/db';
 import { clearStartupMode, isTauri, resetServerData } from '@/lib/tauri';
 import { clearWebStartupMode } from '@/lib/startup-prefs';
 import { useIdentityStore } from '@/stores/identity';
+import { OnboardingCeremony } from '@/visual/OnboardingCeremony';
 import { useServersStore } from '@/stores/servers';
 import type { IdentityPhase, ProvingStatus } from '@/stores/identity';
 import type { InvitePayload, LegacyInvitePayload, StoredIdentity } from '@/types';
@@ -185,6 +186,23 @@ export function StartupGate(props: StartupGateProps) {
     return () => clearInterval(id);
   }, [isWorking]);
 
+  return (
+    <OnboardingCeremony
+      input={{
+        identityChecked,
+        hasIdentity: !!identity?.sk,
+        serverReady,
+        phase,
+        provingStatus,
+        passwordRequired,
+        startupInitError,
+      }}
+    >
+      {renderGate()}
+    </OnboardingCeremony>
+  );
+
+  function renderGate() {
   // Gate 0: Still checking IndexedDB for existing identities.
   if (!identityChecked) {
     return (
@@ -438,4 +456,5 @@ export function StartupGate(props: StartupGateProps) {
       <footer className="product-legal-footer"><ProductLegalNotice /></footer>
     </div>
   );
+}
 }

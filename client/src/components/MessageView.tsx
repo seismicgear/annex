@@ -22,6 +22,7 @@ import { useUsernameStore } from '@/stores/usernames';
 import { LinkPreview } from '@/components/LinkPreview';
 import { FederationHistoryNotice } from '@/components/FederationHistoryNotice';
 import { Modal } from '@/components/Modal';
+import { AmbientVisual } from '@/visual/AmbientVisual';
 import { extractUrls } from '@/lib/link-preview';
 import { useUploadGrant } from '@/lib/useUploadGrant';
 import { getPersonasForIdentity } from '@/lib/personas';
@@ -703,6 +704,7 @@ export function MessageView() {
       aria-live="polite"
       tabIndex={0}
     >
+      {extraClass === 'empty' && <AmbientVisual />}
       {federationNotice}
       {children}
     </div>
