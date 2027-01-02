@@ -99,7 +99,7 @@
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: linear-gradient(180deg, rgba(16, 12, 14, 0.86), rgba(8, 6, 7, 0.9));
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(230, 57, 70, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(var(--accent-rgb, 230, 57, 70), 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   -webkit-backdrop-filter: blur(14px) saturate(1.1);
   backdrop-filter: blur(14px) saturate(1.1);
 }
@@ -112,7 +112,7 @@
   right: 12%;
   top: -1px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(255, 120, 120, 0.75), transparent);
+  background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb, 230, 57, 70), 0.75), transparent);
 }
 
 .annex-onboarding h1,
@@ -133,7 +133,7 @@
 }
 
 .annex-onboarding button:not(:disabled):hover {
-  box-shadow: 0 0 0 1px rgba(230, 57, 70, 0.45), 0 8px 24px rgba(230, 57, 70, 0.12);
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb, 230, 57, 70), 0.45), 0 8px 24px rgba(var(--accent-rgb, 230, 57, 70), 0.12);
 }
 
 .annex-onboarding .phase-status {
@@ -187,12 +187,12 @@
 
 .annex-step--done { color: rgba(255, 255, 255, 0.82); }
 .annex-step--done .annex-step__marker {
-  border-color: rgba(230, 57, 70, 0.7);
-  background: rgba(230, 57, 70, 0.22);
+  border-color: rgba(var(--accent-rgb, 230, 57, 70), 0.7);
+  background: rgba(var(--accent-rgb, 230, 57, 70), 0.22);
   color: #ffb4b8;
 }
 
-.annex-step--active { color: #fff; background: rgba(230, 57, 70, 0.12); }
+.annex-step--active { color: #fff; background: rgba(var(--accent-rgb, 230, 57, 70), 0.12); }
 .annex-step--active .annex-step__marker {
   border-color: #ff6b74;
   color: #fff;
@@ -200,7 +200,7 @@
   animation: annex-step-pulse 1.8s ease-in-out infinite;
 }
 
-.annex-step--error { color: #ffd0d3; background: rgba(230, 57, 70, 0.2); }
+.annex-step--error { color: #ffd0d3; background: rgba(var(--accent-rgb, 230, 57, 70), 0.2); }
 .annex-step--error .annex-step__marker { border-color: #ff4164; background: #b3202c; color: #fff; }
 
 @keyframes annex-step-pulse {
@@ -221,7 +221,7 @@
   white-space: nowrap;
 }
 
-.annex-onboarding--failed .annex-ceremony-caption { color: #ff8a92; }
+.annex-onboarding--failed .annex-ceremony-caption { color: var(--accent-text, #ff8a92); }
 
 @media (max-width: 760px) {
   .annex-step__label { display: none; }
@@ -282,7 +282,7 @@
 /* ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ General polish ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ */
 :root {
   --annex-hairline: rgba(255, 255, 255, 0.07);
-  --annex-accent-glow: rgba(230, 57, 70, 0.35);
+  --annex-accent-glow: rgba(var(--accent-rgb, 230, 57, 70), 0.35);
 }
 
 .app-header {
@@ -331,4 +331,56 @@ textarea:focus-visible {
   justify-content: center;
   gap: 0.65rem;
   margin-top: 0.5rem;
+}
+
+/* Keep Restore an existing identity fully inside setup card with bottom padding at all DPI scales */
+.annex-onboarding .startup-mode-selector {
+  min-height: 0;
+  height: auto;
+  justify-content: flex-start;
+  gap: 0.55rem;
+  padding: 1.15rem 1.75rem 1.5rem;
+  margin: 0.35rem auto;
+  box-sizing: border-box;
+}
+.annex-onboarding .startup-mode-selector > .secondary-btn {
+  margin-top: 0.35rem;
+  margin-bottom: 0.15rem;
+  flex-shrink: 0;
+}
+.annex-accent-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.36rem;
+  margin-top: 0.25rem;
+  position: relative;
+  z-index: 3;
+  flex-shrink: 0;
+  padding-bottom: 0.35rem;
+}
+.annex-accent-bar__label {
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.52);
+  margin-right: 0.2rem;
+}
+.annex-accent-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  padding: 0;
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.annex-accent-swatch:hover {
+  transform: scale(1.18);
+  border-color: rgba(255, 255, 255, 0.9);
+}
+.annex-accent-swatch--active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb, 230, 57, 70), 0.6);
+  transform: scale(1.12);
 }

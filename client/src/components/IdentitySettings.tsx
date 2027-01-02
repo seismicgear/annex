@@ -8,6 +8,7 @@
 import { useState, useEffect, useCallback, type FormEvent } from 'react';
 import { useIdentityStore } from '@/stores/identity';
 import { useServersStore } from '@/stores/servers';
+import { setActiveAccentHex } from '@/lib/accent-theme';
 import { useUsernameStore } from '@/stores/usernames';
 import { InfoTip } from '@/components/InfoTip';
 import * as personas from '@/lib/personas';
@@ -202,6 +203,7 @@ export function IdentitySettings({ onClose }: Props) {
   };
 
   const handleQuickColorChange = async (persona: Persona, color: string) => {
+    setActiveAccentHex(color, true);
     const updated = { ...persona, accentColor: color };
     await personas.updatePersona(updated);
     const server = useServersStore.getState().getActiveServer();

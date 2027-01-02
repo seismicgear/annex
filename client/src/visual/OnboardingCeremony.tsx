@@ -5,6 +5,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { mountMatrixRain, type MatrixRainHandle } from '@/visual/matrix-rain';
 import { MonolithStage } from '@/visual/MonolithStage';
+import { ACCENT_COLORS } from '@/lib/accent-colors';
+import { setActiveAccentHex, useAccentColor } from '@/lib/accent-theme';
 import { deriveCeremony, monolithDrive, type CeremonyInput } from '@/visual/onboarding-progress';
 import type { IdentityPhase } from '@/stores/identity';
 import '@/visual/annex-visual.css';
@@ -35,9 +37,11 @@ export function OnboardingCeremony({ input, children }: { input: CeremonyInput; 
     }
   }, [input.phase]);
 
+  const activeAccent = useAccentColor();
   const state = deriveCeremony({ ...input, phaseBeforeError: input.phase === 'error' ? (lastPhase.current ?? phaseBeforeError) : null });
   const drive = monolithDrive(state);
   const ceremony = state.current >= 2 || input.phase === 'generating';
+  const visibleMonoliths = Math.min(5, Math.max(1, state.current + 1));
 
   return (
     <div
@@ -45,10 +49,11 @@ export function OnboardingCeremony({ input, children }: { input: CeremonyInput; 
       data-ceremony-step={state.current}
       data-ceremony-progress={state.progress.toFixed(3)}
       data-ceremony-failed={state.failed ? 'true' : 'false'}
+      data-monolith-count={visibleMonoliths}
     >
       <MatrixRainBackdrop intensity={state.failed ? 0.45 : ceremony ? 1 : 0.8} />
       <div className="annex-onboarding__stage" aria-hidden="true">
-        <MonolithStage tierPulse={drive.tierPulse} charge={drive.charge} excitement={drive.excitement} failed={state.failed} />
+        <MonolithStage visibleCount={visibleMonoliths} tierPulse={drive.tierPulse} charge={drive.charge} excitement={drive.excitement} failed={state.failed} />
       </div>
       <div className="annex-onboarding__content">{children}</div>
       <ol className="annex-step-rail" aria-label="Setup progress">
@@ -60,6 +65,20 @@ export function OnboardingCeremony({ input, children }: { input: CeremonyInput; 
         ))}
       </ol>
       <p className="annex-ceremony-caption" aria-live="polite">{state.caption}</p>
+      <div className="annex-accent-bar" role="group" aria-label="Accent color">
+        <span className="annex-accent-bar__label">Accent</span>
+        {ACCENT_COLORS.map((color) => (
+          <button
+            key={color}
+            type="button"
+            aria-label={`Set accent color ${color}`}
+            aria-pressed={activeAccent === color.toLowerCase()}
+            className={`annex-accent-swatch${activeAccent === color.toLowerCase() ? ' annex-accent-swatch--active' : ''}`}
+            style={{ background: color }}
+            onClick={() => setActiveAccentHex(color, true)}
+          />
+        ))}
+      </div>
     </div>
   );
 }

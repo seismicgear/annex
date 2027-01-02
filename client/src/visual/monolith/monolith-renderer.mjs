@@ -69,6 +69,7 @@ precision highp float;
 attribute vec3 aPosition, aNormal, aCenter, aSize;
 attribute vec2 aUV, aSurface;
 attribute vec4 aMotion, aPose;
+attribute float aScale;
 uniform vec2 uViewport, uPointer;
 uniform float uTime, uMix, uEnergy, uExcitement;
 uniform vec4 uAudio;
@@ -81,13 +82,13 @@ mat3 rz(float a){float c=cos(a),s=sin(a);return mat3(c,s,0.,-s,c,0.,0.,0.,1.);}
 void main(){
  float phase=aMotion.x, depth=aMotion.w;
  mat3 rotation=rz(aMotion.y+aPose.w)*ry(aMotion.z+sin(uTime*.12+phase)*.025);
- vec3 p=rotation*(aPosition*aSize)+aCenter+aPose.xyz;
+ vec3 p=rotation*(aPosition*aSize*aScale)+aCenter+aPose.xyz;
  float approach=(1.-uMix)*(1.-uMix);
  p.xy+=vec2(sign(aCenter.x)*approach*.8, approach*sin(phase)*.45);
  p.x+=uPointer.x*.045*depth;p.y+=uPointer.y*.035*depth;
  vNormal=rotation*aNormal;vWorld=p;vUV=aUV;vSeed=phase;vDepth=depth;
  vBevel=aSurface.x;vFace=aSurface.y;
- float z=-p.z;
+ float z=-p.z; if (aScale <= 0.001) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; return; }
  gl_Position=vec4(p.x/(${TAN.toFixed(7)}*(uViewport.x/uViewport.y)),p.y/${TAN.toFixed(7)},1.002*z-.2002,z);
 }`;
 
@@ -319,6 +320,7 @@ const STEAM_VERTEX = `
 precision highp float;
 attribute vec3 aCenter, aEmitter;
 attribute vec4 aRain, aMotion, aPose;
+attribute float aScale;
 uniform vec2 uViewport,uPointer;
 uniform float uTime,uEnergy,uDpr,uPhase,uMix,uExcitement;
 uniform vec4 uAudio;
@@ -491,7 +493,7 @@ export function createMonolithRenderer(canvas,{heroDetail=false,onFrameComplete=
       const uniforms=new Map(),attributes=new Map();
       for(const p of programs){
         const u={};for(const name of ['uViewport','uPointer','uQuiet','uTime','uMix','uEnergy','uImpulse','uPhase','uDpr','uStone','uGlyphs','uExcitement','uAccent','uSignalColor','uSignalStrength','uAudio','uOnset','uAtmosphere','uSpectrum','uDetail','uDetailTexel','uTierCharge','uTierPulse'])u[name]=gl.getUniformLocation(p,name);uniforms.set(p,u);
-        const a={};for(const name of ['aPosition','aNormal','aUV','aCenter','aSize','aMotion','aSurface','aRain','aEmitter','aPose'])a[name]=gl.getAttribLocation(p,name);attributes.set(p,a);
+        const a={};for(const name of ['aPosition','aNormal','aUV','aCenter','aSize','aMotion','aSurface','aRain','aEmitter','aPose','aScale'])a[name]=gl.getAttribLocation(p,name);attributes.set(p,a);
       }
       const atmosphere=gl.createFramebuffer();textures.push(gl.createTexture());
       let detailTexture=null,detailSize=null;
@@ -561,7 +563,7 @@ export function createMonolithRenderer(canvas,{heroDetail=false,onFrameComplete=
       ranges.push({item,unit,slabStart,slabEnd:vertices.length/20,steamStart,steamEnd:steam.length/14});
     }
     slabVertices=vertices.length/20;steamVertices=steam.length/14;
-    slabPoses=new Float32Array(slabVertices*4);steamPoses=new Float32Array(steamVertices*4);
+    slabPoses=new Float32Array(slabVertices*5);steamPoses=new Float32Array(steamVertices*5);
     for(const [index,data] of [[3,slabPoses],[4,steamPoses]]){gl.bindBuffer(gl.ARRAY_BUFFER,resources.buffers[index]);gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);}
     gl.bindBuffer(gl.ARRAY_BUFFER,resources.buffers[0]);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices),gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER,resources.buffers[2]);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(steam),gl.STATIC_DRAW);
@@ -573,14 +575,27 @@ export function createMonolithRenderer(canvas,{heroDetail=false,onFrameComplete=
   }
   function poses(p,buffer,data){
     gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferSubData(gl.ARRAY_BUFFER,0,data);
-    const at=resources.attributes.get(p).aPose;
-    gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,4,gl.FLOAT,false,16,0);
+    const attrs=resources.attributes.get(p);
+    const at=attrs.aPose;
+    gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,4,gl.FLOAT,false,20,0);
+    const sc=attrs.aScale;
+    if(sc!==undefined&&sc>=0){gl.enableVertexAttribArray(sc);gl.vertexAttribPointer(sc,1,gl.FLOAT,false,20,16);}
   }
-  function updatePoses(){
+  function updatePoses(groupAssembly){
     for(const r of ranges){
       const pose=motion?.pose(r.item.index);if(!pose)continue;r.item.pose=pose;
+      const rawA=Array.isArray(groupAssembly)?(groupAssembly[r.item.group]??1):1;
+      const a=Math.max(0,Math.min(1,rawA));
+      const e=1-Math.pow(1-a,3);
+      const inv=1-e;
+      const isFrag=r.item.kind==='fragment';
+      const dx=pose.x*r.unit+(r.item.side||1)*inv*(isFrag?0.34:0.16);
+      const dy=-pose.y*r.unit-inv*(isFrag?0.42:0.62);
+      const dz=pose.z*r.unit+inv*0.5;
+      const roll=pose.roll+inv*(r.item.side||1)*0.24;
+      const sc=a<=0.001?0:e;
       for(const [data,start,end]of [[slabPoses,r.slabStart,r.slabEnd],[steamPoses,r.steamStart,r.steamEnd]])
-        for(let i=start*4;i<end*4;i+=4){data[i]=pose.x*r.unit;data[i+1]=-pose.y*r.unit;data[i+2]=pose.z*r.unit;data[i+3]=pose.roll;}
+        for(let i=start*5;i<end*5;i+=5){data[i]=dx;data[i+1]=dy;data[i+2]=dz;data[i+3]=roll;data[i+4]=sc;}
     }
   }
   function uniform(p,state){
@@ -632,9 +647,9 @@ export function createMonolithRenderer(canvas,{heroDetail=false,onFrameComplete=
       }
       applyResize();
       motion?.step(state.dt||0,{excitement:state.excitement,audio:state.audio});
-      const key=JSON.stringify([state.time,state.mix,state.energy,state.impulse,state.pointer.x,state.pointer.y,state.phase,state.excitement,state.accent,state.signalColor,state.signalStrength,state.spectrum,state.atmosphere,state.audio,state.tierCharge,state.tierPulse]);
+      const key=JSON.stringify([state.time,state.mix,state.energy,state.impulse,state.pointer.x,state.pointer.y,state.phase,state.excitement,state.accent,state.signalColor,state.signalStrength,state.spectrum,state.atmosphere,state.audio,state.tierCharge,state.tierPulse,state.groupAssembly]);
       if(!(state.dt>0)&&lastStateKey===key)return presented;
-      updatePoses();
+      updatePoses(state.groupAssembly);
       gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
       gl.disable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
       if(state.atmosphere !== false){

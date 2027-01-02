@@ -10,9 +10,9 @@
 import { useEffect, useRef } from 'react';
 import { createMonolithRenderer, type MonolithRenderer } from './monolith/monolith-renderer.mjs';
 import { createMembershipCanvas } from './monolith/membership-canvas.js';
+import { getActiveAccentRgb01 } from '@/lib/accent-theme';
 
 const QUIET = Object.freeze({ x: 0.5, width: 0.64 });
-const CRIMSON = [1.0, 0.255, 0.392]; // #ff4164, the store's Unlimited channel colour
 
 // Store composition (membership-monolith.js createMembershipMonolithField),
 // copied so the outlines, fractures, chips and suspension match exactly.
@@ -54,6 +54,8 @@ export function createAnnexMonolithField(width: number, height: number, count = 
 
 export interface MonolithStageProps {
   count?: number;
+  /** How many monoliths (1..count) are currently revealed & assembling. Defaults to count. */
+  visibleCount?: number;
   tierPulse: number;
   charge: number;
   excitement: number;
@@ -63,10 +65,11 @@ export interface MonolithStageProps {
   className?: string;
 }
 
-export function MonolithStage({ count = 5, tierPulse, charge, excitement, failed = false, subtle = false, className }: MonolithStageProps) {
+export function MonolithStage({ count = 5, visibleCount, tierPulse, charge, excitement, failed = false, subtle = false, className }: MonolithStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const drive = useRef({ tierPulse, charge, excitement, failed });
-  drive.current = { tierPulse, charge, excitement, failed };
+  const effectiveVisible = visibleCount === undefined ? count : Math.max(0, Math.min(count, Math.round(visibleCount)));
+  const drive = useRef({ tierPulse, charge, excitement, failed, visibleCount: effectiveVisible });
+  drive.current = { tierPulse, charge, excitement, failed, visibleCount: effectiveVisible };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -97,6 +100,8 @@ export function MonolithStage({ count = 5, tierPulse, charge, excitement, failed
     let disposed = false;
     let shownPulse = drive.current.tierPulse;
     let shownCharge = 0; // rises from dark on mount: the monoliths "power on"
+    const revealOrder = count === 5 ? [2, 1, 3, 0, 4] : Array.from({ length: count }, (_, idx) => idx);
+    const assembly = Array.from({ length: count }, () => (subtle ? 1 : 0));
     const pointer = { x: 0, y: 0 };
     const aim = { x: 0, y: 0 };
     const fps = subtle ? 20 : 30;
@@ -122,17 +127,31 @@ export function MonolithStage({ count = 5, tierPulse, charge, excitement, failed
       const chargeTarget = target.failed ? target.charge : target.charge;
       shownCharge += (chargeTarget - shownCharge) * (reduced() ? 1 : 1 - Math.exp(-dt * 1.6));
       time += dt;
-      const accent = target.failed ? [0.55, 0.12, 0.14] : CRIMSON;
+      const liveRgb = getActiveAccentRgb01();
+      const accent = target.failed ? [liveRgb[0] * 0.55, liveRgb[1] * 0.48, liveRgb[2] * 0.48] : liveRgb;
+      const isReduced = reduced();
+      for (let rank = 0; rank < count; rank++) {
+        const slot = revealOrder[rank];
+        const want = rank < target.visibleCount ? 1 : 0;
+        if (isReduced) {
+          assembly[slot] = want;
+        } else if (want > assembly[slot]) {
+          assembly[slot] = Math.min(1, assembly[slot] + dt * 0.42);
+        } else if (want < assembly[slot]) {
+          assembly[slot] = Math.max(0, assembly[slot] - dt * 0.7);
+        }
+      }
       try {
         active.render({
           time, dt, pointer, mix: 1,
           energy: 0.28 + shownCharge * 0.2,
           impulse: 0, phase: 1,
-          excitement: reduced() ? 0.05 : target.excitement,
+          excitement: isReduced ? 0.05 : target.excitement,
           accent, signalColor: accent, signalStrength: 0,
           spectrum: 0, atmosphere: false,
           tierCharge: [shownCharge, shownCharge, shownCharge],
           tierPulse: shownPulse,
+          groupAssembly: assembly.slice(),
         });
         if (host) host.classList.add('is-painted');
       } catch {

@@ -155,7 +155,7 @@ export function createMembershipCanvas(canvas, { heroDetail = false } = {}) {
   }
   return {
     resize(w,h,ratio,q,items){width=w;height=h;canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);dpr=canvas.width/(canvas.clientWidth||canvas.width);field=items;motion=createMonolithMotion(items,h,w);lastKey=null;},
-    render(state){if(dead)return false;const key=JSON.stringify([state.time,state.pointer,state.accent,state.spectrum,state.energy,state.excitement,state.tierCharge,state.tierPulse]);if(key===lastKey)return true;
+    render(state){if(dead)return false;const key=JSON.stringify([state.time,state.pointer,state.accent,state.spectrum,state.energy,state.excitement,state.tierCharge,state.tierPulse,state.groupAssembly]);if(key===lastKey)return true;
       motion.step(state.dt||0,{excitement:state.excitement});ctx.clearRect(0,0,canvas.width,canvas.height);
       for(const item of field)draw(item,state);lastKey=key;revision++;canvas.dataset.renderer='canvas2d';return true;},
     frameState:()=>({status:revision?'painted':'loading',revision}),

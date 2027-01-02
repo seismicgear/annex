@@ -1,3 +1,4 @@
+import { getActiveAccentRgb255 } from '@/lib/accent-theme';
 /**
  * Annex matrix rain.
  *
@@ -196,29 +197,37 @@ export function mountMatrixRain(canvas: HTMLCanvasElement, options: MatrixRainOp
         const dy = cellY - mouseY;
         const proximity = cursorReveal ? Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy) / CURSOR_RADIUS) : 0;
 
+        const [ar, ag, ab] = getActiveAccentRgb255();
         if (isHead) {
-          r = 255; g = 180; b = 170;
+          r = Math.min(255, Math.round(ar + (255 - ar) * 0.62));
+          g = Math.min(255, Math.round(ag + (255 - ag) * 0.62));
+          b = Math.min(255, Math.round(ab + (255 - ab) * 0.62));
           alpha = Math.min(1.0, s.baseOpacity * 1.4);
           ctx.font = 'bold ' + FONT_SIZE + 'px monospace';
-          ctx.shadowColor = 'rgba(255, 60, 40, 0.7)';
+          ctx.shadowColor = 'rgba(' + ar + ',' + ag + ',' + ab + ',0.72)';
           ctx.shadowBlur = s.isForeground ? 15 : 8;
         } else if (age > 0.8) {
-          r = 220; g = 40; b = 30;
+          r = Math.round(ar * 0.96);
+          g = Math.round(ag * 0.92);
+          b = Math.round(ab * 0.92);
         } else if (age > 0.4) {
-          r = 160; g = 15; b = 10;
+          r = Math.round(ar * 0.68);
+          g = Math.round(ag * 0.58);
+          b = Math.round(ab * 0.58);
         } else {
-          r = 90 + Math.floor(age * 80);
-          g = 5;
-          b = 5;
+          const tailScale = 0.34 + age * 0.34;
+          r = Math.round(ar * tailScale);
+          g = Math.round(ag * tailScale * 0.82);
+          b = Math.round(ab * tailScale * 0.82);
         }
 
         if (proximity > 0) {
           alpha = Math.min(1.0, alpha + proximity * 0.6);
-          r = Math.min(255, r + Math.floor(proximity * (255 - r) * 0.7));
-          g = Math.min(255, g + Math.floor(proximity * (200 - g) * 0.4));
-          b = Math.min(255, b + Math.floor(proximity * (180 - b) * 0.3));
+          r = Math.min(255, r + Math.floor(proximity * (255 - r) * 0.65));
+          g = Math.min(255, g + Math.floor(proximity * (255 - g) * 0.55));
+          b = Math.min(255, b + Math.floor(proximity * (255 - b) * 0.55));
           if (!isHead) {
-            ctx.shadowColor = 'rgba(255, 80, 50, ' + (proximity * 0.5) + ')';
+            ctx.shadowColor = 'rgba(' + ar + ',' + ag + ',' + ab + ',' + (proximity * 0.55) + ')';
             ctx.shadowBlur = proximity * 10;
           }
         }

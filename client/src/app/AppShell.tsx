@@ -18,6 +18,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useChannelsStore } from '@/stores/channels';
 import { useIdentityStore } from '@/stores/identity';
 import { useServersStore } from '@/stores/servers';
+import { applyAccentToDocument, getActiveAccentHex, setActiveAccentHex } from '@/lib/accent-theme';
 import type { DegradedStartupInfo } from '@/components/StartupModeSelector';
 import { clearWebStartupMode } from '@/lib/startup-prefs';
 import { clearStartupMode as clearTauriStartupMode, isTauri } from '@/lib/tauri';
@@ -269,21 +270,11 @@ export default function App() {
 
   // Apply persona isolation — dynamic CSS custom properties per server context
   useEffect(() => {
-    const raw = activeServer?.accentColor ?? '#e63946';
-    const accentColor = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#e63946';
-    document.documentElement.style.setProperty('--persona-accent', accentColor);
-
-    const r = parseInt(accentColor.slice(1, 3), 16);
-    const g = parseInt(accentColor.slice(3, 5), 16);
-    const b = parseInt(accentColor.slice(5, 7), 16);
-    document.documentElement.style.setProperty(
-      '--persona-bg-tint',
-      `rgba(${r}, ${g}, ${b}, 0.06)`,
-    );
-    document.documentElement.style.setProperty(
-      '--persona-border-tint',
-      `rgba(${r}, ${g}, ${b}, 0.3)`,
-    );
+    if (activeServer?.accentColor) {
+      setActiveAccentHex(activeServer.accentColor, true);
+    } else {
+      applyAccentToDocument(getActiveAccentHex());
+    }
   }, [activeServer?.accentColor]);
 
   // ────────────────────────────────────────────────────────────────────

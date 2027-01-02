@@ -274,8 +274,9 @@
 .phase-registering,
 .phase-proving,
 .phase-verifying {
-  background: #0a1520;
-  color: var(--text-secondary);
+  background: rgba(14, 10, 12, 0.92);
+  border: 1px solid var(--accent-tint-30);
+  color: var(--text-dim);
 }
 
 /* The two terminal states of one status block, painted the same colour.
