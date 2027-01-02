@@ -1,0 +1,16 @@
+Array Display (Regular, Medium, Bold) and Array Text (Regular, Medium)
+
+Copyright 2026 Kuykendall Industries, LLC. All rights reserved.
+
+First-party typefaces of Kuykendall Industries, LLC, derived from KI's own Horizon Humanist
+parametric source (array-hh.patch; see design/explorations/2026-10-redesign/hybrid/type/).
+No third-party font software is included.
+
+Embedding in documents, applications and media is permitted without restriction (installable
+embedding; OS/2 fsType 0). Redistribution of the font files as such, outside Kuykendall Industries
+products, requires permission from Kuykendall Industries, LLC.
+
+The files in this folder are subsets of the full fonts (Latin, Latin-1, Latin Extended-A, general
+punctuation, currency, arrows, technical and geometric symbols; every layout feature kept, outlines,
+metrics and hinting unchanged). fonts.json records the source files, the exact subsetting command and
+the output hashes.

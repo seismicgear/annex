@@ -28,6 +28,8 @@ import { VoicePanel } from '@/components/VoicePanel';
 import type { PermissionsStatus } from '@/stores/identity';
 import type { SavedServer } from '@/types';
 import type { InvitePayload } from '@/types';
+import { MainBackdrop } from '@/visual/MainBackdrop';
+import '@/visual/annex-main.css';
 
 export type AppView =
   | 'chat'
@@ -172,7 +174,8 @@ export function MainLayout({
   };
 
   return (
-    <div className="app">
+    <div className={activeView === 'federation' ? 'app annex-main annex-main--federation' : 'app annex-main'}>
+      <MainBackdrop chat={activeView === 'chat'} />
       <header className="app-header">
         {serverImageUrl && (
           <img src={serverImageUrl} alt="" className="header-server-image" />

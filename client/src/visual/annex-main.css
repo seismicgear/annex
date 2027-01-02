@@ -1,0 +1,863 @@
+/* Main Annex workspace: the obsidian and red KI finish used by Array and the
+   KI Store. Scoped to the signed-in layout so first-run and ZKP setup keep
+   their own ceremony styling. */
+
+@font-face { font-family: "Array Text"; font-weight: 400; font-style: normal; font-display: swap; src: url("./fonts/ArrayText-Regular.woff2") format("woff2"); }
+@font-face { font-family: "Array Text"; font-weight: 500 700; font-style: normal; font-display: swap; src: url("./fonts/ArrayText-Medium.woff2") format("woff2"); }
+
+.annex-main {
+  --ki-ink: #ebe8e5;
+  --ki-ink-2: #b4b0ac;
+  --ki-ink-3: #a09b97;
+  --ki-line: rgba(255, 255, 255, 0.075);
+  --ki-line-2: rgba(255, 255, 255, 0.14);
+  --ki-red: #e63946;
+  --ki-red-ink: #ff8a92;
+  --ki-glass: linear-gradient(180deg, rgba(23, 20, 22, 0.94), rgba(11, 10, 11, 0.95));
+  --ki-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  --ki-ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(ellipse 70% 60% at 65% 0%, rgba(139, 0, 0, 0.13), transparent 70%),
+    #050506;
+  color: var(--ki-ink);
+  font-family: "Array Text", "Inter", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.annex-main :where(button, input, textarea, select) { font-family: inherit; }
+.annex-main ::selection { background: rgba(179, 32, 44, 0.65); color: #fff; }
+
+/* One shared backdrop; empty conversations bring their own. */
+.annex-main-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.annex-main-backdrop .annex-matrix-rain {
+  position: absolute;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0,0,0,.25) 28%, transparent 52%, #000 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, rgba(0,0,0,.25) 28%, transparent 52%, #000 100%);
+}
+.annex-main-backdrop__monolith {
+  position: absolute;
+  right: 19%;
+  top: 8%;
+  width: min(620px, 48vw);
+  height: 84%;
+  opacity: 0;
+  transition: opacity 1200ms ease;
+  -webkit-mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 35%, transparent 100%);
+  mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 35%, transparent 100%);
+}
+.annex-main-backdrop__monolith.is-painted { opacity: 0.2; }
+.annex-main--federation .annex-main-backdrop__monolith { right: 0; width: min(760px, 60vw); }
+.annex-main--federation .annex-main-backdrop__monolith.is-painted { opacity: 0.32; }
+.annex-main-backdrop__monolith canvas { display: block; width: 100%; height: 100%; }
+.annex-main:has(.message-view.empty .annex-empty-visual) .annex-main-backdrop { display: none; }
+
+/* ── Header and server rail ─────────────────────────────── */
+.annex-main > .app-header {
+  padding-inline: 1.25rem;
+  border-bottom: 1px solid var(--ki-line-2);
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+  background: linear-gradient(180deg, rgba(21, 19, 21, 0.97), rgba(9, 8, 9, 0.95));
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  z-index: 12;
+}
+.annex-main > .app-header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(230, 57, 70, 0.8), rgba(230, 57, 70, 0.22) 28%, transparent 65%);
+}
+.annex-main .app-header h1.annex-brand {
+  color: var(--ki-ink);
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  gap: 0.65rem;
+}
+.annex-main .header-tabs {
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35);
+}
+.annex-main .tab-btn {
+  position: relative;
+  padding: 0.38rem 0.95rem;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--ki-ink-2);
+  font-size: 0.8rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+}
+.annex-main .tab-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
+.annex-main .tab-btn.active {
+  color: #fff;
+  border-color: rgba(230, 57, 70, 0.36);
+  background: linear-gradient(180deg, rgba(179, 32, 44, 0.4), rgba(139, 0, 0, 0.28));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 2px 12px rgba(0, 0, 0, 0.25);
+}
+.annex-main .product-legal-trigger {
+  color: var(--ki-ink-2);
+  background: transparent;
+  border-color: var(--ki-line);
+  border-radius: 7px;
+}
+.annex-main .persona-context-indicator {
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--persona-border-tint, var(--ki-line));
+  border-radius: 999px;
+  background: var(--persona-bg-tint, rgba(255,255,255,.03));
+}
+.annex-main .persona-context-name { color: var(--ki-ink); font-size: 0.78rem; }
+.annex-main .persona-context-server { color: var(--ki-ink-3); font-size: 0.72rem; }
+.annex-main .admin-menu-btn { border: 1px solid var(--ki-line); border-radius: 8px; color: var(--ki-ink-2); }
+.annex-main .admin-menu-btn:not(:disabled):hover,
+.annex-main .admin-menu-btn.active { color: #fff; background: rgba(230, 57, 70, 0.12); border-color: rgba(230, 57, 70, 0.5); }
+.annex-main .admin-dropdown {
+  padding: 0.35rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 10px;
+  background: linear-gradient(180deg, #171417, #0c0b0c);
+  box-shadow: 0 20px 50px rgba(0,0,0,.6);
+}
+.annex-main .admin-dropdown-item { padding: 0.55rem 0.75rem; border-radius: 6px; color: var(--ki-ink); }
+.annex-main .admin-dropdown-item:hover { background: rgba(230, 57, 70, 0.16); }
+.annex-main .admin-dropdown-item.active { color: var(--ki-red-ink); }
+
+.annex-main .server-hub { background: linear-gradient(180deg, #080708, #050506); border-color: var(--ki-line); }
+.annex-main .server-hub-pill { background: var(--ki-red); box-shadow: 0 0 10px rgba(230, 57, 70, 0.55); }
+.annex-main .server-hub-icon { box-shadow: inset 0 1px 0 rgba(255,255,255,.06); }
+.annex-main .server-hub-icon:not(.active):not(.has-image) { background: #111013; border-color: var(--ki-line); }
+.annex-main .server-hub-icon:not(.active):not(.has-image):hover { background: #211114; border-color: rgba(230,57,70,.55); }
+.annex-main .server-hub-icon.active { box-shadow: 0 0 0 3px rgba(230,57,70,.1), 0 8px 20px rgba(0,0,0,.4); }
+.annex-main .server-hub-icon.add-server-btn { background: transparent; border-color: var(--ki-line-2); color: var(--ki-red-ink); }
+.annex-main .server-hub-icon.add-server-btn:hover { background: rgba(230,57,70,.12); border-color: var(--ki-red); }
+
+/* ── Channel list ───────────────────────────────────────── */
+.annex-main .sidebar-left {
+  background: linear-gradient(180deg, rgba(14, 12, 13, 0.96), rgba(7, 6, 7, 0.93));
+  border-right-color: var(--ki-line);
+}
+.annex-main .sidebar-right {
+  background: linear-gradient(180deg, rgba(13, 12, 13, 0.91), rgba(7, 6, 7, 0.8));
+  border-left-color: var(--ki-line);
+}
+.annex-main .channel-list h2,
+.annex-main .agent-list h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--ki-ink-2);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
+.annex-main .channel-list h2::before,
+.annex-main .agent-list h3::before {
+  content: "";
+  width: 2px;
+  height: 11px;
+  background: var(--ki-red);
+  box-shadow: 0 0 8px rgba(230,57,70,.55);
+}
+.annex-main .channel-item {
+  position: relative;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition: background-color 180ms var(--ki-ease), border-color 180ms var(--ki-ease);
+}
+.annex-main .channel-select {
+  min-width: 0;
+  min-height: 34px;
+  padding: 0.4rem 0.45rem;
+  color: var(--ki-ink-2);
+  font-size: 0.87rem;
+  font-weight: 400;
+}
+.annex-main .channel-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.annex-main .channel-icon { flex-shrink: 0; color: var(--ki-ink-3); }
+.annex-main .channel-item:hover { background: rgba(255,255,255,.045); border-color: var(--ki-line); }
+.annex-main .channel-item:hover .channel-select { color: var(--ki-ink); }
+.annex-main .channel-item.active,
+.annex-main .channel-item.active:hover {
+  background: linear-gradient(90deg, rgba(179,32,44,.32), rgba(139,0,0,.12));
+  border-color: rgba(230,57,70,.28);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
+}
+.annex-main .channel-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: #ff5964;
+  box-shadow: 0 0 10px rgba(230,57,70,.8);
+}
+.annex-main .channel-item.active .channel-select { color: #fff; font-weight: 500; }
+.annex-main .channel-item.active .channel-icon { color: var(--ki-red-ink); }
+.annex-main .channel-actions { display: flex; align-items: center; gap: 1px; }
+.annex-main .channel-item .channel-action-btn { color: var(--ki-ink-2); border-radius: 5px; }
+.annex-main .channel-item:focus-within .channel-action-btn { opacity: 1; }
+.annex-main .channel-action-btn.join-btn { opacity: 0.8; }
+.annex-main .channel-action-btn.invite-btn:hover { color: #fff; background: rgba(255,255,255,.08); border-color: var(--ki-line-2); }
+.annex-main .create-channel-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px;
+  border-color: var(--ki-line-2); border-radius: 7px;
+  color: var(--ki-ink-2); background: rgba(255,255,255,.03);
+}
+.annex-main .create-channel-btn:hover { color: #fff; background: rgba(230,57,70,.16); border-color: rgba(230,57,70,.55); }
+.annex-main .federation-badge {
+  padding: 0.12rem 0.35rem;
+  border: 1px solid rgba(255,255,255,.12);
+  border-radius: 4px;
+  background: rgba(255,255,255,.04);
+  color: var(--ki-ink-2);
+  font: 500 0.62rem/1.3 "Cascadia Code", Consolas, monospace;
+}
+.annex-main .unread-badge {
+  padding: 0.12rem 0.42rem;
+  border-radius: 999px;
+  background: var(--persona-accent, #b3202c);
+  color: #fff;
+  box-shadow: 0 0 10px rgba(139,0,0,.35);
+}
+.annex-main .channel-federation-btn {
+  border: 1px solid var(--ki-line);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  background: rgba(255,255,255,.025);
+  color: var(--ki-ink-2);
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+}
+.annex-main .channel-federation-btn:hover { color: #fff; border-color: rgba(230,57,70,.45); background: rgba(230,57,70,.1); }
+
+/* ── Members ────────────────────────────────────────────── */
+.annex-main .server-summary {
+  padding: 1rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 11px;
+  background: var(--ki-glass);
+  box-shadow: var(--ki-shadow);
+}
+.annex-main .server-summary h3 {
+  margin-bottom: 0.85rem;
+  padding-bottom: 0.7rem;
+  border-bottom: 1px solid var(--ki-line);
+  color: var(--ki-ink);
+  font-size: 0.95rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+.annex-main .member-counts { gap: 0.55rem; }
+.annex-main .member-count { color: var(--ki-ink-2); font-size: 0.82rem; }
+.annex-main .member-count .count { color: var(--ki-ink); font-weight: 500; }
+.annex-main .member-list .stats {
+  margin: 0.85rem 0 0;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--ki-line);
+  color: var(--ki-ink-3);
+}
+.annex-main .agent-list { padding: 0.35rem 0.15rem; }
+.annex-main .agent-item { padding: 0.65rem 0.7rem; border: 1px solid transparent; border-radius: 8px; }
+.annex-main .agent-item:hover { background: rgba(255,255,255,.05); border-color: var(--ki-line-2); }
+.annex-main .agent-name { color: var(--ki-ink); }
+.annex-main .agent-badge { border-radius: 999px; background: rgba(255,255,255,.04); padding: 0.12rem 0.45rem; }
+
+/* ── Conversation header and search ─────────────────────── */
+.annex-main .channel-encryption-bar {
+  min-height: 48px;
+  padding: 0.65rem 3.6rem 0.65rem 1.5rem;
+  gap: 0.5rem;
+  border-bottom: 1px solid var(--ki-line);
+  background: linear-gradient(180deg, rgba(17,15,16,.95), rgba(10,9,10,.88));
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+.annex-main .channel-encryption-bar button {
+  margin-left: 0;
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 7px;
+  background: rgba(255,255,255,.035);
+  color: var(--ki-ink-2);
+  font-size: 0.73rem;
+}
+.annex-main .channel-encryption-bar > :first-child { margin-right: auto; }
+.annex-main .search-toggle-btn {
+  top: 0.55rem;
+  right: 0.9rem;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+  border-color: var(--ki-line-2);
+  border-radius: 8px;
+  background: rgba(20,17,19,.95);
+  color: var(--ki-ink-2);
+}
+.annex-main .search-toggle-btn:hover { color: #fff; border-color: rgba(230,57,70,.65); background: #241013; }
+.annex-main .message-search {
+  padding: 0.8rem 3.6rem 0.8rem 1.5rem;
+  border-bottom: 1px solid var(--ki-line);
+  background: rgba(16,13,15,.97);
+  z-index: 11;
+  position: relative;
+}
+.annex-main .search-form { gap: 0.5rem; }
+.annex-main .search-form input {
+  min-width: 0;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 8px;
+  background: #080708;
+  color: var(--ki-ink);
+}
+.annex-main .search-form button,
+.annex-main .message-search button:not(.search-result-item) {
+  border-color: var(--ki-line);
+  color: var(--ki-ink);
+  background: #151214;
+}
+.annex-main .search-result-item { padding: 0.65rem 0.75rem; border-radius: 7px; border-bottom-color: var(--ki-line); }
+.annex-main .search-result-item:hover { background: rgba(230,57,70,.12); }
+
+/* ── Messages ───────────────────────────────────────────── */
+.annex-main .message-view { gap: 0.85rem; min-height: 0; }
+.annex-main .message {
+  padding: 0.75rem 1rem 0.8rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 12px;
+  border-top-left-radius: 4px;
+  background: linear-gradient(160deg, rgba(25,23,25,.94), rgba(13,12,13,.94));
+  box-shadow: var(--ki-shadow);
+  transition: border-color 180ms var(--ki-ease), background-color 180ms var(--ki-ease);
+}
+.annex-main .message.self {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 4px;
+  border-color: rgba(230,57,70,.26);
+  background: linear-gradient(160deg, rgba(62,15,20,.91), rgba(29,9,12,.94));
+}
+.annex-main .message:hover { border-color: rgba(255,255,255,.18); }
+.annex-main .message.self:hover { border-color: rgba(255,107,116,.45); }
+.annex-main .message.pending { opacity: 0.78; }
+.annex-main .message.failed { border-color: rgba(248,113,113,.5); border-left: 3px solid var(--error-color); }
+.annex-main .message-header { min-height: 22px; margin-bottom: 0.4rem; gap: 0.45rem; font-size: 0.76rem; }
+.annex-main .message-avatar,
+.annex-main .message-avatar-placeholder { width: 23px; height: 23px; border-radius: 7px; }
+.annex-main .message-avatar-placeholder {
+  background: linear-gradient(145deg, #302a2d, #1a1719);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.12);
+  color: var(--ki-ink);
+  font-size: 0.65rem;
+}
+.annex-main .message.self .message-avatar-placeholder { background: linear-gradient(145deg, #9f202c, #5a0b12); }
+.annex-main .message-header .sender { color: var(--ki-ink); font-size: 0.8rem; font-weight: 500; }
+.annex-main .message.self .message-header .sender { color: #ffb0b5; }
+.annex-main .message-header .timestamp {
+  padding-left: 0.75rem;
+  color: #b5aeaf;
+  font: 400 0.68rem/1.4 "Cascadia Code", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.annex-main .message-content { color: var(--ki-ink); font-size: 0.925rem; line-height: 1.6; overflow-wrap: anywhere; }
+.annex-main .message-content a { color: #ff9ca3; text-decoration: underline; text-underline-offset: 3px; }
+.annex-main .message-content code { padding: 0.1em 0.35em; border-radius: 4px; background: rgba(255,255,255,.07); }
+.annex-main .msg-action-btn { width: 23px; height: 23px; border-radius: 6px; color: #c1b9ba; }
+.annex-main .msg-action-btn:not(:disabled):hover { color: #fff; background: rgba(255,255,255,.08); border-color: var(--ki-line-2); }
+.annex-main .msg-action-btn.delete-btn:not(:disabled):hover { color: #ffb4b4; background: rgba(248,113,113,.12); border-color: rgba(248,113,113,.5); }
+.annex-main .msg-action-btn.delete-btn.confirming { width: auto; }
+.annex-main .reply-context {
+  gap: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  margin: 0.3rem 0 0.5rem;
+  border-left: 2px solid var(--ki-red);
+  border-radius: 0 6px 6px 0;
+  background: rgba(0,0,0,.23);
+  color: #c5bfc0;
+}
+.annex-main .reply-context-author { color: var(--ki-red-ink); font-weight: 500; }
+.annex-main .message-file-link,
+.annex-main .edit-history {
+  border: 1px solid var(--ki-line-2);
+  border-radius: 8px;
+  background: rgba(0,0,0,.25);
+  padding: 0.5rem 0.7rem;
+}
+.annex-main .message-edit-form { display: flex; flex-direction: column; gap: 0.5rem; }
+.annex-main .message-edit-input {
+  width: 100%;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 8px;
+  background: #090708;
+  color: var(--ki-ink);
+}
+.annex-main .typing-indicator { color: var(--ki-ink-2); }
+
+/* ── Composer ───────────────────────────────────────────── */
+.annex-main .message-input-wrapper {
+  flex-shrink: 0;
+  border-top: 0;
+  margin: 0.25rem 1.5rem 1.1rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(22,19,21,.96), rgba(11,10,11,.97));
+  box-shadow: 0 14px 36px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.04);
+  overflow: hidden;
+  transition: border-color 180ms var(--ki-ease), box-shadow 180ms var(--ki-ease);
+}
+.annex-main .message-input-wrapper:hover { border-color: rgba(255,255,255,.22); }
+.annex-main .message-input-wrapper:focus-within {
+  border-color: rgba(255,107,116,.7);
+  box-shadow: 0 0 0 3px rgba(230,57,70,.13), 0 14px 36px rgba(0,0,0,.4);
+}
+.annex-main .message-input {
+  align-items: flex-end;
+  gap: 0.6rem;
+  padding: 0.6rem;
+  border-top: 0;
+  background: transparent;
+}
+.annex-main .message-input textarea {
+  min-height: 42px;
+  padding: 0.62rem 0.45rem;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ki-ink);
+  font-size: 0.925rem;
+  line-height: 1.45;
+  caret-color: #ff6b74;
+}
+.annex-main .message-input textarea::placeholder,
+.annex-main .search-form input::placeholder { color: var(--ki-ink-3); opacity: 1; }
+.annex-main .message-input textarea:focus,
+.annex-main .message-input textarea:focus-visible {
+  outline: none;
+  border-color: transparent;
+}
+.annex-main .message-input .image-upload-btn {
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--ki-ink-2);
+  background: transparent;
+}
+.annex-main .message-input button[type="submit"] {
+  min-width: 76px;
+  min-height: 42px;
+  padding: 0.5rem 1.15rem;
+  border: 1px solid rgba(255,120,128,.45);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #b8202d, #8b000d);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.15), 0 4px 14px rgba(139,0,0,.25);
+  color: #fff;
+  font-size: 0.82rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+.annex-main .message-input button[type="submit"]:disabled {
+  border-color: var(--ki-line);
+  background: rgba(255,255,255,.04);
+  box-shadow: none;
+  color: var(--ki-ink-2);
+  opacity: 0.65;
+}
+.annex-main .reply-bar,
+.annex-main .image-preview-bar {
+  margin: 0.55rem 0.6rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  border-left: 2px solid var(--ki-red);
+  border-radius: 0 7px 7px 0;
+  background: rgba(255,255,255,.04);
+  color: var(--ki-ink-2);
+  font-size: 0.78rem;
+}
+.annex-main .reply-bar-author { color: var(--ki-red-ink); }
+.annex-main .upload-error-bar { margin: 0.55rem 0.6rem 0; border-radius: 6px; }
+
+/* ── Voice ──────────────────────────────────────────────── */
+.annex-main .voice-panel {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--ki-line);
+  background:
+    radial-gradient(ellipse 55% 100% at 50% 0%, rgba(139,0,0,.14), transparent 75%),
+    linear-gradient(180deg, rgba(17,14,16,.96), rgba(8,7,8,.95));
+}
+.annex-main .voice-panel.disconnected { padding: 0.7rem 1.5rem; }
+.annex-main .voice-join-btn {
+  padding: 0.45rem 1.25rem;
+  border: 1px solid rgba(230,57,70,.5);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #351116, #1b0a0d);
+  color: #ffb0b5;
+  font-size: 0.8rem;
+  letter-spacing: 0.03em;
+}
+.annex-main .voice-connected-header {
+  padding: 0.6rem 1.5rem;
+  background: linear-gradient(90deg, rgba(95,210,160,.07), transparent 70%);
+  border-bottom-color: var(--ki-line);
+  font-size: 0.73rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.annex-main .voice-error { color: #ff9a9f; }
+.annex-main .voice-setup-hint,
+.annex-main .voice-permissions-notice:not(.voice-error) { color: var(--ki-ink-2); }
+.annex-main .call-grid { gap: 0.75rem; padding: 0.85rem 1.5rem; background: transparent; }
+.annex-main .call-tile {
+
+  border: 1px solid var(--ki-line-2);
+  border-radius: 11px;
+  background:
+    radial-gradient(ellipse at 50% 40%, rgba(139,0,0,.2), transparent 70%),
+    linear-gradient(160deg, #19171a, #090809);
+  box-shadow: var(--ki-shadow);
+}
+.annex-main .call-tile.speaking {
+  border-color: #5fd2a0;
+  box-shadow: 0 0 0 1px rgba(95,210,160,.45), 0 0 22px rgba(95,210,160,.12);
+}
+.annex-main .call-tile.screen { border-color: rgba(255,107,116,.65); }
+.annex-main .tile-avatar {
+  border: 1px solid rgba(255,120,128,.4);
+  background: radial-gradient(circle at 35% 25%, #6d1b24, #260b10 75%);
+  box-shadow: 0 8px 24px rgba(0,0,0,.4);
+  font-weight: 500;
+  color: #fff;
+}
+.annex-main .tile-name {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--ki-line);
+  background: rgba(5,5,6,.78);
+  color: var(--ki-ink);
+}
+.annex-main .media-controls {
+  gap: 0.65rem;
+  padding: 0.65rem 1rem;
+  border-top: 1px solid var(--ki-line);
+  background: rgba(5,5,6,.65);
+}
+.annex-main .media-control-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  border-color: var(--ki-line-2);
+  background: rgba(255,255,255,.04);
+  color: var(--ki-ink-2);
+}
+.annex-main .media-control-btn.active { background: rgba(232,226,220,.12); border-color: rgba(255,255,255,.32); color: #fff; }
+.annex-main .media-control-btn.muted { color: #c0b8b9; }
+.annex-main .media-control-btn.screen-btn.sharing { background: rgba(230,57,70,.2); border-color: var(--ki-red); color: #ffb0b5; }
+.annex-main .media-control-btn.leave-call-btn {
+  width: 52px;
+  background: linear-gradient(180deg, #9e1c28, #750914);
+  border-color: rgba(255,120,128,.55);
+  color: #fff;
+}
+.annex-main .voice-captions {
+  margin: 0.5rem 1.5rem 0;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 8px;
+  background: rgba(0,0,0,.4);
+}
+.annex-main .voice-caption-speaker { color: var(--ki-red-ink); }
+.annex-main .voice-status-strip {
+  padding-inline: 1.25rem;
+  background: #0b1410;
+  border-top-color: rgba(95,210,160,.22);
+  color: var(--ki-ink);
+}
+.annex-main .voice-status-strip.voice-status-disconnected { background: #200a0a; }
+
+/* ── Federation ─────────────────────────────────────────── */
+.annex-main .federation-panel {
+  padding: 1.75rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(19,16,18,.91), rgba(8,7,8,.92));
+  box-shadow: 0 30px 80px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.05);
+}
+.annex-main .view-content .federation-panel h2 {
+  margin-bottom: 0.65rem;
+  color: var(--ki-ink);
+  font-size: 1.6rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+.annex-main .federation-description,
+.annex-main .federation-hint { color: var(--ki-ink-2); font-size: 0.88rem; line-height: 1.6; }
+.annex-main .federation-description {
+  margin: 0 0 1.4rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px solid var(--ki-line);
+}
+.annex-main .peer-list { display: flex; flex-direction: column; gap: 0.7rem; }
+.annex-main .peer-item,
+.annex-main .agreement-row,
+.annex-main .outbox-row {
+  margin-bottom: 0;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(28,24,26,.9), rgba(15,13,14,.92));
+  transition: border-color 180ms var(--ki-ease), box-shadow 180ms var(--ki-ease);
+}
+.annex-main .agreement-row + .agreement-row,
+.annex-main .outbox-row + .outbox-row { margin-top: 0.6rem; }
+.annex-main .peer-item:hover,
+.annex-main .agreement-row:hover,
+.annex-main .outbox-row:hover {
+  border-color: rgba(230,57,70,.42);
+  box-shadow: 0 10px 28px rgba(0,0,0,.3), 0 0 0 1px rgba(230,57,70,.06);
+}
+.annex-main .peer-label { color: var(--ki-ink); font-size: 0.98rem; font-weight: 500; overflow-wrap: anywhere; }
+.annex-main .peer-url,
+.annex-main .agreement-url {
+  margin-top: 0.25rem;
+  color: var(--ki-ink-3);
+  font: 0.74rem/1.5 "Cascadia Code", Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.annex-main .peer-alignment,
+.annex-main .peer-scope {
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 999px;
+  background: rgba(255,255,255,.035);
+  font-size: 0.72rem;
+}
+.annex-main .peer-scope { color: var(--ki-ink-2); }
+.annex-main .peer-explore-btn {
+  padding: 0.45rem 0.9rem;
+  border: 1px solid rgba(230,57,70,.4);
+  border-radius: 7px;
+  background: rgba(139,0,0,.18);
+  color: #fff;
+  font-size: 0.78rem;
+}
+.annex-main .federation-agreements,
+.annex-main .federation-outbox { border-color: var(--ki-line); }
+.annex-main .peer-detail-info { color: var(--ki-ink); }
+.annex-main .peer-detail-stats .stat {
+  padding: 0.65rem;
+  border: 1px solid var(--ki-line);
+  border-radius: 8px;
+  background: rgba(255,255,255,.03);
+}
+
+/* Dialogs are inline in the main layout. */
+.annex-main .dialog-overlay { background: rgba(3,2,3,.72); }
+.annex-main .dialog:not(.image-lightbox) {
+  padding: 1.75rem;
+  border: 1px solid var(--ki-line-2);
+  border-radius: 14px;
+  background: linear-gradient(180deg, #171315, #0a090a);
+  box-shadow: 0 30px 80px rgba(0,0,0,.65), inset 0 1px 0 rgba(255,255,255,.06);
+  color: var(--ki-ink);
+}
+.annex-main .dialog h2 { color: var(--ki-ink); font-weight: 500; letter-spacing: 0.01em; }
+
+/* ── Status bar ─────────────────────────────────────────── */
+.annex-main > .status-bar {
+  padding-inline: 1.25rem;
+  border-top: 1px solid var(--ki-line);
+  background: rgba(7,6,7,.97);
+  color: var(--ki-ink-2);
+}
+.annex-main .status-bar button {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ki-ink-2);
+}
+
+/* ── Shared interaction states ──────────────────────────── */
+.annex-main button,
+.annex-main input,
+.annex-main select {
+  transition: border-color 160ms var(--ki-ease), background-color 160ms var(--ki-ease), color 160ms var(--ki-ease), box-shadow 160ms var(--ki-ease);
+}
+.annex-main .primary-btn {
+  border: 1px solid rgba(255,120,128,.4);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #b8202d, #8b000d);
+  color: #fff;
+}
+.annex-main :is(.dialog button:not(.primary-btn):not(.lightbox-close), .search-form button) {
+  border: 1px solid var(--ki-line-2);
+  border-radius: 7px;
+  background: rgba(255,255,255,.04);
+  color: var(--ki-ink);
+}
+.annex-main :is(
+  button:not(.channel-select):not(.tab-btn):not(.server-hub-icon):not(.channel-action-btn):not(.msg-action-btn):not(.agent-item):not(.admin-dropdown-item):not(.search-result-item)
+):not(:disabled):hover {
+  border-color: rgba(255,107,116,.65);
+  box-shadow: 0 0 0 1px rgba(230,57,70,.2), 0 4px 16px rgba(139,0,0,.16);
+}
+.annex-main .message-input .image-upload-btn:not(:disabled):hover { color: #fff; background: rgba(230,57,70,.12); }
+.annex-main .status-bar button:not(:disabled):hover { color: #fff; background: rgba(230,57,70,.14); }
+.annex-main .channel-encryption-bar button:not(:disabled):hover { color: #fff; background: rgba(230,57,70,.14); }
+.annex-main .message-input button[type="submit"]:not(:disabled):hover,
+.annex-main .primary-btn:not(:disabled):hover { background: linear-gradient(180deg, #c72e3a, #a51220); color: #fff; }
+
+.annex-main :is(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid #ff7b84;
+  outline-offset: 2px;
+}
+.annex-main :is(.channel-select, .channel-action-btn, .msg-action-btn, .message-view, .search-result-item, .admin-dropdown-item, .status-bar button):focus-visible {
+  outline-offset: -2px;
+}
+.annex-main :is(input:not([type="file"]):not([type="checkbox"]):not([type="radio"]), select, textarea):focus-visible {
+  outline: 2px solid #ff7b84;
+  outline-offset: 1px;
+  border-color: rgba(255,107,116,.8);
+}
+.annex-main .message-input-wrapper .message-input textarea:focus,
+.annex-main .message-input-wrapper .message-input textarea:is(:focus-visible, textarea) { outline: none; }
+
+.annex-main :is(.message-view, .sidebar-left, .sidebar-right, .dialog, .search-results) {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(139,40,48,.65) transparent;
+}
+.annex-main :is(.message-view, .sidebar-left, .sidebar-right)::-webkit-scrollbar-thumb { background: rgba(139,40,48,.6); }
+
+@media (min-width: 761px) {
+  .annex-main > .app-header { height: 58px; }
+  .annex-main .channel-list { display: flex; flex-direction: column; gap: 0.25rem; padding: 0.8rem 0.7rem; }
+  .annex-main .channel-list-header { margin-bottom: 0.6rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--ki-line); }
+  .annex-main .channel-list h2 { padding: 0.35rem 0.45rem; }
+  .annex-main .channel-item { padding: 0.1rem 0.25rem; }
+  .annex-main .channel-federation-btn { margin-top: 0.9rem; width: 100%; text-align: left; }
+  .annex-main .message-view { padding: 1.4rem 1.5rem; }
+  .annex-main .message { max-width: min(76%, 760px); }
+  .annex-main .member-list { padding: 1rem 0.8rem; }
+  .annex-main > .status-bar { height: 36px; }
+}
+@media (max-width: 1100px) {
+  .annex-main .peer-item { flex-wrap: wrap; gap: 0.65rem; }
+  .annex-main .peer-trust { flex-wrap: wrap; }
+  .annex-main .annex-main-backdrop__monolith { right: 0; }
+}
+@media (max-width: 760px) {
+  .annex-main .header-tabs { padding: 0.15rem; }
+  .annex-main .tab-btn { padding: 0.3rem 0.7rem; }
+  .annex-main .channel-select { min-height: 28px; }
+  .annex-main .message-view { padding: 0.8rem; }
+  .annex-main .message { max-width: 90%; padding: 0.6rem 0.75rem; }
+  .annex-main .message-input-wrapper { margin: 0.25rem 0.65rem 0.65rem; }
+  .annex-main .channel-encryption-bar { padding: 0.5rem 3rem 0.5rem 0.75rem; }
+  .annex-main .federation-panel { padding: 1rem; }
+  .annex-main .call-grid { padding: 0.5rem; }
+  .annex-main .annex-main-backdrop__monolith { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .annex-main,
+  .annex-main *,
+  .annex-main *::before,
+  .annex-main *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (forced-colors: active) {
+  .annex-main-backdrop { display: none; }
+  .annex-main :is(button, input, select, textarea, a):focus-visible { outline: 2px solid Highlight; }
+}
+
+.annex-main .message-content.message-deleted-text { color: var(--ki-ink-3); }
+.annex-main .message:focus-within .reply-btn { opacity: 1; }
+@media (hover: none) {
+  .annex-main .message-actions,
+  .annex-main .reply-btn,
+  .annex-main .channel-action-btn { opacity: 1; }
+}
+
+/* Give channel names the full row; reveal channel actions over the right edge
+   on hover or keyboard focus. Join actions always remain visible. */
+@media (min-width: 761px) and (hover: hover) {
+  .annex-main .channel-item > .channel-actions {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    bottom: auto;
+    height: 30px;
+    padding: 0 3px 0 16px;
+    border-radius: 6px;
+    background: linear-gradient(90deg, transparent, #181416 16px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 160ms var(--ki-ease);
+    z-index: 1;
+  }
+  .annex-main .channel-item.active > .channel-actions {
+    background: linear-gradient(90deg, transparent, #2d1014 16px);
+  }
+  .annex-main .channel-item:hover > .channel-actions,
+  .annex-main .channel-item:focus-within > .channel-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .annex-main .channel-item > .channel-actions:has(.join-btn) {
+    position: static;
+    height: auto;
+    padding: 0;
+    background: none;
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (min-width: 1101px) {
+  
+  .annex-main .channel-encryption-bar { padding-inline: 1.25rem; padding-right: 3.4rem; gap: 0.4rem; }
+  .annex-main .channel-encryption-bar { padding-top: 0.55rem; padding-bottom: 0.55rem; }
+  .annex-main .channel-encryption-bar > :first-child { flex: 1 1 auto; }
+  .annex-main .channel-encryption-bar button { padding: 0.32rem 0.55rem; white-space: nowrap; }
+}
+.annex-main .annex-main-backdrop .annex-matrix-rain {
+  -webkit-mask-image: linear-gradient(90deg, rgba(0,0,0,.55), rgba(0,0,0,.3) 45%, rgba(0,0,0,.85) 100%);
+  mask-image: linear-gradient(90deg, rgba(0,0,0,.55), rgba(0,0,0,.3) 45%, rgba(0,0,0,.85) 100%);
+}
+
+
+/* Keep conversations and the composer reachable during a call. */
+.annex-main .voice-panel.connected {
+  max-height: 52vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+@media (min-width: 761px) {
+  .annex-main .call-grid[data-tiles="1"] .call-tile { aspect-ratio: 21 / 9; }
+}
+
+/* The composer draws one focus ring around the whole control. */
+.annex-main .message-input-wrapper .message-input > textarea:focus { outline: none; border-color: transparent; }
+.annex-main .message-input-wrapper .message-input > textarea:focus-visible:not(:disabled) { outline: none; border-color: transparent; }
+.annex-main { word-spacing: 0.06em; }
