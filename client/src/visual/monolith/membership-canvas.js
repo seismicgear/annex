@@ -27,12 +27,16 @@ export function createMembershipCanvas(canvas, { heroDetail = false } = {}) {
     ctx.drawImage(relief,0,0);ctx.restore();
   }
   function draw(item,state) {
+    const rawA=Array.isArray(state.groupAssembly)?(state.groupAssembly[item.group]??1):1;
+    const a=Math.max(0,Math.min(1,rawA));
+    if(a<=0.001)return;
+    const e=1-Math.pow(1-a,3);
     const pose=motion.pose(item.index);item.pose=pose;
     // Annual uses the same bounded energy range as the WebGL material. Keep
     // monthly drawing identical and retain rail phase while its light eases up.
     const annual=heroDetail?0:Math.max(0,Math.min(1,((state.energy??.28)-.28)/.3));
     const charge=1+annual*.34;
-    const scale=canvas.width/width, w=item.width*scale,h=item.height*scale;
+    const scale=canvas.width/width, w=item.width*scale*e,h=item.height*scale*e;
     const cx=item.x*canvas.width+pose.x*scale+state.pointer.x*2,cy=item.y*canvas.height+pose.y*scale+state.pointer.y*2;
     const yaw=item.yaw+Math.sin(state.time*.12+item.phase)*.025,roll=item.tilt+pose.roll;
     const rotate=([x,y,z=0])=>{

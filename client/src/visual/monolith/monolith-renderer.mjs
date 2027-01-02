@@ -88,7 +88,7 @@ void main(){
  p.x+=uPointer.x*.045*depth;p.y+=uPointer.y*.035*depth;
  vNormal=rotation*aNormal;vWorld=p;vUV=aUV;vSeed=phase;vDepth=depth;
  vBevel=aSurface.x;vFace=aSurface.y;
- float z=-p.z; if (aScale <= 0.001) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; return; }
+ float z=-p.z; if (aScale <= 0.001) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
  gl_Position=vec4(p.x/(${TAN.toFixed(7)}*(uViewport.x/uViewport.y)),p.y/${TAN.toFixed(7)},1.002*z-.2002,z);
 }`;
 
@@ -343,10 +343,11 @@ void main(){
  p.z+=cos(curl)*spread*.5+sin(seed*9.17)*age*.014;
  p.x+=uPointer.x*.045*depth;p.y+=uPointer.y*.035*depth;
  float z=-p.z;
+ if (aScale <= 0.001) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; return; }
  gl_Position=vec4(p.x/(${TAN.toFixed(7)}*(uViewport.x/uViewport.y)),p.y/${TAN.toFixed(7)},1.002*z-.2002,z);
  gl_PointSize=(2.5+depth*2.8+fract(seed*3.71))*uDpr;
  vGlyph=floor(mod(seed*11.+floor(uTime*.75+seed),48.));
- vAlpha=smoothstep(0.,.06,age)*pow(1.-age,1.65)*(.42+depth*.28+uEnergy*.25+uAudio.y*.32)*uMix;
+ vAlpha=smoothstep(0.,.06,age)*pow(1.-age,1.65)*(.42+depth*.28+uEnergy*.25+uAudio.y*.32)*uMix*aScale;
  vHalo=.18+uEnergy*.1+uAudio.z*.12;
 }`;
 const STEAM_FRAGMENT = `
