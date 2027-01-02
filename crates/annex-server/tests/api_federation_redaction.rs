@@ -7,6 +7,7 @@
 //! moderation), the freshness gate, receipt-ledger idempotency, and the
 //! actual tombstone effect (content blanked, audit fields kept).
 
+mod common;
 use annex_db::{create_pool, DbPool, DbRuntimeSettings};
 use annex_federation::FederatedRedactionEnvelope;
 use annex_identity::MerkleTree;
@@ -18,16 +19,16 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
-const REMOTE_ORIGIN: &str = "http://remote-server.com";
+const REMOTE_ORIGIN: &str = "https://remote-server.com";
 const CHANNEL_ID: &str = "chan-fed";
 const MESSAGE_ID: &str = "msg-remote-123";
 const SENDER: &str = "user-local-pseudo";
@@ -35,7 +36,8 @@ const SENDER: &str = "user-local-pseudo";
 struct Harness {
     app: axum::Router,
     pool: DbPool,
-    remote_key: SigningKey,
+    remote_state: Arc<AppState>,
+    local_state: Arc<AppState>,
 }
 
 /// Seeds a local server federated with one remote instance, a federated
@@ -56,7 +58,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
     let local_server_id = conn.last_insert_rowid();
 
     let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
-    let remote_key = SigningKey::generate(&mut csprng);
+    let remote_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key_hex = hex::encode(remote_key.verifying_key().as_bytes());
     conn.execute(
         "INSERT INTO instances (base_url, public_key, label, status) VALUES (?1, ?2, 'Remote', 'ACTIVE')",
@@ -116,7 +118,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: local_server_id,
-        signing_key: Arc::new(SigningKey::generate(&mut csprng)),
+        signing_key: common::default_test_signing_key(),
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: Arc::new(RwLock::new(policy)),
         rate_limiter: RateLimiter::new(),
@@ -145,10 +147,18 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
         metrics: Default::default(),
     };
 
+    let remote_pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
+    let mut remote_state = common::build_app_state(remote_pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    remote_state.signing_key = Arc::new(remote_key);
+    let remote_state = Arc::new(remote_state);
+    common::enroll_peer_authority(&state, &remote_state, REMOTE_ORIGIN);
+    let mut local_id_state = common::build_app_state(create_pool(":memory:", DbRuntimeSettings::default()).unwrap(), MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    local_id_state.signing_key = state.signing_key.clone();
     Harness {
         app: app(state),
         pool,
-        remote_key,
+        remote_state,
+        local_state: Arc::new(local_id_state),
     }
 }
 
@@ -158,7 +168,7 @@ fn now_iso() -> String {
 
 /// Builds a redaction envelope signed with `key`.
 fn signed_redaction(
-    key: &SigningKey,
+    peer: &AppState,
     redacted_by: &str,
     reason: &str,
     created_at: &str,
@@ -175,25 +185,33 @@ fn signed_redaction(
         signature: String::new(),
         created_at: created_at.to_string(),
     };
-    let sig = key.sign(redaction_signing_input(&envelope).as_bytes());
-    envelope.signature = hex::encode(sig.to_bytes());
+    envelope.signature = annex_server::federation_authority::sign(peer, "annex-federation", redaction_signing_input(&envelope).as_bytes()).unwrap();
     envelope
 }
 
 async fn post_redaction(
-    app: axum::Router,
+    h: &Harness,
     envelope: &FederatedRedactionEnvelope,
 ) -> axum::response::Response {
+    let wrapped = common::wrap_federation_request(&h.remote_state, &h.local_state, "/api/federation/redactions", &serde_json::to_string(envelope).unwrap());
     let mut request = Request::builder()
         .uri("/api/federation/redactions")
         .method("POST")
         .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(envelope).unwrap()))
+        .body(Body::from(wrapped))
         .unwrap();
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
-    app.oneshot(request).await.unwrap()
+    let resp = h.app.clone().oneshot(request).await.unwrap();
+    let http_status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(http_status, &bytes);
+    axum::response::Response::builder()
+        .status(StatusCode::from_u16(inner_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header("content-type", "application/json")
+        .body(Body::from(inner_body))
+        .unwrap()
 }
 
 fn message_state(pool: &DbPool) -> (String, Option<String>) {
@@ -220,9 +238,9 @@ fn redaction_receipt_count(pool: &DbPool) -> i64 {
 async fn valid_redaction_blanks_message_and_replay_is_idempotent() {
     let h = build_harness(true);
     h.pool.get().unwrap().execute("INSERT INTO message_edits (message_id,old_content) VALUES (?1,'earlier private content')", [MESSAGE_ID]).unwrap();
-    let envelope = signed_redaction(&h.remote_key, SENDER, "deleted", &now_iso());
+    let envelope = signed_redaction(&h.remote_state, SENDER, "deleted", &now_iso());
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -251,7 +269,7 @@ async fn valid_redaction_blanks_message_and_replay_is_idempotent() {
 
     // Replay of the identical envelope: 200, applied=false, no
     // duplicate receipt — outbox retries are safe.
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -264,11 +282,11 @@ async fn valid_redaction_blanks_message_and_replay_is_idempotent() {
 #[tokio::test]
 async fn tampered_signature_is_rejected() {
     let h = build_harness(true);
-    let mut envelope = signed_redaction(&h.remote_key, SENDER, "deleted", &now_iso());
+    let mut envelope = signed_redaction(&h.remote_state, SENDER, "deleted", &now_iso());
     // Mutate a signed field after signing.
     envelope.redacted_by = "attacker".to_string();
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     // InvalidSignature maps to 401, same as the message-envelope path.
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
@@ -283,9 +301,9 @@ async fn redaction_without_original_receipt_is_rejected() {
     // NOT delivered by this peer (e.g. locally authored). Only the
     // delivering peer may redact.
     let h = build_harness(false);
-    let envelope = signed_redaction(&h.remote_key, SENDER, "deleted", &now_iso());
+    let envelope = signed_redaction(&h.remote_state, SENDER, "deleted", &now_iso());
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, deleted_at) = message_state(&h.pool);
@@ -296,9 +314,9 @@ async fn redaction_without_original_receipt_is_rejected() {
 #[tokio::test]
 async fn non_sender_redactor_is_rejected_for_author_delete() {
     let h = build_harness(true);
-    let envelope = signed_redaction(&h.remote_key, "someone-else", "deleted", &now_iso());
+    let envelope = signed_redaction(&h.remote_state, "someone-else", "deleted", &now_iso());
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, _) = message_state(&h.pool);
@@ -311,9 +329,9 @@ async fn moderation_redaction_by_non_sender_is_accepted() {
     // govern it. A moderation redaction is accepted on the origin's
     // signature alone.
     let h = build_harness(true);
-    let envelope = signed_redaction(&h.remote_key, "remote-moderator", "moderation", &now_iso());
+    let envelope = signed_redaction(&h.remote_state, "remote-moderator", "moderation", &now_iso());
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let (content, deleted_at) = message_state(&h.pool);
@@ -328,9 +346,9 @@ async fn stale_created_at_is_rejected() {
         .checked_add_seconds(-7_200)
         .unwrap()
         .to_rfc3339_seconds();
-    let envelope = signed_redaction(&h.remote_key, SENDER, "deleted", &stale);
+    let envelope = signed_redaction(&h.remote_state, SENDER, "deleted", &stale);
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, _) = message_state(&h.pool);
@@ -340,9 +358,9 @@ async fn stale_created_at_is_rejected() {
 #[tokio::test]
 async fn invalid_reason_is_rejected() {
     let h = build_harness(true);
-    let envelope = signed_redaction(&h.remote_key, SENDER, "oops", &now_iso());
+    let envelope = signed_redaction(&h.remote_state, SENDER, "oops", &now_iso());
 
-    let response = post_redaction(h.app.clone(), &envelope).await;
+    let response = post_redaction(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, _) = message_state(&h.pool);
@@ -401,6 +419,7 @@ async fn relay_redaction_enqueues_prefixed_outbox_rows() {
     // derive from different signing keys, so decrypting with the wrong one
     // silently yields the ciphertext unchanged and the parse below would fail
     // in a way that looks like a serialisation bug.
+    common::ensure_test_authority(&state);
     let relay_cipher = state.message_cipher();
 
     relay_redaction(

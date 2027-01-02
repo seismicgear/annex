@@ -371,7 +371,7 @@ impl Pair {
             state.signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]));
             state.federation_config.allow_private_peer_addresses = true;
             state.membership_vkey_v2 = Some(Arc::new(
-                annex_identity::zk::parse_verification_key(&vectors["vkey"].to_string()).unwrap(),
+                annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"),
             ));
             *state.public_url.write().unwrap() = url.into();
             Arc::new(state)
@@ -819,6 +819,7 @@ fn genuine_human_attestation_grants_no_channel_membership_role_or_bearer() {
     let receipt = p.accept(&request).unwrap();
     receipt
         .verify(
+            &p.authority,
             &request,
             &hex::encode(p.authority.signing_key.verifying_key().to_bytes()),
         )
@@ -1324,6 +1325,7 @@ async fn actual_http_reconciliation_keeps_origin_attachment_bytes_and_associatio
             )
             .unwrap();
             authority::verify_event(
+                &p.pair.authority,
                 &authority::binding(&tx, &p.pair.authority, "shared").unwrap(),
                 &event,
             )

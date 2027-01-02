@@ -113,9 +113,7 @@ with pathlib.Path(__file__).with_name('provider-calls.jsonl').open('a', encoding
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -144,6 +142,7 @@ with pathlib.Path(__file__).with_name('provider-calls.jsonl').open('a', encoding
         metrics: Default::default(),
     };
 
+    common::ensure_test_authority(&state);
     (app(state.clone()), pool, Arc::new(state))
 }
 
@@ -533,9 +532,7 @@ async fn test_voice_intent_tts_profile_not_found() {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -563,6 +560,8 @@ async fn test_voice_intent_tts_profile_not_found() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+
+    common::ensure_test_authority(&state);
 
     // Seed agent and channel
     {

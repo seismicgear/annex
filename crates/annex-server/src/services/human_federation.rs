@@ -303,7 +303,7 @@ pub async fn receive(
             .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let receipt = accept(&tx, &state, &request)?;
-        crate::federation_authority::before_commit(&state)?;tx.commit()?;
+        crate::federation_authority::before_commit_on(&tx, &state)?;tx.commit()?;
         Ok(receipt)
     })
     .await

@@ -10,8 +10,8 @@ use annex_types::ServerPolicy;
 use ed25519_dalek::SigningKey;
 use std::sync::{Arc, Mutex, RwLock};
 
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 fn build_state(pool: annex_db::DbPool, local_server_id: i64) -> AppState {

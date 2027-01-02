@@ -73,10 +73,13 @@ fn structural(c:&DeviceCertificate,pid:&str)->Result<(),E2eError>{
 // structural() independently binds all five public inputs before this function.
 const PROOF_CACHE_ENTRIES:usize=256;
 static PROOF_MATH:OnceLock<Mutex<VecDeque<(String,String)>>>=OnceLock::new();
+static PROOF_VERIFY_LOCK:OnceLock<Mutex<()>>=OnceLock::new();
 fn verify_full(c:&DeviceCertificate,value:&Value)->Result<(),E2eError>{
     if proof_digest(value)?!=c.proof.sha256{return Err(invalid());}
     let key=(body_digest(c),c.proof.sha256.clone());
     let cache=PROOF_MATH.get_or_init(||Mutex::new(VecDeque::new()));
+    if cache.lock().map_err(mapped)?.contains(&key){return Ok(());}
+    let _verify_guard=PROOF_VERIFY_LOCK.get_or_init(||Mutex::new(())).lock().unwrap_or_else(|e|e.into_inner());
     if cache.lock().map_err(mapped)?.contains(&key){return Ok(());}
     let signals=c.public_signals.iter().map(|value|zk::parse_canonical_fr_hex(value).map(|field|field.to_string()).map_err(mapped)).collect::<Result<Vec<_>,_>>()?;
     if !zk::verify_stark_proof(value,&signals,Circuit::MembershipV2).map_err(mapped)?{return Err(invalid());}

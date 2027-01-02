@@ -15,7 +15,7 @@
 mod common;
 
 use annex_db::{create_pool, DbRuntimeSettings};
-use annex_identity::zk::{parse_verification_key, Bn254, VerifyingKey};
+use annex_identity::zk::{proof_descriptor, Circuit, ProofDescriptor};
 use annex_identity::{generate_commitment, MerkleTree, RoleCode};
 use annex_server::{api::GetPathResponse, app, middleware::RateLimiter, AppState};
 use annex_types::ServerPolicy;
@@ -58,13 +58,8 @@ fn zk_dir() -> PathBuf {
 
 /// Loads a required real circuit key. None is reserved for deliberately
 /// unconfigured endpoint tests.
-fn load_circuit_vkey(name: &str) -> Option<Arc<VerifyingKey<Bn254>>> {
-    let path = zk_dir().join("keys").join(format!("{name}_vkey.json"));
-    let json = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("required circuit key {}: {error}", path.display()));
-    let vk =
-        parse_verification_key(&json).expect("required circuit verification key must be valid");
-    Some(Arc::new(vk))
+fn load_circuit_vkey(circuit: Circuit) -> Option<Arc<ProofDescriptor>> {
+    Some(Arc::new(proof_descriptor(circuit).expect("required circuit proof descriptor")))
 }
 
 /// Builds an AppState. When `with_circuits` is true, loads the three real
@@ -73,9 +68,9 @@ fn build_state(pool: annex_db::DbPool, tree: MerkleTree, with_circuits: bool) ->
     let (channel_eligibility_vkey, link_pseudonyms_vkey, federation_attestation_vkey) =
         if with_circuits {
             (
-                load_circuit_vkey("channel_eligibility"),
-                load_circuit_vkey("link_pseudonyms"),
-                load_circuit_vkey("federation_attestation"),
+                load_circuit_vkey(Circuit::ChannelEligibility),
+                load_circuit_vkey(Circuit::LinkPseudonyms),
+                load_circuit_vkey(Circuit::FederationAttestation),
             )
         } else {
             (None, None, None)
@@ -121,48 +116,13 @@ fn build_state(pool: annex_db::DbPool, tree: MerkleTree, with_circuits: bool) ->
     }
 }
 
-/// Executes real Groth16 proving; missing prerequisites and child failures fail.
-fn snarkjs_prove(circuit_wasm_dir: &str, circuit: &str, input: &Value) -> (Value, Vec<String>) {
-    let zk = zk_dir();
-    let cli = zk.join("node_modules/snarkjs/build/cli.cjs");
-    let wasm = zk
-        .join("build")
-        .join(circuit_wasm_dir)
-        .join(format!("{circuit}.wasm"));
-    let zkey = zk.join("keys").join(format!("{circuit}_final.zkey"));
-    for path in [&cli, &wasm, &zkey] {
-        assert!(path.is_file(), "real proof prerequisite missing: {}; install the pinned ZK artifacts and npm dependencies", path.display());
-    }
-    let temp = tempfile::tempdir().expect("create isolated circuit proof directory");
-    let input_path = temp.path().join("input.json");
-    let proof_path = temp.path().join("proof.json");
-    let public_path = temp.path().join("public.json");
-    std::fs::write(&input_path, input.to_string()).expect("write real proof input");
-    let output = Command::new("node")
-        .arg(cli)
-        .arg("groth16")
-        .arg("fullprove")
-        .arg(&input_path)
-        .arg(&wasm)
-        .arg(&zkey)
-        .arg(&proof_path)
-        .arg(&public_path)
-        .current_dir(&zk)
-        .output()
-        .expect("node must execute the real snarkjs proof generator");
-    assert!(
-        output.status.success(),
-        "real {circuit} proof generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let proof =
-        serde_json::from_str(&std::fs::read_to_string(&proof_path).expect("read generated proof"))
-            .expect("generated proof must be JSON");
-    let signals = serde_json::from_str(
-        &std::fs::read_to_string(&public_path).expect("read generated public signals"),
-    )
-    .expect("generated public signals must be decimal strings");
-    (proof, signals)
+/// Executes real Plonky3 STARK proving via annex-membership-proof.
+fn stark_prove(circuit: Circuit, input: &Value) -> (Value, Vec<String>) {
+    static PROVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = PROVE_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let proved = annex_membership_proof::prove(circuit, input)
+        .unwrap_or_else(|e| panic!("real {circuit:?} STARK proof generation failed: {e}"));
+    (serde_json::to_value(proved.proof).expect("serialize proof"), proved.public_signals)
 }
 
 /// Registers an identity and returns `(app, commitment_hex, GetPathResponse)`.
@@ -178,7 +138,9 @@ async fn setup_registered(with_circuits: bool) -> (axum::Router, String, GetPath
     drop(conn);
 
     let tree = MerkleTree::new(20).unwrap();
-    let app = app(build_state(pool, tree, with_circuits));
+    let state = build_state(pool, tree, with_circuits);
+    common::ensure_test_authority(&state);
+    let app = app(state);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 12345));
 
     let role_code = RoleCode::Human; // 1
@@ -240,15 +202,15 @@ async fn channel_eligibility_valid_and_negatives() {
 
     let input = serde_json::json!({
         "sk": num_bigint::BigInt::parse_bytes(SK_HEX.as_bytes(), 16).unwrap().to_string(),
-        "roleCode": RoleCode::Human as u8,
-        "nodeId": NODE_ID,
-        "leafIndex": path.leaf_index,
+        "roleCode": (RoleCode::Human as u8).to_string(),
+        "nodeId": NODE_ID.to_string(),
+        "leafIndex": path.leaf_index.to_string(),
         "pathElements": path.path_elements.iter().map(|s| format!("0x{s}")).collect::<Vec<_>>(),
-        "pathIndexBits": path.path_indices,
-        "requiredRoleCode": RoleCode::Human as u8,
+        "pathIndexBits": path.path_indices.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        "requiredRoleCode": (RoleCode::Human as u8).to_string(),
         "channelTopicHash": channel_topic_hash,
     });
-    let (proof, signals) = snarkjs_prove("channel_eligibility_js", "channel_eligibility", &input);
+    let (proof, signals) = stark_prove(Circuit::ChannelEligibility, &input);
     assert_eq!(signals.len(), 4, "eligibility publicSignals length");
 
     // Valid: 200.
@@ -318,7 +280,7 @@ async fn link_pseudonyms_valid() {
         "topicHashA": topic_hash_decimal(topic_a),
         "topicHashB": topic_hash_decimal(topic_b),
     });
-    let (proof, signals) = snarkjs_prove("link_pseudonyms_js", "link_pseudonyms", &input);
+    let (proof, signals) = stark_prove(Circuit::LinkPseudonyms, &input);
     assert_eq!(signals.len(), 4);
 
     let (status, body) = post_json(
@@ -373,18 +335,14 @@ async fn federation_attestation_valid() {
 
     let input = serde_json::json!({
         "sk": num_bigint::BigInt::parse_bytes(SK_HEX.as_bytes(), 16).unwrap().to_string(),
-        "roleCode": RoleCode::Human as u8,
-        "nodeId": NODE_ID,
-        "leafIndex": path.leaf_index,
+        "roleCode": (RoleCode::Human as u8).to_string(),
+        "nodeId": NODE_ID.to_string(),
+        "leafIndex": path.leaf_index.to_string(),
         "pathElements": path.path_elements.iter().map(|s| format!("0x{s}")).collect::<Vec<_>>(),
-        "pathIndexBits": path.path_indices,
+        "pathIndexBits": path.path_indices.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
         "federationContextHash": topic_hash_decimal(context),
     });
-    let (proof, signals) = snarkjs_prove(
-        "federation_attestation_js",
-        "federation_attestation",
-        &input,
-    );
+    let (proof, signals) = stark_prove(Circuit::FederationAttestation, &input);
     assert_eq!(signals.len(), 3);
 
     let (status, body) = post_json(

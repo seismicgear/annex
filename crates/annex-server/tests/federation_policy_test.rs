@@ -1,6 +1,6 @@
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_identity::{
-    zk::{G1Affine, G2Affine, VerifyingKey},
     MerkleTree,
 };
 use annex_server::{
@@ -13,19 +13,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tempfile::NamedTempFile;
 use tokio::sync::broadcast;
 
-fn load_dummy_vkey() -> Arc<VerifyingKey<annex_identity::zk::Bn254>> {
-    let g1 = G1Affine::default();
-    let g2 = G2Affine::default();
-
-    let vk = VerifyingKey {
-        alpha_g1: g1,
-        beta_g2: g2,
-        gamma_g2: g2,
-        delta_g2: g2,
-        gamma_abc_g1: vec![g1; 1],
-    };
-
-    Arc::new(vk)
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 #[tokio::test]
@@ -93,9 +82,7 @@ async fn test_recalculate_federation_agreements() {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -125,6 +112,8 @@ async fn test_recalculate_federation_agreements() {
         shutdown: Default::default(),
         metrics: Default::default(),
     });
+
+    common::ensure_test_authority(&state);
 
     // 3. Verify Initial State (No change expected)
     recalculate_federation_agreements(state.clone())

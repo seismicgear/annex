@@ -35,8 +35,14 @@ impl Fixture {
             annex_identity::MerkleTree::new(20).unwrap(),
             annex_types::ServerPolicy::default(),
         );
+        let seed_bytes: [u8; 32] = hex::decode(document["authority"]["server_ed25519_seed_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        state.signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&seed_bytes));
+        common::install_fixture_authority(&state, &document["authority"]);
         state.membership_vkey_v2 = Some(Arc::new(
-            annex_identity::zk::parse_verification_key(&verifier["vkey"].to_string()).unwrap(),
+            annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).unwrap(),
         ));
         let f = Self {
             state: Arc::new(state),
@@ -61,16 +67,13 @@ impl Fixture {
                         f.document["events"][i]["operation"]["certificate"].clone(),
                     )
                     .unwrap();
-                let digest = annex_server::device_certificates::verify_certificate(
-                    &cert,
-                    &cert.server_identity,
-                    &cert.pseudonym_id,
-                    f.state.membership_vkey_v2.as_ref().unwrap(),
-                )
-                .unwrap();
+                let proof = &f.document["proofs"][&cert.proof.sha256];
+                annex_server::device_certificates::retain_proof(&conn, &f.state, &cert, proof).unwrap();
+                annex_server::device_certificates::prepare_issuance_proof(&f.state, &cert, proof).unwrap();
+                let digest = annex_server::device_certificates::certificate_digest(&cert);
                 conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,can_moderate) VALUES(1,?1,'HUMAN',?2)",params![cert.pseudonym_id,i==0]).unwrap();
                 conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,?1,?2)",params![f.channel(),cert.pseudonym_id]).unwrap();
-                conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,?5)",params![cert.pseudonym_id,cert.device_id,cert.x25519_pub_hex,serde_json::to_string(&cert).unwrap(),digest]).unwrap();
+                conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,ml_kem768_pub_hex,crypto_version,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,2,?5,?6)",params![cert.pseudonym_id,cert.device_id,cert.x25519_pub_hex,cert.ml_kem768_pub_hex,serde_json::to_string(&cert).unwrap(),digest]).unwrap();
             }
             // The independently signed authorization targets revision two: seed
             // an empty epoch state, then let the two actual events advance it.
@@ -108,7 +111,7 @@ impl Fixture {
     fn request(&self) -> e2e::PostWrapsRequest {
         let bundle = &self.document["authorizations"][0];
         let r = &bundle["receipt"];
-        serde_json::from_value(json!({"version":2,"operation":r["operation"],"expected_revision":r["expected_revision"],"epoch":r["epoch"],"key_id":r["key_id"],"sender_device_id":r["sender_device_id"],"wraps":bundle["wraps"],"authorization":{"manifest_seq":r["manifest_seq"],"manifest_hash":r["manifest_hash"],"signature_hex":r["signature_hex"]}})).unwrap()
+        serde_json::from_value(json!({"version":2,"operation":r["operation"],"expected_revision":r["expected_revision"],"epoch":r["epoch"],"key_id":r["key_id"],"sender_device_id":r["sender_device_id"],"wraps":bundle["wraps"],"authorization":{"manifest_seq":r["manifest_seq"],"manifest_hash":r["manifest_hash"],"signature_hex":r["signature_hex"],"ml_dsa87_signature_hex":r["ml_dsa87_signature_hex"]}})).unwrap()
     }
     fn commit(&self, request: &e2e::PostWrapsRequest) -> Result<Value, e2e::E2eError> {
         commit(
@@ -166,7 +169,7 @@ fn genuine_signed_commit_has_one_database_cas_winner_and_preserves_receipt_and_n
         })
         .collect();
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "results: {results:?}");
     assert_eq!(
         results
             .iter()

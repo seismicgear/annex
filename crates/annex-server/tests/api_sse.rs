@@ -1,5 +1,4 @@
 use annex_db::{create_pool, run_migrations, DbRuntimeSettings};
-use annex_identity::zk::{G1Affine, G2Affine, VerifyingKey};
 use annex_identity::{create_platform_identity, RoleCode};
 use annex_server::{app, middleware, AppState};
 use annex_types::ServerPolicy;
@@ -25,13 +24,7 @@ async fn test_sse_presence_stream() {
 
     // 2. Setup AppState
     let tree = annex_identity::MerkleTree::new(20).unwrap();
-    let vk = VerifyingKey {
-        alpha_g1: G1Affine::default(),
-        beta_g2: G2Affine::default(),
-        gamma_g2: G2Affine::default(),
-        delta_g2: G2Affine::default(),
-        gamma_abc_g1: vec![G1Affine::default()],
-    };
+    let vk = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
     let (presence_tx, _) = tokio::sync::broadcast::channel(100);
 
     let state = AppState {

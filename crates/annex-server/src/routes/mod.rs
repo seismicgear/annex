@@ -512,15 +512,18 @@ pub fn app(state: AppState) -> Router {
         // Capability / linkage / federation ZK circuits (AUDIT P4-ID-1).
         .route(
             "/api/zk/channel-eligibility",
-            post(api_zk_circuits::channel_eligibility_handler),
+            post(api_zk_circuits::channel_eligibility_handler)
+                .layer(DefaultBodyLimit::max(annex_identity::zk::MAX_PROOF_WIRE_BYTES + 64 * 1024)),
         )
         .route(
             "/api/zk/link-pseudonyms",
-            post(api_zk_circuits::link_pseudonyms_handler),
+            post(api_zk_circuits::link_pseudonyms_handler)
+                .layer(DefaultBodyLimit::max(annex_identity::zk::MAX_PROOF_WIRE_BYTES + 64 * 1024)),
         )
         .route(
             "/api/zk/federation-attestation",
-            post(api_zk_circuits::federation_attestation_handler),
+            post(api_zk_circuits::federation_attestation_handler)
+                .layer(DefaultBodyLimit::max(annex_identity::zk::MAX_PROOF_WIRE_BYTES + 64 * 1024)),
         )
         .route(
             "/api/session/refresh",

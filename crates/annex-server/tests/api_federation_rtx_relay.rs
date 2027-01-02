@@ -11,6 +11,7 @@
 //! - Various rejection cases work correctly (unknown server, no agreement,
 //!   invalid signature, insufficient scope, etc.).
 
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_federation::FederatedRtxEnvelope;
 use annex_identity::MerkleTree;
@@ -33,8 +34,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 struct TestEnv {
@@ -43,9 +44,10 @@ struct TestEnv {
     remote_instance_id: i64,
     remote_signing_key: SigningKey,
     state: AppState,
+    peer_state: AppState,
 }
 
-fn setup_test_env(transfer_scope: &str) -> TestEnv {
+async fn setup_test_env(transfer_scope: &str) -> TestEnv {
     let pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
     let conn = pool.get().unwrap();
     annex_db::run_migrations(&conn).unwrap();
@@ -65,13 +67,12 @@ fn setup_test_env(transfer_scope: &str) -> TestEnv {
     let local_server_id = conn.last_insert_rowid();
 
     // Seed remote instance
-    let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
-    let remote_signing_key = SigningKey::generate(&mut csprng);
+    let remote_signing_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
 
     conn.execute(
-        "INSERT INTO instances (base_url, public_key, label, status) VALUES ('http://remote-server.com', ?1, 'Remote Server', 'ACTIVE')",
+        "INSERT INTO instances (base_url, public_key, label, status) VALUES ('https://remote-server.com', ?1, 'Remote Server', 'ACTIVE')",
         rusqlite::params![remote_public_key_hex],
     ).unwrap();
     let remote_instance_id = conn.last_insert_rowid();
@@ -88,7 +89,7 @@ fn setup_test_env(transfer_scope: &str) -> TestEnv {
     drop(conn);
 
     let tree = MerkleTree::new(20).unwrap();
-    let local_signing_key = Arc::new(SigningKey::generate(&mut csprng));
+    let local_signing_key = common::default_test_signing_key();
 
     let state = AppState {
         pool: pool.clone(),
@@ -101,7 +102,7 @@ fn setup_test_env(transfer_scope: &str) -> TestEnv {
         server_id: local_server_id,
         signing_key: local_signing_key.clone(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
-            "http://localhost:3000".to_string(),
+            "https://local-server.example.com".to_string(),
         )),
         policy: Arc::new(RwLock::new(policy)),
         rate_limiter: RateLimiter::new(),
@@ -130,12 +131,18 @@ fn setup_test_env(transfer_scope: &str) -> TestEnv {
         metrics: Default::default(),
     };
 
+    let mut peer_state = state.clone();
+    peer_state.signing_key = common::default_test_peer_signing_key();
+    peer_state.public_url = std::sync::Arc::new(std::sync::RwLock::new("https://remote-server.com".to_string()));
+    common::enroll_peer_authority(&state, &peer_state, "https://remote-server.com");
+
     TestEnv {
         pool,
         local_server_id,
         remote_instance_id,
         remote_signing_key,
         state,
+        peer_state,
     }
 }
 
@@ -143,7 +150,7 @@ fn make_bundle(bundle_id: &str) -> ReflectionSummaryBundle {
     ReflectionSummaryBundle {
         bundle_id: bundle_id.to_string(),
         source_pseudonym: "agent-remote".to_string(),
-        source_server: "http://remote-server.com".to_string(),
+        source_server: "https://remote-server.com".to_string(),
         domain_tags: vec!["rust".to_string(), "systems".to_string()],
         summary: "Rust's ownership model prevents data races.".to_string(),
         reasoning_chain: Some("Step 1: ownership; Step 2: borrow checker.".to_string()),
@@ -155,6 +162,7 @@ fn make_bundle(bundle_id: &str) -> ReflectionSummaryBundle {
 }
 
 fn sign_envelope(
+    peer_state: Option<&AppState>,
     signing_key: &SigningKey,
     bundle: &ReflectionSummaryBundle,
     relaying_server: &str,
@@ -169,19 +177,26 @@ fn sign_envelope(
         relay_path,
         &content_hash,
     );
+    if let Some(ps) = peer_state {
+        if signing_key.to_bytes() == ps.signing_key.to_bytes() {
+            return annex_server::federation_authority::sign(ps, "annex-federation", payload.as_bytes()).unwrap();
+        }
+    }
     let signature = signing_key.sign(payload.as_bytes());
     hex::encode(signature.to_bytes())
 }
 
 fn build_envelope(
+    peer_state: &AppState,
     bundle: ReflectionSummaryBundle,
     signing_key: &SigningKey,
 ) -> FederatedRtxEnvelope {
-    let relaying_server = "http://remote-server.com";
+    let relaying_server = "https://remote-server.com";
     let origin_server = bundle.source_server.clone();
     let relay_path = vec![relaying_server.to_string()];
 
     let signature = sign_envelope(
+        Some(peer_state),
         signing_key,
         &bundle,
         relaying_server,
@@ -209,16 +224,28 @@ fn build_envelope(
     }
 }
 
-fn build_request(envelope: &FederatedRtxEnvelope) -> Request<Body> {
+fn build_request(env: &TestEnv, envelope: &FederatedRtxEnvelope) -> Request<Body> {
+    let raw = serde_json::to_string(envelope).unwrap();
+    let wrapped = common::wrap_federation_request(&env.peer_state, &env.state, "/api/federation/rtx", &raw);
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
     let mut req = Request::builder()
         .uri("/api/federation/rtx")
         .method("POST")
         .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(envelope).unwrap()))
+        .body(Body::from(wrapped))
         .unwrap();
     req.extensions_mut().insert(ConnectInfo(addr));
     req
+}
+
+async fn unwrap_fed(resp: axum::http::Response<Body>) -> axum::http::Response<Body> {
+    let hs = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(hs, &bytes);
+    axum::http::Response::builder()
+        .status(StatusCode::from_u16(inner_status).unwrap())
+        .body(Body::from(inner_body))
+        .unwrap()
 }
 
 async fn response_body(response: axum::http::Response<Body>) -> Value {
@@ -284,14 +311,14 @@ fn create_subscription(
 
 #[tokio::test]
 async fn test_receive_federated_rtx_success() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-fed-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response_body(response).await;
@@ -320,8 +347,8 @@ async fn test_receive_federated_rtx_success() {
     assert!(provenance.is_some(), "provenance should be stored");
 
     let prov: BundleProvenance = serde_json::from_str(provenance.as_ref().unwrap()).unwrap();
-    assert_eq!(prov.origin_server, "http://remote-server.com");
-    assert_eq!(prov.relay_path, vec!["http://remote-server.com"]);
+    assert_eq!(prov.origin_server, "https://remote-server.com");
+    assert_eq!(prov.relay_path, vec!["https://remote-server.com"]);
     assert_eq!(prov.bundle_id, "bundle-fed-001");
 
     // Verify transfer log entry
@@ -337,14 +364,14 @@ async fn test_receive_federated_rtx_success() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_strips_reasoning_for_reflection_scope() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-scope-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     // Verify reasoning_chain was stripped
@@ -364,14 +391,14 @@ async fn test_receive_federated_rtx_strips_reasoning_for_reflection_scope() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_preserves_reasoning_for_full_scope() {
-    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE");
+    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-full-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     // Verify reasoning_chain is preserved
@@ -391,17 +418,17 @@ async fn test_receive_federated_rtx_preserves_reasoning_for_full_scope() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_delivers_to_accepting_subscribers() {
-    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE");
+    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE").await;
     register_local_agent(&env, "agent-local-sub", "REFLECTION_SUMMARIES_ONLY");
     create_subscription(&env, "agent-local-sub", true, &[]);
 
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-deliver-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response_body(response).await;
@@ -424,17 +451,17 @@ async fn test_receive_federated_rtx_delivers_to_accepting_subscribers() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_skips_non_federated_subscribers() {
-    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE");
+    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE").await;
     register_local_agent(&env, "agent-nofed", "REFLECTION_SUMMARIES_ONLY");
     create_subscription(&env, "agent-nofed", false, &[]); // accept_federated = false
 
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-nofed-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response_body(response).await;
@@ -446,17 +473,17 @@ async fn test_receive_federated_rtx_skips_non_federated_subscribers() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_respects_domain_filters() {
-    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE");
+    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE").await;
     register_local_agent(&env, "agent-filter", "REFLECTION_SUMMARIES_ONLY");
     create_subscription(&env, "agent-filter", true, &["python", "ml"]); // doesn't match "rust", "systems"
 
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-filter-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response_body(response).await;
@@ -472,20 +499,20 @@ async fn test_receive_federated_rtx_respects_domain_filters() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_idempotent_on_duplicate() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-dup-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
 
     // First request
-    let req1 = build_request(&envelope);
-    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    let req1 = build_request(&env, &envelope);
+    let resp1 = unwrap_fed(app.clone().oneshot(req1).await.unwrap()).await;
     assert_eq!(resp1.status(), StatusCode::OK);
 
     // Second request (same bundle_id)
-    let req2 = build_request(&envelope);
-    let resp2 = app.oneshot(req2).await.unwrap();
+    let req2 = build_request(&env, &envelope);
+    let resp2 = unwrap_fed(app.oneshot(req2).await.unwrap()).await;
     assert_eq!(resp2.status(), StatusCode::OK);
 
     let body = response_body(resp2).await;
@@ -508,14 +535,14 @@ async fn test_receive_federated_rtx_idempotent_on_duplicate() {
 
 #[tokio::test]
 async fn authenticated_duplicate_with_changed_content_is_not_an_idempotent_retry() {
-    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE");
+    let env = setup_test_env("FULL_KNOWLEDGE_BUNDLE").await;
     let router = app(env.state.clone());
     let original = make_bundle("bundle-conflicting-duplicate");
-    let envelope = build_envelope(original.clone(), &env.remote_signing_key);
+    let envelope = build_envelope(&env.peer_state, original.clone(), &env.remote_signing_key);
     assert_eq!(
         router
             .clone()
-            .oneshot(build_request(&envelope))
+            .oneshot(build_request(&env, &envelope))
             .await
             .unwrap()
             .status(),
@@ -525,16 +552,16 @@ async fn authenticated_duplicate_with_changed_content_is_not_an_idempotent_retry
     altered.summary.push_str(" Changed after receipt.");
     // The immediate relay can sign another envelope, but cannot turn a changed
     // version of an already accepted bundle into an acknowledged retry.
-    let resigned = build_envelope(altered, &env.remote_signing_key);
+    let resigned = build_envelope(&env.peer_state, altered, &env.remote_signing_key);
     let response = router
         .clone()
-        .oneshot(build_request(&resigned))
+        .oneshot(build_request(&env, &resigned))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         router
-            .oneshot(build_request(&envelope))
+            .oneshot(build_request(&env, &envelope))
             .await
             .unwrap()
             .status(),
@@ -563,13 +590,13 @@ async fn authenticated_duplicate_with_changed_content_is_not_an_idempotent_retry
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_unknown_server() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-unknown-001");
     let provenance = BundleProvenance {
-        origin_server: "http://unknown-server.com".to_string(),
-        relay_path: vec!["http://unknown-server.com".to_string()],
+        origin_server: "https://unknown-server.com".to_string(),
+        relay_path: vec!["https://unknown-server.com".to_string()],
         bundle_id: bundle.bundle_id.clone(),
         hops: Vec::new(),
         origin: None,
@@ -578,12 +605,12 @@ async fn test_receive_federated_rtx_rejects_unknown_server() {
     let envelope = FederatedRtxEnvelope {
         bundle,
         provenance,
-        relaying_server: "http://unknown-server.com".to_string(),
+        relaying_server: "https://unknown-server.com".to_string(),
         signature: "deadbeef".to_string(),
     };
 
-    let req = build_request(&envelope);
-    let response = app.oneshot(req).await.unwrap();
+    let req = build_request(&env, &envelope);
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::NOT_FOUND,
@@ -593,14 +620,14 @@ async fn test_receive_federated_rtx_rejects_unknown_server() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_no_transfer_scope() {
-    let env = setup_test_env("NO_TRANSFER");
+    let env = setup_test_env("NO_TRANSFER").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-notransfer-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::FORBIDDEN,
@@ -610,17 +637,17 @@ async fn test_receive_federated_rtx_rejects_no_transfer_scope() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_invalid_signature() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let bundle = make_bundle("bundle-badsig-001");
 
     // Sign with a different key (not the remote instance's key)
     let wrong_key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
-    let envelope = build_envelope(bundle, &wrong_key);
+    let envelope = build_envelope(&env.peer_state, bundle, &wrong_key);
 
-    let req = build_request(&envelope);
-    let response = app.oneshot(req).await.unwrap();
+    let req = build_request(&env, &envelope);
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::UNAUTHORIZED, // FederationError::InvalidSignature maps to 401
@@ -630,7 +657,7 @@ async fn test_receive_federated_rtx_rejects_invalid_signature() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_content_tampering() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     // The origin signs the bundle, then a relaying / man-in-the-middle peer
@@ -638,11 +665,11 @@ async fn test_receive_federated_rtx_rejects_content_tampering() {
     // signing payload binds a hash of the content, so the receiver recomputes
     // the hash from the tampered bundle and verification must fail.
     let bundle = make_bundle("bundle-tamper-001");
-    let mut envelope = build_envelope(bundle, &env.remote_signing_key);
+    let mut envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
     envelope.bundle.summary = "TAMPERED: undisclosed prohibited content".to_string();
 
-    let req = build_request(&envelope);
-    let response = app.oneshot(req).await.unwrap();
+    let req = build_request(&env, &envelope);
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::UNAUTHORIZED,
@@ -652,7 +679,7 @@ async fn test_receive_federated_rtx_rejects_content_tampering() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_inactive_instance() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
 
     // Mark instance as INACTIVE
     {
@@ -666,10 +693,10 @@ async fn test_receive_federated_rtx_rejects_inactive_instance() {
 
     let app = app(env.state.clone());
     let bundle = make_bundle("bundle-inactive-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::FORBIDDEN,
@@ -679,7 +706,7 @@ async fn test_receive_federated_rtx_rejects_inactive_instance() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_no_agreement() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
 
     // Deactivate federation agreement
     {
@@ -693,10 +720,10 @@ async fn test_receive_federated_rtx_rejects_no_agreement() {
 
     let app = app(env.state.clone());
     let bundle = make_bundle("bundle-noagree-001");
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::FORBIDDEN,
@@ -706,16 +733,16 @@ async fn test_receive_federated_rtx_rejects_no_agreement() {
 
 #[tokio::test]
 async fn test_receive_federated_rtx_rejects_empty_summary() {
-    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY");
+    let env = setup_test_env("REFLECTION_SUMMARIES_ONLY").await;
     let app = app(env.state.clone());
 
     let mut bundle = make_bundle("bundle-nosummary-001");
     bundle.summary = String::new();
 
-    let envelope = build_envelope(bundle, &env.remote_signing_key);
-    let req = build_request(&envelope);
+    let envelope = build_envelope(&env.peer_state, bundle, &env.remote_signing_key);
+    let req = build_request(&env, &envelope);
 
-    let response = app.oneshot(req).await.unwrap();
+    let response = unwrap_fed(app.oneshot(req).await.unwrap()).await;
     assert_eq!(
         response.status(),
         StatusCode::FORBIDDEN,

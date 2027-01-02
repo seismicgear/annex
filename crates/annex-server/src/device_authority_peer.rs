@@ -139,8 +139,108 @@ impl PeerAuthorityLease<'_>{
 pub fn for_identity(state:&AppState,identity:&str,purpose:&str)->Result<Arc<PeerAuthority>>{
     if !device_authority::PURPOSES.contains(&purpose){bail!("unknown peer authority purpose");}
     let local=device_authority::current(state)?;
+    #[cfg(test)]
+    if let Some(cached) = TEST_PEERS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+        .lock().unwrap()
+        .get(&(local.server_identity().to_string(), identity.to_string(), purpose.to_string()))
+        .cloned()
+    {
+        return Ok(cached);
+    }
     let configuration=std::env::var_os("ANNEX_DEVICE_PEER_CONFIG").context("independent remote issuer configuration is required")?;
     Ok(Arc::new(PeerAuthority::open(Path::new(&configuration),local.server_identity(),identity,purpose)?))
+}
+
+#[cfg(test)]
+static TEST_PEERS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<(String, String, String), Arc<PeerAuthority>>>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static TEST_PEER_DIRS: std::sync::OnceLock<std::sync::Mutex<Vec<tempfile::TempDir>>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub fn install_test_peer(local_identity: &str, peer_auth: &serde_json::Value) -> Result<()> {
+    install_test_peer_with_url(local_identity, peer_auth, "https://peer.test")
+}
+
+#[cfg(test)]
+pub fn install_test_peer_with_url(local_identity: &str, peer_auth: &serde_json::Value, base_url: &str) -> Result<()> {
+    let peer_identity = peer_auth["server_identity"].as_str().context("peer.server_identity")?.to_string();
+    let root_public_hex = peer_auth["root_public_hex"].as_str().context("peer.root_public_hex")?.to_string();
+    let root_sha256 = peer_auth["root_sha256"].as_str().context("peer.root_sha256")?.to_string();
+    let chain: DeviceAuthorityChain = serde_json::from_value(peer_auth["chain"].clone()).context("peer.chain")?;
+    let head = chain.checkpoints.last().context("empty peer chain")?;
+    let head_digest = checkpoint_digest(head);
+
+    let custody_base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".annex-test-custody"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = annex_pq::custody::create_owner_directory(&custody_base);
+    let dir = tempfile::tempdir_in(&custody_base).expect("custody tempdir");
+    let cfg_dir = dir.path().join("cfg");
+    let floor_dir = dir.path().join("floor");
+    let cur_dir = dir.path().join("current");
+    for d in [&cfg_dir, &floor_dir, &cur_dir] {
+        annex_pq::custody::create_owner_directory(d)?;
+    }
+    let floor_file = floor_dir.join("floor.json");
+    let floor_lock = floor_dir.join("floor.lock");
+    let current_file = cur_dir.join("current.json");
+    let current_lock = cur_dir.join("current.lock");
+    let cfg_file = cfg_dir.join("peers.json");
+
+    let floor = PeerFloor {
+        version: 2,
+        server_identity: peer_identity.clone(),
+        root_sha256: root_sha256.clone(),
+        trust_epoch: head.trust_epoch,
+        checkpoint_sha256: head_digest.clone(),
+        generation: 1,
+        previous_sha256: None,
+        operation_sha256: "00".repeat(32),
+        status: "active".into(),
+    };
+    AtomicFile::initialize(&floor_file, &floor_lock, 4 * 1024 * 1024)?
+        .publish(None, &serde_json::to_vec(&floor)?)?;
+    AtomicFile::initialize(&current_file, &current_lock, 4 * 1024 * 1024)?
+        .publish(None, &serde_json::to_vec(&chain)?)?;
+
+    let mut purposes: Vec<String> = vec![
+        "annex-channel-authority".to_string(),
+        "annex-device-ownership".to_string(),
+        "annex-federation".to_string(),
+        "annex-native-media".to_string(),
+        "annex-rtx-author".to_string(),
+    ];
+    purposes.sort();
+    let config = Configuration {
+        version: 2,
+        local_server_identity: local_identity.to_string(),
+        peers: vec![PeerConfiguration {
+            server_identity: peer_identity.clone(),
+            root_public_hex,
+            root_sha256,
+            minimum_epoch: head.trust_epoch,
+            current_epoch: head.trust_epoch,
+            current_checkpoint_sha256: head_digest,
+            minimum_generation: 1,
+            purposes: purposes.clone(),
+            base_url: base_url.to_string(),
+            current_file,
+            current_lock,
+            floor_file,
+            floor_lock,
+        }],
+    };
+    annex_pq::custody::create_owner_file(&cfg_file, &serde_json::to_vec(&config)?)?;
+
+    let mut map = TEST_PEERS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new())).lock().unwrap();
+    for purpose in &purposes {
+        let pa = Arc::new(PeerAuthority::open(&cfg_file, local_identity, &peer_identity, purpose)?);
+        map.insert((local_identity.to_string(), peer_identity.clone(), purpose.clone()), pa);
+    }
+    TEST_PEER_DIRS.get_or_init(|| std::sync::Mutex::new(Vec::new())).lock().unwrap().push(dir);
+    Ok(())
 }
 struct TransactionAuthority{state:usize,peers:BTreeMap<String,EffectLease>}
 thread_local!{static TRANSACTION:RefCell<Option<TransactionAuthority>>=const{RefCell::new(None)};}

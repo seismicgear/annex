@@ -69,14 +69,7 @@ async fn setup_test_server() -> (SocketAddr, annex_db::DbPool) {
         MerkleTree::restore(&conn, 20).unwrap()
     };
 
-    let vkey_path = "zk/keys/membership_vkey.json";
-    let vkey = match std::fs::read_to_string(vkey_path) {
-        Ok(s) => annex_identity::zk::parse_verification_key(&s).expect("failed to parse vkey"),
-        Err(_) => match std::fs::read_to_string(format!("../../{vkey_path}")) {
-            Ok(s) => annex_identity::zk::parse_verification_key(&s).expect("failed to parse vkey"),
-            Err(_) => annex_identity::zk::generate_dummy_vkey(),
-        },
-    };
+    let vkey = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
 
     let state = AppState {
         pool: pool.clone(),

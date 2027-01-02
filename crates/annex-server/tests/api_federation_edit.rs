@@ -6,6 +6,7 @@
 //! editor-must-be-sender authority, out-of-order edits never regressing
 //! newer content, and tombstones never being resurrected by an edit.
 
+mod common;
 use annex_db::{create_pool, DbPool, DbRuntimeSettings};
 use annex_federation::FederatedEditEnvelope;
 use annex_identity::MerkleTree;
@@ -17,16 +18,16 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
-const REMOTE_ORIGIN: &str = "http://remote-server.com";
+const REMOTE_ORIGIN: &str = "https://remote-server.com";
 const CHANNEL_ID: &str = "chan-fed";
 const MESSAGE_ID: &str = "msg-remote-123";
 const SENDER: &str = "user-local-pseudo";
@@ -34,7 +35,8 @@ const SENDER: &str = "user-local-pseudo";
 struct Harness {
     app: axum::Router,
     pool: DbPool,
-    remote_key: SigningKey,
+    remote_state: Arc<AppState>,
+    local_state: Arc<AppState>,
     cipher: annex_server::at_rest::MessageCipher,
 }
 
@@ -53,7 +55,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
     let local_server_id = conn.last_insert_rowid();
 
     let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
-    let remote_key = SigningKey::generate(&mut csprng);
+    let remote_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key_hex = hex::encode(remote_key.verifying_key().as_bytes());
     conn.execute(
         "INSERT INTO instances (base_url, public_key, label, status) VALUES (?1, ?2, 'Remote', 'ACTIVE')",
@@ -103,7 +105,7 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
     drop(conn);
 
     let tree = MerkleTree::new(20).unwrap();
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = (*common::default_test_signing_key()).clone();
     let cipher = annex_server::at_rest::MessageCipher::from_signing_key(&signing_key.to_bytes());
     let state = AppState {
         pool: pool.clone(),
@@ -143,10 +145,18 @@ fn build_harness(seed_original_receipt: bool) -> Harness {
         metrics: Default::default(),
     };
 
+    let remote_pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
+    let mut remote_state = common::build_app_state(remote_pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    remote_state.signing_key = Arc::new(remote_key);
+    let remote_state = Arc::new(remote_state);
+    common::enroll_peer_authority(&state, &remote_state, REMOTE_ORIGIN);
+    let mut local_id_state = common::build_app_state(create_pool(":memory:", DbRuntimeSettings::default()).unwrap(), MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    local_id_state.signing_key = state.signing_key.clone();
     Harness {
         app: app(state),
         pool,
-        remote_key,
+        remote_state,
+        local_state: Arc::new(local_id_state),
         cipher,
     }
 }
@@ -159,7 +169,7 @@ fn iso_at(offset_seconds: i64) -> String {
 }
 
 fn signed_edit(
-    key: &SigningKey,
+    peer: &AppState,
     edit_id: &str,
     edited_by: &str,
     content: &str,
@@ -178,25 +188,33 @@ fn signed_edit(
         signature: String::new(),
         created_at: created_at.to_string(),
     };
-    let sig = key.sign(edit_signing_input(&envelope).as_bytes());
-    envelope.signature = hex::encode(sig.to_bytes());
+    envelope.signature = annex_server::federation_authority::sign(peer, "annex-federation", edit_signing_input(&envelope).as_bytes()).unwrap();
     envelope
 }
 
 async fn post_edit(
-    app: axum::Router,
+    h: &Harness,
     envelope: &FederatedEditEnvelope,
 ) -> axum::response::Response {
+    let wrapped = common::wrap_federation_request(&h.remote_state, &h.local_state, "/api/federation/edits", &serde_json::to_string(envelope).unwrap());
     let mut request = Request::builder()
         .uri("/api/federation/edits")
         .method("POST")
         .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(envelope).unwrap()))
+        .body(Body::from(wrapped))
         .unwrap();
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
-    app.oneshot(request).await.unwrap()
+    let resp = h.app.clone().oneshot(request).await.unwrap();
+    let http_status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(http_status, &bytes);
+    axum::response::Response::builder()
+        .status(StatusCode::from_u16(inner_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header("content-type", "application/json")
+        .body(Body::from(inner_body))
+        .unwrap()
 }
 
 async fn applied_flag(response: axum::response::Response) -> bool {
@@ -234,14 +252,14 @@ fn audit_rows(pool: &DbPool) -> i64 {
 async fn valid_edit_applies_and_replay_is_idempotent() {
     let h = build_harness(true);
     let envelope = signed_edit(
-        &h.remote_key,
+        &h.remote_state,
         "edit-1",
         SENDER,
         "edited content",
         &iso_at(0),
     );
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(applied_flag(response).await);
 
@@ -251,7 +269,7 @@ async fn valid_edit_applies_and_replay_is_idempotent() {
     assert_eq!(audit_rows(&h.pool), 1, "prior content must be audited");
 
     // Identical replay: 200, applied=false, no duplicate audit row.
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!applied_flag(response).await);
     assert_eq!(audit_rows(&h.pool), 1);
@@ -260,10 +278,10 @@ async fn valid_edit_applies_and_replay_is_idempotent() {
 #[tokio::test]
 async fn tampered_signature_is_rejected() {
     let h = build_harness(true);
-    let mut envelope = signed_edit(&h.remote_key, "edit-1", SENDER, "edited", &iso_at(0));
+    let mut envelope = signed_edit(&h.remote_state, "edit-1", SENDER, "edited", &iso_at(0));
     envelope.content = "attacker content".to_string();
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     // InvalidSignature maps to 401, same as the message-envelope path.
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
@@ -274,9 +292,9 @@ async fn tampered_signature_is_rejected() {
 #[tokio::test]
 async fn edit_without_original_receipt_is_rejected() {
     let h = build_harness(false);
-    let envelope = signed_edit(&h.remote_key, "edit-1", SENDER, "edited", &iso_at(0));
+    let envelope = signed_edit(&h.remote_state, "edit-1", SENDER, "edited", &iso_at(0));
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, _) = message_content(&h);
@@ -287,14 +305,14 @@ async fn edit_without_original_receipt_is_rejected() {
 async fn non_sender_editor_is_rejected() {
     let h = build_harness(true);
     let envelope = signed_edit(
-        &h.remote_key,
+        &h.remote_state,
         "edit-1",
         "someone-else",
         "edited",
         &iso_at(0),
     );
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let (content, _) = message_content(&h);
@@ -304,9 +322,9 @@ async fn non_sender_editor_is_rejected() {
 #[tokio::test]
 async fn stale_created_at_is_rejected() {
     let h = build_harness(true);
-    let envelope = signed_edit(&h.remote_key, "edit-1", SENDER, "edited", &iso_at(-7200));
+    let envelope = signed_edit(&h.remote_state, "edit-1", SENDER, "edited", &iso_at(-7200));
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
@@ -322,8 +340,8 @@ async fn edit_never_resurrects_a_deleted_message() {
         .unwrap();
     }
 
-    let envelope = signed_edit(&h.remote_key, "edit-1", SENDER, "resurrected!", &iso_at(0));
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let envelope = signed_edit(&h.remote_state, "edit-1", SENDER, "resurrected!", &iso_at(0));
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!applied_flag(response).await, "tombstone must win");
 
@@ -337,25 +355,25 @@ async fn out_of_order_older_edit_does_not_regress_newer_content() {
 
     // The newer edit arrives first…
     let newer = signed_edit(
-        &h.remote_key,
+        &h.remote_state,
         "edit-newer",
         SENDER,
         "newer content",
         &iso_at(-5),
     );
-    let response = post_edit(h.app.clone(), &newer).await;
+    let response = post_edit(&h, &newer).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(applied_flag(response).await);
 
     // …then an older edit is delivered late (distinct edit event).
     let older = signed_edit(
-        &h.remote_key,
+        &h.remote_state,
         "edit-older",
         SENDER,
         "older content",
         &iso_at(-60),
     );
-    let response = post_edit(h.app.clone(), &older).await;
+    let response = post_edit(&h, &older).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         !applied_flag(response).await,
@@ -375,9 +393,9 @@ async fn out_of_order_older_edit_does_not_regress_newer_content() {
 async fn oversized_content_is_rejected() {
     let h = build_harness(true);
     let big = "x".repeat(65_537);
-    let envelope = signed_edit(&h.remote_key, "edit-1", SENDER, &big, &iso_at(0));
+    let envelope = signed_edit(&h.remote_state, "edit-1", SENDER, &big, &iso_at(0));
 
-    let response = post_edit(h.app.clone(), &envelope).await;
+    let response = post_edit(&h, &envelope).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
@@ -397,9 +415,7 @@ async fn relay_edit_enqueues_per_event_outbox_rows() {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(SigningKey::generate(&mut rand_core_10::UnwrapErr(
-            getrandom_04::SysRng,
-        ))),
+        signing_key: common::default_test_signing_key(),
         public_url: Arc::new(RwLock::new("http://local-origin.example".to_string())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: RateLimiter::new(),

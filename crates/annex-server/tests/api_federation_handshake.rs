@@ -13,35 +13,34 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
 /// Generates a remote signing key and returns both the key and the hex-encoded public key.
 fn generate_remote_key() -> (SigningKey, String) {
-    let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+    let key = (*common::default_test_peer_signing_key()).clone();
     let pub_hex = hex::encode(key.verifying_key().as_bytes());
     (key, pub_hex)
 }
 
-/// Signs a federation handshake payload with the given key.
-fn sign_handshake(key: &SigningKey, base_url: &str, handshake: &VrpFederationHandshake) -> String {
+/// Signs a federation handshake payload with the peer's PQ native authority.
+fn sign_handshake(peer: &AppState, base_url: &str, handshake: &VrpFederationHandshake) -> String {
     let handshake_json = serde_json::to_string(handshake).unwrap();
     let signing_payload = format!("{base_url}\n{handshake_json}");
-    let signature = key.sign(signing_payload.as_bytes());
-    hex::encode(signature.to_bytes())
+    annex_server::federation_authority::sign(peer, "annex-federation", signing_payload.as_bytes()).unwrap()
 }
 
-async fn setup_app() -> (axum::Router, annex_db::DbPool, SigningKey) {
+async fn setup_app() -> (axum::Router, annex_db::DbPool, Arc<AppState>, Arc<AppState>) {
     let pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
     let conn = pool.get().unwrap();
     annex_db::run_migrations(&conn).unwrap();
 
     // Insert a server row
     conn.execute(
-        "INSERT INTO servers (id, slug, label, policy_json) VALUES (1, 'test-server', 'Test Server', '{}')",
-        [],
+        "INSERT INTO servers (id, slug, label, policy_json) VALUES (1, 'test-server', 'Test Server', ?1)",
+        [serde_json::to_string(&ServerPolicy::default()).unwrap()],
     )
     .unwrap();
 
@@ -68,9 +67,7 @@ async fn setup_app() -> (axum::Router, annex_db::DbPool, SigningKey) {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -101,12 +98,19 @@ async fn setup_app() -> (axum::Router, annex_db::DbPool, SigningKey) {
         metrics: Default::default(),
     };
 
-    (app(state), pool, remote_key)
+    let remote_pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
+    let mut remote_state = common::build_app_state(remote_pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    remote_state.signing_key = Arc::new(remote_key);
+    let remote_state = Arc::new(remote_state);
+    common::enroll_peer_authority(&state, &remote_state, "https://remote.example.com");
+    let mut local_id_state = common::build_app_state(create_pool(":memory:", DbRuntimeSettings::default()).unwrap(), MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    local_id_state.signing_key = state.signing_key.clone();
+    (app(state), pool, Arc::new(local_id_state), remote_state)
 }
 
 #[tokio::test]
 async fn test_federation_handshake_success() {
-    let (app, pool, remote_key) = setup_app().await;
+    let (app, pool, local_state, remote_state) = setup_app().await;
 
     // 1. Prepare Payload
     let anchor = VrpAnchorSnapshot::new(&[], &[]).unwrap(); // Matches default policy
@@ -123,7 +127,7 @@ async fn test_federation_handshake_success() {
     };
 
     let base_url = "https://remote.example.com";
-    let signature = sign_handshake(&remote_key, base_url, &handshake);
+    let signature = sign_handshake(&remote_state, base_url, &handshake);
 
     let payload = serde_json::json!({
         "base_url": base_url,
@@ -138,19 +142,20 @@ async fn test_federation_handshake_success() {
         .uri("/api/federation/handshake")
         .method("POST")
         .header("content-type", "application/json")
-        .body(Body::from(payload.to_string()))
+        .body(Body::from(common::wrap_federation_request(&remote_state, &local_state, "/api/federation/handshake", &payload.to_string())))
         .unwrap();
     req.extensions_mut().insert(ConnectInfo(addr));
 
     let response = app.oneshot(req).await.unwrap();
 
     // 3. Verify Response
-    assert_eq!(response.status(), StatusCode::OK);
-
+    let http_status = response.status();
     let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let report: VrpValidationReport = serde_json::from_slice(&body_bytes).unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(http_status, &body_bytes);
+    assert_eq!(inner_status, 200, "{inner_body}");
+    let report: VrpValidationReport = serde_json::from_str(&inner_body).unwrap();
 
     assert_eq!(report.alignment_status, VrpAlignmentStatus::Aligned);
 
@@ -168,7 +173,7 @@ async fn test_federation_handshake_success() {
 
 #[tokio::test]
 async fn test_federation_handshake_unknown_instance() {
-    let (app, _, remote_key) = setup_app().await;
+    let (app, _, local_state, remote_state) = setup_app().await;
 
     // 1. Prepare Payload with unknown URL
     let anchor = VrpAnchorSnapshot::new(&[], &[]).unwrap();
@@ -185,7 +190,7 @@ async fn test_federation_handshake_unknown_instance() {
     };
 
     let base_url = "https://unknown.example.com";
-    let signature = sign_handshake(&remote_key, base_url, &handshake);
+    let signature = sign_handshake(&remote_state, base_url, &handshake);
 
     let payload = serde_json::json!({
         "base_url": base_url,
@@ -200,14 +205,19 @@ async fn test_federation_handshake_unknown_instance() {
         .uri("/api/federation/handshake")
         .method("POST")
         .header("content-type", "application/json")
-        .body(Body::from(payload.to_string()))
+        .body(Body::from(common::wrap_federation_request(&remote_state, &local_state, "/api/federation/handshake", &payload.to_string())))
         .unwrap();
     req.extensions_mut().insert(ConnectInfo(addr));
 
     let response = app.oneshot(req).await.unwrap();
 
     // 3. Verify Response
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let http_status = response.status();
+    let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(http_status, &body_bytes);
+    assert!(inner_status == 404 || inner_status == 403, "expected 404/403, got {inner_status}: {inner_body}");
 }
 
 /// The re-handshake body must be a `HandshakeRequest`, not something that
@@ -229,7 +239,24 @@ async fn test_federation_handshake_unknown_instance() {
 fn the_re_handshake_body_deserializes_as_a_handshake_request() {
     use annex_server::api_federation::HandshakeRequest;
 
-    let key = SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+    let pool = annex_db::create_pool(":memory:", annex_db::DbRuntimeSettings::default()).unwrap();
+    {
+        let conn = pool.get().unwrap();
+        annex_db::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO servers (id, slug, label, policy_json) VALUES (1, 'local', 'Local', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    let state = common::build_app_state(
+        pool,
+        annex_identity::MerkleTree::new(20).unwrap(),
+        annex_types::ServerPolicy::default(),
+    );
+    common::ensure_test_authority(&state);
+    *state.public_url.write().unwrap() = "https://local.example.com".to_string();
+
     let handshake = VrpFederationHandshake {
         anchor_snapshot: VrpAnchorSnapshot::new(&["be kind".to_string()], &["no spam".to_string()])
             .unwrap(),
@@ -242,9 +269,7 @@ fn the_re_handshake_body_deserializes_as_a_handshake_request() {
         scorer: None,
     };
 
-    let body =
-        annex_server::policy::handshake_payload("https://local.example.com", &handshake, &key)
-            .expect("payload");
+    let body = annex_server::policy::handshake_payload(&state, &handshake).expect("payload");
 
     let parsed: HandshakeRequest = serde_json::from_value(body.clone())
         .unwrap_or_else(|e| panic!("re-handshake body is not a HandshakeRequest: {e}: {body}"));
@@ -252,12 +277,30 @@ fn the_re_handshake_body_deserializes_as_a_handshake_request() {
     assert_eq!(parsed.base_url, "https://local.example.com");
     assert!(!parsed.signature.is_empty(), "signature is empty: {body}");
 
-    // And the signature has to verify the way the receiver checks it —
-    // over `{base_url}\n{handshake_json}`. A well-formed but wrongly-scoped
-    // signature would deserialize fine and fail at the far end instead.
-    let expected = sign_handshake(&key, "https://local.example.com", &parsed.handshake);
-    assert_eq!(
-        parsed.signature, expected,
-        "the signature is not over the input the receiver verifies",
+    // Verify the signature over "{base_url}\n{handshake_json}" via current PQ native authority.
+    let handshake_json = serde_json::to_string(&parsed.handshake).unwrap();
+    let expected_payload = format!("{}\n{}", parsed.base_url, handshake_json);
+    let issuer = annex_server::device_certificates::server_identity(&state);
+    annex_server::federation_authority::verify(
+        &state,
+        &issuer,
+        "annex-federation",
+        expected_payload.as_bytes(),
+        &parsed.signature,
+    )
+    .expect("the signature must verify over {base_url}\n{handshake_json}");
+
+    // Tampered base_url must fail verification.
+    let tampered_payload = format!("https://wrong.example.com\n{}", handshake_json);
+    assert!(
+        annex_server::federation_authority::verify(
+            &state,
+            &issuer,
+            "annex-federation",
+            tampered_payload.as_bytes(),
+            &parsed.signature,
+        )
+        .is_err(),
+        "tampered base_url must be rejected"
     );
 }

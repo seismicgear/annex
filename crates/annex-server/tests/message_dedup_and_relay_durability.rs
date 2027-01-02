@@ -23,6 +23,7 @@
 //! unnoticed. `pool.rs` documents that single-connection behaviour; a test
 //! written against it would pass without ever exercising the defect.
 
+mod common;
 use annex_channels::{create_channel, CreateChannelParams};
 use annex_db::{create_pool, run_migrations, DbRuntimeSettings};
 use annex_identity::MerkleTree;
@@ -121,15 +122,13 @@ fn file_backed_state(federated: bool) -> (Arc<AppState>, tempfile::TempDir) {
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: RateLimiter::new(),
@@ -160,6 +159,7 @@ fn file_backed_state(federated: bool) -> (Arc<AppState>, tempfile::TempDir) {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     (Arc::new(state), dir)
 }
 

@@ -93,6 +93,13 @@ impl Peer{
             with_effect_connection(&self.state,|conn|self.check_db(conn))
         })
     }
+    pub fn check_current_on(&self,conn:&Connection)->Result<()>{
+        self.source.with_current(|lease|{
+            lease.require_purpose(PURPOSE)?;
+            if lease.server_identity()!=self.identity||self.source.base_url().trim_end_matches('/')!=self.url.trim_end_matches('/'){bail!("independent federation peer scope changed");}
+            self.check_db(conn)
+        })
+    }
     pub fn gate(&self,not_after:u64)->EffectGate{EffectGate::from_fence(Arc::new(self.clone()),not_after)}
 }
 impl HostAuthorityFence for Peer{
@@ -158,6 +165,11 @@ impl RequestAdmission{
         self.envelope.fresh()?;self.peer.check_current()?;
         federation_authority::verify_current(state,&self.peer.identity,PURPOSE,&self.envelope.canonical(),&self.envelope.authority)
     }
+    fn check_on(&self,state:&AppState,conn:&Connection)->Result<()>{
+        if !std::ptr::eq(state,self.peer.state.as_ref()){bail!("federation request changed its local process");}
+        self.envelope.fresh()?;self.peer.check_current_on(conn)?;
+        federation_authority::verify_current(state,&self.peer.identity,PURPOSE,&self.envelope.canonical(),&self.envelope.authority)
+    }
 }
 tokio::task_local!{static REQUEST:Arc<RequestAdmission>;}
 thread_local!{
@@ -186,6 +198,11 @@ pub fn check_active(state:&AppState)->Result<()>{
     annex_federation::host_custody::check_current_request().map_err(anyhow::Error::msg)?;
     let request=ACTIVE.with(|value|value.borrow().last().cloned()).or_else(||REQUEST.try_with(Clone::clone).ok());
     if let Some(request)=request{request.check(state)?;}Ok(())
+}
+pub fn check_active_on(state:&AppState,conn:&Connection)->Result<()>{
+    annex_federation::host_custody::check_current_request().map_err(anyhow::Error::msg)?;
+    let request=ACTIVE.with(|value|value.borrow().last().cloned()).or_else(||REQUEST.try_with(Clone::clone).ok());
+    if let Some(request)=request{request.check_on(state,conn)?;}Ok(())
 }
 pub fn admitted_peer(state:&AppState)->Result<Peer>{
     let request=ACTIVE.with(|value|value.borrow().last().cloned()).or_else(||REQUEST.try_with(Clone::clone).ok())

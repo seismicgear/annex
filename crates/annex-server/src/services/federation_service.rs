@@ -617,7 +617,7 @@ impl FederationService {
                 &state,
             ).map_err(|error| FederationError::Observation(error.to_string()))?;
 
-            crate::federation_authority::before_commit(&state)
+            crate::federation_authority::before_commit_on(&tx, &state)
                 .map_err(|_| FederationError::InvalidSignature("Authority changed before handshake commit".into()))?;
             tx.commit()?;
             Ok::<_, FederationError>(report)
@@ -936,7 +936,7 @@ impl FederationService {
                 _ => FederationError::DbError(rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
             })?;
 
-            crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+            crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
 
             tx.commit().map_err(FederationError::DbError)?;
 
@@ -1442,7 +1442,7 @@ impl FederationService {
                     Err(e) => return Err(FederationError::Channel(e)),
                 };
 
-                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+                crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
 
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(inserted)
@@ -1721,7 +1721,7 @@ impl FederationService {
                     None
                 };
 
-                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+                crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
 
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(applied)
@@ -2030,7 +2030,7 @@ impl FederationService {
                     }
                 };
 
-                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+                crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
 
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok(applied)
@@ -2499,7 +2499,7 @@ impl FederationService {
                 if !inserted {
                     // An exact retry or a separately authenticated path to the
                     // same origin never repeats fanout or onward relay.
-                    crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+                    crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
                     tx.commit().map_err(FederationError::DbError)?;
                     return Ok((0_usize, Vec::<(String, String)>::new()));
                 }
@@ -2649,7 +2649,7 @@ impl FederationService {
                     &tx, &state, &scoped_bundle, &envelope.provenance,
                 ).map_err(|e| FederationError::DbError(rusqlite::Error::InvalidParameterName(e)))?;
                 let count = deliveries.len();
-                crate::federation_authority::before_commit(&state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
+                crate::federation_authority::before_commit_on(&tx, &state).map_err(|_| FederationError::InvalidSignature("authority retired before commit".into()))?;
                 tx.commit().map_err(FederationError::DbError)?;
                 Ok::<_, FederationError>((count, deliveries))
             })

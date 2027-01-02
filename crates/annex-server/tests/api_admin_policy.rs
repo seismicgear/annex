@@ -1,6 +1,6 @@
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_identity::{
-    zk::{G1Affine, G2Affine, VerifyingKey},
     MerkleTree,
 };
 use annex_server::{api_ws::ConnectionManager, app, middleware::RateLimiter, AppState};
@@ -16,19 +16,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-fn load_dummy_vkey() -> Arc<VerifyingKey<annex_identity::zk::Bn254>> {
-    let g1 = G1Affine::default();
-    let g2 = G2Affine::default();
-
-    let vk = VerifyingKey {
-        alpha_g1: g1,
-        beta_g2: g2,
-        gamma_g2: g2,
-        delta_g2: g2,
-        gamma_abc_g1: vec![g1; 1],
-    };
-
-    Arc::new(vk)
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 #[tokio::test]
@@ -132,6 +121,7 @@ async fn test_update_policy_and_recalculate() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     // 2. Prepare Request (Update Policy to conflict)

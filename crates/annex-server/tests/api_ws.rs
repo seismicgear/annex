@@ -59,13 +59,7 @@ async fn test_ws_lifecycle() {
     // Load the real vkey if available, otherwise fall back to the dummy
     // (matches tests/common/mod.rs::load_vkey_or_dummy). Test sets
     // `enforce_zk_proofs = false`, so the dummy is acceptable.
-    let vkey_path = "zk/keys/membership_vkey.json";
-    let vkey = match std::fs::read_to_string(vkey_path)
-        .or_else(|_| std::fs::read_to_string(format!("../../{vkey_path}")))
-    {
-        Ok(s) => annex_identity::zk::parse_verification_key(&s).expect("failed to parse vkey"),
-        Err(_) => annex_identity::zk::generate_dummy_vkey(),
-    };
+    let vkey = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
 
     let signing_key =
         ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));

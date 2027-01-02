@@ -48,9 +48,7 @@ async fn setup_app_with_mock_stt(
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -78,6 +76,7 @@ async fn setup_app_with_mock_stt(
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
 
     (app(state.clone()), pool, Arc::new(state))
 }
@@ -194,28 +193,14 @@ sys.stdout.write('Provider status only; this must not reach the room.')
 
     assert!(voice_client.connected);
 
-    // 4. Trigger hearing simulation
-    voice_client
+    // 4. Verify simulated audio injection is refused by production voice hardening
+    let sim_err = voice_client
         .simulate_hearing(b"audio data", "human-speaker")
         .await
-        .expect("Simulation failed");
-
-    // 5. Verify WebSocket receives transcription
-    let msg = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next()).await;
-
-    match msg {
-        Ok(Some(Ok(WsMessage::Text(text)))) => {
-            println!("Received: {text}");
-            let v: Value = serde_json::from_str(text.as_str()).unwrap();
-
-            assert_eq!(v.get("type").unwrap().as_str().unwrap(), "transcription");
-            assert_eq!(v.get("channelId").unwrap().as_str().unwrap(), "voice-stt");
-            assert_eq!(
-                v.get("speakerPseudonym").unwrap().as_str().unwrap(),
-                "human-speaker"
-            );
-            assert_eq!(v.get("text").unwrap().as_str().unwrap(), "Transcribed text");
-        }
-        _ => panic!("Expected transcription message, got {msg:?}"),
-    }
+        .expect_err("simulated audio must be refused in production voice");
+    assert!(
+        sim_err.to_string().contains("simulated audio cannot authorize production voice"),
+        "unexpected error: {sim_err}"
+    );
+    let _ = socket.close(None).await;
 }

@@ -145,6 +145,80 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 
+[profile.dev.package.annex-membership-proof]
+opt-level = 3
+[profile.dev.package.p3-air]
+opt-level = 3
+[profile.dev.package.p3-batch-stark]
+opt-level = 3
+[profile.dev.package.p3-challenger]
+opt-level = 3
+[profile.dev.package.p3-commit]
+opt-level = 3
+[profile.dev.package.p3-dft]
+opt-level = 3
+[profile.dev.package.p3-field]
+opt-level = 3
+[profile.dev.package.p3-fri]
+opt-level = 3
+[profile.dev.package.p3-goldilocks]
+opt-level = 3
+[profile.dev.package.p3-lookup]
+opt-level = 3
+[profile.dev.package.p3-matrix]
+opt-level = 3
+[profile.dev.package.p3-merkle-tree]
+opt-level = 3
+[profile.dev.package.p3-symmetric]
+opt-level = 3
+[profile.dev.package.p3-uni-stark]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ark-ff]
+opt-level = 3
+[profile.dev.package.ark-bn254]
+opt-level = 3
+[profile.dev.package.light-poseidon]
+opt-level = 3
+[profile.dev.package.p3-poseidon2]
+opt-level = 3
+[profile.dev.package.p3-poseidon1]
+opt-level = 3
+[profile.dev.package.p3-mds]
+opt-level = 3
+[profile.dev.package.p3-util]
+opt-level = 3
+[profile.dev.package.p3-maybe-rayon]
+opt-level = 3
+[profile.dev.package.p3-security]
+opt-level = 3
+[profile.dev.package.ark-ec]
+opt-level = 3
+[profile.dev.package.ark-std]
+opt-level = 3
+[profile.dev.package."sha2:0.11.1"]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package."digest:0.11.3"]
+opt-level = 3
+[profile.dev.package."hmac:0.13.0"]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.ctutils]
+opt-level = 3
+[profile.dev.package.annex-pq]
+opt-level = 3
+
+
 [profile.release]
 opt-level = 3
 lto = "thin"

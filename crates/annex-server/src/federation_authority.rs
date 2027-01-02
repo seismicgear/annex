@@ -98,6 +98,12 @@ pub fn before_commit(state:&AppState)->Result<()>{
     crate::federation_application::check_active(state)?;
     device_authority::current(state)?.with_current(|lease|lease.check())
 }
+pub fn before_commit_on(conn:&rusqlite::Connection,state:&AppState)->Result<()>{
+    device_authority_peer::check_transaction()?;
+    crate::rtx_authority::before_commit(state)?;
+    crate::federation_application::check_active_on(state,conn)?;
+    device_authority::current(state)?.with_current(|lease|lease.check())
+}
 /// Preserve the caller's domain error while retaining every independently
 /// selected authority lease through the synchronous transaction callback.
 pub fn with_transaction_result<T,E>(state:&AppState,effect:impl FnOnce()->std::result::Result<T,E>)->std::result::Result<T,E>

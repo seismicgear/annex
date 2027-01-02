@@ -164,6 +164,7 @@ fn zk_verify_membership_response_v1_shape_still_round_trips() {
         "ok": true,
         "pseudonymId": "abc123",
         "sessionToken": "tok",
+        "assertionRef": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     });
     let parsed: VerifyMembershipResponse = serde_json::from_value(body).unwrap();
     assert!(parsed.ok);

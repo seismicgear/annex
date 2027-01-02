@@ -2216,7 +2216,7 @@ enabled_zk_versions = ["v1", "v2"]
             ConfigError::InvalidValue { field, reason } => {
                 assert_eq!(field, "security.enabled_zk_versions");
                 assert!(
-                    reason.contains("replayed"),
+                    reason.contains("post-quantum proof provider"),
                     "the error must say WHY v1 is refused, not just that it is: {reason}"
                 );
             }
@@ -2248,11 +2248,10 @@ enabled_zk_versions = ["v2"]
         assert_eq!(cfg.security.enabled_zk_versions, vec!["v2".to_string()]);
     }
 
-    /// A dev profile keeps v1: the integration tests prove against it, and a
-    /// gate that made the test harness unusable would be routed around rather
-    /// than obeyed.
+    /// Even a dev profile requires v2-only runtime authentication now that
+    /// legacy Groth16 decoding is confined to the offline migration feature.
     #[test]
-    fn dev_profile_still_allows_v1() {
+    fn dev_profile_also_requires_v2_only() {
         let _guard = env_lock().lock().expect("env lock poisoned");
         clear_env();
         std::env::set_var("ANNEX_BUILD_PROFILE", "dev");
@@ -2266,9 +2265,18 @@ server_slug = "fixture-zkdev"
 enabled_zk_versions = ["v1", "v2"]
 "#,
         );
-        let cfg = load_config(Some(&path)).expect("dev + v1 must validate");
+        let err = load_config(Some(&path)).expect_err("dev + v1 must be rejected");
         fs::remove_file(&path).ok();
-        assert!(cfg.security.enabled_zk_versions.iter().any(|v| v == "v1"));
+        assert!(
+            matches!(
+                err,
+                ConfigError::InvalidValue {
+                    field: "security.enabled_zk_versions",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 
     /// The desktop app embeds this server on loopback for one person, and its

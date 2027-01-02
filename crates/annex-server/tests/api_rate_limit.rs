@@ -71,6 +71,7 @@ async fn test_rate_limiting_registration() {
         metrics: Default::default(),
     };
 
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     // 2. Execute requests

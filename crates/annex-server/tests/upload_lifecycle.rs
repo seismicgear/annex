@@ -41,15 +41,15 @@ fn fixture_with_database(disk: bool) -> Fixture {
         )
         .unwrap();
         conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,can_voice,can_moderate,can_invite,can_federate,can_bridge,active)
-            VALUES (1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9','HUMAN',1,1,1,0,0,1),(1,'55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe','HUMAN',1,0,1,0,0,1)", []).unwrap();
+            VALUES (1,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2','HUMAN',1,1,1,0,0,1),(1,'a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0','HUMAN',1,0,1,0,0,1)", []).unwrap();
         conn.execute("INSERT INTO channels(channel_id,server_id,name,channel_type,federation_scope) VALUES ('room',1,'Room',json_quote('Text'),json_quote('Local'))", []).unwrap();
-        conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES (1,'room','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'),(1,'room','55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe')", []).unwrap();
+        conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES (1,'room','98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'),(1,'room','a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0')", []).unwrap();
     }
     let mut state = common::build_app_state(pool, MerkleTree::new(20).unwrap(), policy);
     state.upload_dir = directory.path().to_string_lossy().into_owned();
     state.signing_key = std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]));
     state.membership_vkey_v2 = Some(std::sync::Arc::new(
-        annex_identity::zk::parse_verification_key(&certified_fixture()["vkey"].to_string())
+        annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2)
             .unwrap(),
     ));
     Fixture {
@@ -176,7 +176,7 @@ fn metadata() -> UploadMetadata {
     UploadMetadata {
         upload_id: uuid::Uuid::new_v4().to_string(),
         channel_id: "room".into(),
-        uploader: "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9".into(),
+        uploader: "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2".into(),
         token_epoch: 0,
         category: "file".into(),
         original_filename: "ordinary.txt".into(),
@@ -199,7 +199,7 @@ fn cancellation_before_multipart_persistence_is_owner_bound_idempotent_and_block
         upload_service::persist_chat_upload(&f.state, &upload, b"late network body"),
         Err(upload_service::UploadError::Conflict(_))
     ));
-    let bob = "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe";
+    let bob = "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0";
     assert!(matches!(
         upload_service::abort_upload(&f.state, "room", bob, &upload.upload_id, 0),
         Err(upload_service::UploadError::NotFound(_))
@@ -214,7 +214,7 @@ fn cancellation_after_ready_commit_removes_real_bytes_and_cannot_delete_publishe
     let upload = metadata();
     upload_service::persist_chat_upload(&f.state, &upload, b"remote commit before its HTTP ack")
         .unwrap();
-    let bob = "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe";
+    let bob = "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0";
     assert!(matches!(
         upload_service::abort_upload(&f.state, "room", bob, &upload.upload_id, 0),
         Err(upload_service::UploadError::NotFound(_))
@@ -472,7 +472,7 @@ fn policy_change_between_stage_and_finalize_is_read_from_current_database() {
 fn ordinary_broadcast_member_cannot_stage_attachment() {
     let f = fixture();
     let mut upload = metadata();
-    upload.uploader = "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe".into();
+    upload.uploader = "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0".into();
     f.state
         .pool
         .get()
@@ -495,28 +495,28 @@ fn association_rolls_back_entire_batch_when_one_attachment_is_not_owned() {
     let f = fixture();
     let alice = metadata();
     let mut bob = metadata();
-    bob.uploader = "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe".into();
+    bob.uploader = "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0".into();
     upload_service::persist_chat_upload(
         &f.state,
         &alice,
-        b"a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        b"98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     )
     .unwrap();
     upload_service::persist_chat_upload(
         &f.state,
         &bob,
-        b"55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+        b"a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
     )
     .unwrap();
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     assert!(associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         &[alice.upload_id.clone(), bob.upload_id]
     )
     .is_err());
@@ -532,19 +532,19 @@ fn soft_delete_queues_physical_cleanup_and_restart_drain_removes_exact_file() {
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&upload.upload_id),
     )
     .unwrap();
     assert!(upload_service::abort_upload(
         &f.state,
         "room",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         &upload.upload_id,
         0
     )
@@ -572,12 +572,12 @@ fn retention_hard_delete_and_channel_delete_have_the_same_cleanup_obligation() {
         message(
             &f,
             "m1",
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         );
         associate(
             &f,
             "m1",
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             std::slice::from_ref(&upload.upload_id),
         )
         .unwrap();
@@ -609,19 +609,19 @@ fn replacing_attachment_refs_removes_only_no_longer_referenced_uploads() {
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&first.upload_id),
     )
     .unwrap();
     associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&second.upload_id),
     )
     .unwrap();
@@ -641,12 +641,12 @@ fn abandoned_uploads_expire_but_referenced_files_do_not() {
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&used.upload_id),
     )
     .unwrap();
@@ -696,7 +696,7 @@ fn expired_message_bytes_are_unreadable_to_owner_and_member_before_physical_swee
     let relative = format!("chat/files/{}.bin", upload.upload_id);
     for reader in [
         upload.uploader.as_str(),
-        "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+        "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
     ] {
         assert_eq!(
             upload_service::read_upload_for_grant(
@@ -726,7 +726,7 @@ fn expired_message_bytes_are_unreadable_to_owner_and_member_before_physical_swee
         assert_eq!(count(&f, "upload_deletion_queue"), 0);
         for reader in [
             upload.uploader.as_str(),
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
         ] {
             assert!(matches!(
                 upload_service::read_upload_for_grant(
@@ -783,7 +783,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
             &f.state,
             &path,
             &upload.upload_id,
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             0
         )
         .unwrap()
@@ -795,7 +795,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
             &f.state,
             &path,
             &upload.upload_id,
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
             0
         ),
         Err(upload_service::UploadError::NotFound(_))
@@ -803,12 +803,12 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     associate(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&upload.upload_id),
     )
     .unwrap();
@@ -817,7 +817,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
             &f.state,
             &path,
             &upload.upload_id,
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
             0
         )
         .unwrap()
@@ -829,7 +829,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
             &f.state,
             &path.replace("files", "images"),
             &upload.upload_id,
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
             0
         ),
         Err(upload_service::UploadError::NotFound(_))
@@ -839,7 +839,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
         .get()
         .unwrap()
         .execute(
-            "UPDATE platform_identities SET token_epoch = 1 WHERE pseudonym_id = '55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe'",
+            "UPDATE platform_identities SET token_epoch = 1 WHERE pseudonym_id = 'a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0'",
             [],
         )
         .unwrap();
@@ -848,7 +848,7 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
             &f.state,
             &path,
             &upload.upload_id,
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
             0
         ),
         Err(upload_service::UploadError::Unauthorized(_))
@@ -857,14 +857,14 @@ fn download_requires_exact_path_publication_membership_and_current_token_epoch()
         .pool
         .get()
         .unwrap()
-        .execute("DELETE FROM channel_members WHERE pseudonym_id = '55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe'", [])
+        .execute("DELETE FROM channel_members WHERE pseudonym_id = 'a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0'", [])
         .unwrap();
     assert!(matches!(
         upload_service::read_upload_for_grant(
             &f.state,
             &path,
             &upload.upload_id,
-            "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",
+            "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",
             1
         ),
         Err(upload_service::UploadError::NotFound(_))
@@ -883,7 +883,7 @@ fn disk_corruption_is_never_served_as_a_successful_attachment() {
             &f.state,
             &path,
             &upload.upload_id,
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             0
         ),
         Err(upload_service::UploadError::Internal(_))
@@ -898,7 +898,7 @@ fn legacy_reference_backfill_preserves_published_bytes_and_makes_deletion_effect
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     {
         let conn = f.state.pool.get().unwrap();
@@ -932,12 +932,12 @@ fn legacy_decrypt_failure_rolls_back_partial_backfill_and_never_expires_legacy_b
     message(
         &f,
         "m1",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     message(
         &f,
         "m2",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     {
         let conn = f.state.pool.get().unwrap();
@@ -991,13 +991,9 @@ fn enable_fixture_epoch(f: &Fixture, epoch: i64, key: &str) {
     for value in public["certificates"].as_array().unwrap() {
         let cert: device_certificates::DeviceCertificate =
             serde_json::from_value(value.clone()).unwrap();
-        device_certificates::verify_certificate(
-            &cert,
-            &cert.server_identity,
-            &cert.pseudonym_id,
-            f.state.membership_vkey_v2.as_ref().unwrap(),
-        )
-        .unwrap();
+        let proof = &public["proofs"][&cert.proof.sha256];
+        device_certificates::retain_proof(&conn, &f.state, &cert, proof).unwrap();
+        device_certificates::prepare_issuance_proof(&f.state, &cert, proof).unwrap();
         conn.execute("INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,?5)",params![cert.pseudonym_id,cert.device_id,cert.x25519_pub_hex,serde_json::to_string(&cert).unwrap(),device_certificates::certificate_digest(&cert)]).unwrap();
     }
     if channel_manifest::projection(&conn, &f.state, "room")
@@ -1010,7 +1006,8 @@ fn enable_fixture_epoch(f: &Fixture, epoch: i64, key: &str) {
             let next = channel_manifest::verify_transition(
                 projection.as_ref(),
                 &event,
-                f.state.membership_vkey_v2.as_ref().unwrap(),
+                &conn,
+                &f.state,
             )
             .unwrap();
             channel_manifest::persist(&conn, &f.state, "room", &event, &next).unwrap();
@@ -1115,7 +1112,7 @@ fn actual_aead_ciphertext_round_trip_keeps_filename_and_plaintext_out_of_storage
         &f.state,
         &format!("chat/files/{}.bin", upload.upload_id),
         &upload.upload_id,
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         0
     )
     .is_err());
@@ -1123,7 +1120,7 @@ fn actual_aead_ciphertext_round_trip_keeps_filename_and_plaintext_out_of_storage
         &f.state,
         &format!("chat/files/{}.bin", upload.upload_id),
         &upload.upload_id,
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         0,
         Some(&device),
     )
@@ -1155,10 +1152,10 @@ fn actual_aead_ciphertext_round_trip_keeps_filename_and_plaintext_out_of_storage
 #[test]
 fn encrypted_bytes_require_current_owned_device_and_exact_epoch_wrap() {
     for mutation in [
-        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE channel_device_key_wraps SET key_id='wrong-key' WHERE recipient_pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE platform_identities SET token_epoch=1 WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE channel_device_key_wraps SET key_id='wrong-key' WHERE recipient_pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE platform_identities SET token_epoch=1 WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
     ] {
         let f=fixture();
         let key="ab".repeat(32);
@@ -1169,17 +1166,17 @@ fn encrypted_bytes_require_current_owned_device_and_exact_epoch_wrap() {
         upload.encrypted_epoch=Some((1,key));
         upload_service::persist_chat_upload(&f.state,&upload,&[0x83;64]).unwrap();
         let path=format!("chat/files/{}.bin",upload.upload_id);
-        upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",0,Some(&device)).unwrap();
-        assert!(upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe",0,Some(&device)).is_err());
+        upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",0,Some(&device)).unwrap();
+        assert!(upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0",0,Some(&device)).is_err());
         let conn=f.state.pool.get().unwrap();
         // A different real epoch/key is a valid row yet must not authorize
         // this file. Keep foreign-key validation enabled in the fixture.
         if mutation.contains("wrong-key") {
-            conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'room',2,'wrong-key',2,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1)",[&device]).unwrap();
-            conn.execute("UPDATE channel_device_key_wraps SET epoch=2,key_id='wrong-key' WHERE recipient_pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",[]).unwrap();
+            conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'room',2,'wrong-key',2,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?1)",[&device]).unwrap();
+            conn.execute("UPDATE channel_device_key_wraps SET epoch=2,key_id='wrong-key' WHERE recipient_pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",[]).unwrap();
         } else {conn.execute(mutation,[]).unwrap();}
         drop(conn);
-        assert!(upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",0,Some(&device)).is_err(),"must refuse {mutation}");
+        assert!(upload_service::read_upload_for_device_grant(&f.state,&path,&upload.upload_id,"98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",0,Some(&device)).is_err(),"must refuse {mutation}");
     }
 }
 
@@ -1226,12 +1223,12 @@ fn historical_attachment_is_retained_only_by_its_existing_message_after_rotation
     message(
         &f,
         "original",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     message(
         &f,
         "other",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     {
         let mut conn = f.state.pool.get().unwrap();
@@ -1242,7 +1239,7 @@ fn historical_attachment_is_retained_only_by_its_existing_message_after_rotation
             &tx,
             &f.state,
             "room",
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             "original",
             std::slice::from_ref(&upload.upload_id),
             Some((1, &old_key)),
@@ -1260,7 +1257,7 @@ fn historical_attachment_is_retained_only_by_its_existing_message_after_rotation
             &tx,
             &f.state,
             "room",
-            "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+            "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             "original",
             std::slice::from_ref(&upload.upload_id),
             Some((2, &new_key)),
@@ -1278,7 +1275,7 @@ fn historical_attachment_is_retained_only_by_its_existing_message_after_rotation
                 &tx,
                 &f.state,
                 "room",
-                "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+                "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
                 "other",
                 std::slice::from_ref(&upload.upload_id),
                 Some((2, &new_key))
@@ -1413,12 +1410,12 @@ fn locked_file_cleanup_is_persisted_and_retried_after_the_lock_is_released() {
     message(
         &f,
         "locked-message",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
     );
     associate(
         &f,
         "locked-message",
-        "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+        "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
         std::slice::from_ref(&upload.upload_id),
     )
     .unwrap();
@@ -1488,7 +1485,7 @@ async fn multipart_stream_rechecks_membership_token_and_policy_after_reading() {
             .uri("/api/channels/room/upload")
             .header(
                 "X-Annex-Pseudonym",
-                "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9",
+                "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2",
             )
             .header(
                 "Content-Type",
@@ -1509,13 +1506,13 @@ async fn multipart_stream_rechecks_membership_token_and_policy_after_reading() {
             match fault {
                 "membership" => {
                     conn.execute(
-                        "DELETE FROM channel_members WHERE pseudonym_id = 'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+                        "DELETE FROM channel_members WHERE pseudonym_id = '98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
                         [],
                     )
                     .unwrap();
                 }
                 "token" => {
-                    conn.execute("UPDATE platform_identities SET token_epoch = token_epoch + 1 WHERE pseudonym_id = 'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",[]).unwrap();
+                    conn.execute("UPDATE platform_identities SET token_epoch = token_epoch + 1 WHERE pseudonym_id = '98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",[]).unwrap();
                 }
                 "storage" => {
                     f.state

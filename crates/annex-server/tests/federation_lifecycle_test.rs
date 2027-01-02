@@ -14,6 +14,7 @@
 //! 5. Policy change triggering re-evaluation
 //! 6. Federation severed on CONFLICT — message relay rejected
 
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_federation::FederatedMessageEnvelope;
 use annex_identity::MerkleTree;
@@ -66,17 +67,15 @@ fn build_state(db_path: &str, initial_policy: ServerPolicy) -> (Arc<AppState>, a
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(SigningKey::generate(&mut rand_core_10::UnwrapErr(
-            getrandom_04::SysRng,
-        ))),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
-            "http://server-b.local".to_string(),
+            "https://server-b.example.com".to_string(),
         )),
         policy: Arc::new(RwLock::new(initial_policy)),
         rate_limiter: RateLimiter::new(),
@@ -109,6 +108,22 @@ fn build_state(db_path: &str, initial_policy: ServerPolicy) -> (Arc<AppState>, a
 }
 
 /// Helper: send a request via `oneshot` with ConnectInfo injected.
+async fn send_request_fed(router: axum::Router, peer_state: &AppState, local_state: &AppState, request: Request<Body>) -> axum::response::Response {
+    let uri = request.uri().path().to_string();
+    let method = request.method().clone();
+    let raw_body = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
+    let raw_str = String::from_utf8(raw_body.to_vec()).unwrap();
+    let wrapped_body = common::wrap_federation_request(peer_state, local_state, &uri, &raw_str);
+    let mut request = Request::builder().uri(&uri).method(method).header("content-type", "application/json").body(Body::from(wrapped_body)).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
+    request.extensions_mut().insert(ConnectInfo(addr));
+    let resp = router.oneshot(request).await.expect("oneshot failed");
+    let hs = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (inner_status, inner_body) = common::unwrap_federation_response(hs, &bytes);
+    axum::http::Response::builder().status(StatusCode::from_u16(inner_status).unwrap()).body(Body::from(inner_body)).unwrap()
+}
+#[allow(dead_code)]
 async fn send_request(router: axum::Router, request: Request<Body>) -> axum::response::Response {
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
     let mut request = request;
@@ -119,7 +134,7 @@ async fn send_request(router: axum::Router, request: Request<Body>) -> axum::res
 /// Helper: build a signed `FederatedMessageEnvelope`.
 #[allow(clippy::too_many_arguments)]
 fn build_signed_envelope(
-    signing_key: &SigningKey,
+    peer_state: &AppState,
     message_id: &str,
     channel_id: &str,
     content: &str,
@@ -131,7 +146,7 @@ fn build_signed_envelope(
     let signature_input = format!(
         "{message_id}\n{channel_id}\n{content}\n{sender_pseudonym}\n{originating_server}\n{attestation_ref}\n{created_at}"
     );
-    let signature = signing_key.sign(signature_input.as_bytes());
+    let signature = annex_server::federation_authority::sign(peer_state, "annex-federation", signature_input.as_bytes()).unwrap();
 
     FederatedMessageEnvelope {
         envelope_version: None,
@@ -141,7 +156,7 @@ fn build_signed_envelope(
         sender_pseudonym: sender_pseudonym.to_string(),
         originating_server: originating_server.to_string(),
         attestation_ref: attestation_ref.to_string(),
-        signature: hex::encode(signature.to_bytes()),
+        signature,
         created_at: created_at.to_string(),
     }
 }
@@ -166,11 +181,10 @@ async fn test_federation_full_lifecycle() {
     let (state, pool) = build_state(&db_path, initial_policy);
 
     // Server A (remote) keypair
-    let remote_signing_key =
-        SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+    let remote_signing_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
-    let remote_origin = "http://server-a.local";
+    let remote_origin = "https://server-a.example.com";
 
     // Register Server A as a known instance
     {
@@ -182,6 +196,10 @@ async fn test_federation_full_lifecycle() {
         )
         .expect("failed to insert remote instance");
     }
+    let mut peer_state = (*state).clone();
+    peer_state.signing_key = common::default_test_peer_signing_key();
+    peer_state.public_url = std::sync::Arc::new(std::sync::RwLock::new("https://server-a.example.com".to_string()));
+    common::enroll_peer_authority(&state, &peer_state, "https://server-a.example.com");
 
     // =========================================================================
     // STEP 1: Federation handshake (Server A -> Server B)
@@ -202,8 +220,7 @@ async fn test_federation_full_lifecycle() {
     // Sign the handshake with the remote signing key
     let handshake_json = serde_json::to_string(&handshake).expect("failed to serialize handshake");
     let signing_payload = format!("{remote_origin}\n{handshake_json}");
-    let handshake_signature = remote_signing_key.sign(signing_payload.as_bytes());
-    let handshake_signature_hex = hex::encode(handshake_signature.to_bytes());
+    let handshake_signature_hex = annex_server::federation_authority::sign(&peer_state, "annex-federation", signing_payload.as_bytes()).unwrap();
 
     let handshake_payload = json!({
         "base_url": remote_origin,
@@ -219,7 +236,7 @@ async fn test_federation_full_lifecycle() {
         .body(Body::from(handshake_payload.to_string()))
         .expect("failed to build request");
 
-    let response = send_request(app((*state).clone()), request).await;
+    let response = send_request_fed(app((*state).clone()), &peer_state, &state, request).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -320,7 +337,7 @@ async fn test_federation_full_lifecycle() {
     let attestation_ref = format!("{topic}:{commitment_hex}");
 
     let envelope = build_signed_envelope(
-        &remote_signing_key,
+        &peer_state,
         "msg-lifecycle-001",
         channel_id,
         "Hello from Server A!",
@@ -339,7 +356,7 @@ async fn test_federation_full_lifecycle() {
         ))
         .expect("failed to build request");
 
-    let response = send_request(app((*state).clone()), request).await;
+    let response = send_request_fed(app((*state).clone()), &peer_state, &state, request).await;
 
     if response.status() != StatusCode::OK {
         let status = response.status();
@@ -428,7 +445,7 @@ async fn test_federation_full_lifecycle() {
     // incoming messages from Server A.
     // =========================================================================
     let rejected_envelope = build_signed_envelope(
-        &remote_signing_key,
+        &peer_state,
         "msg-lifecycle-002",
         channel_id,
         "This should be rejected!",
@@ -447,7 +464,7 @@ async fn test_federation_full_lifecycle() {
         ))
         .expect("failed to build request");
 
-    let response = send_request(app((*state).clone()), request).await;
+    let response = send_request_fed(app((*state).clone()), &peer_state, &state, request).await;
 
     assert_eq!(
         response.status(),
@@ -488,8 +505,7 @@ async fn test_federation_full_lifecycle() {
     // join federated channels.
     // =========================================================================
     let join_message = format!("{channel_id}\nnew-remote-user");
-    let join_signature = remote_signing_key.sign(join_message.as_bytes());
-    let join_signature_hex = hex::encode(join_signature.to_bytes());
+    let join_signature_hex = annex_server::federation_authority::sign(&peer_state, "annex-federation", join_message.as_bytes()).unwrap();
 
     // First, insert another federated identity to simulate a second remote user
     {
@@ -524,7 +540,7 @@ async fn test_federation_full_lifecycle() {
         .body(Body::from(join_payload.to_string()))
         .expect("failed to build request");
 
-    let response = send_request(app((*state).clone()), request).await;
+    let response = send_request_fed(app((*state).clone()), &peer_state, &state, request).await;
 
     assert_eq!(
         response.status(),

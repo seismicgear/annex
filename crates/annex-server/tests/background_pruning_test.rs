@@ -47,9 +47,7 @@ fn setup_state() -> (Arc<AppState>, annex_db::DbPool) {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -80,6 +78,7 @@ fn setup_state() -> (Arc<AppState>, annex_db::DbPool) {
         metrics: Default::default(),
     });
 
+    common::ensure_test_authority(&state);
     (state, pool)
 }
 

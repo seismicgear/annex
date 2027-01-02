@@ -70,15 +70,7 @@ async fn test_agent_websocket_behavior() {
     };
 
     // Load real vkey from repo root or fallback to a generated dummy for tests
-    let vkey_path = "zk/keys/membership_vkey.json";
-    let vkey = match std::fs::read_to_string(vkey_path) {
-        Ok(s) => annex_identity::zk::parse_verification_key(&s).expect("failed to parse vkey"),
-        Err(_) => match std::fs::read_to_string(format!("../../{vkey_path}")) {
-            Ok(s) => annex_identity::zk::parse_verification_key(&s).expect("failed to parse vkey"),
-            // Fallback to generated dummy key if file not found (e.g. in CI)
-            Err(_) => annex_identity::zk::generate_dummy_vkey(),
-        },
-    };
+    let vkey = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
 
     let at_rest_signing_key =
         ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));

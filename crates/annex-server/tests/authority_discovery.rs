@@ -7,10 +7,10 @@ use annex_server::{
     AppState,
 };
 use axum::{extract::Path, Extension, Json};
-use ed25519_dalek::Signer;
+// PQ authority signing via federation_authority::sign
 use std::sync::Arc;
 
-fn fixture() -> (Arc<AppState>, ed25519_dalek::SigningKey) {
+fn fixture() -> (Arc<AppState>, Arc<AppState>) {
     let pool = annex_db::create_pool(":memory:", Default::default()).unwrap();
     let policy = annex_types::ServerPolicy {
         federation_enabled: true,
@@ -22,8 +22,13 @@ fn fixture() -> (Arc<AppState>, ed25519_dalek::SigningKey) {
         policy.clone(),
     );
     state.signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]));
+    common::ensure_test_authority(&state);
     *state.public_url.write().unwrap() = "https://authority.test".into();
-    let peer = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+    let peer_key = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+    let peer_pool = annex_db::create_pool(":memory:", Default::default()).unwrap();
+    let mut peer_state = common::build_app_state(peer_pool, annex_identity::MerkleTree::new(20).unwrap(), policy.clone());
+    peer_state.signing_key = Arc::new(peer_key.clone());
+    common::enroll_peer_authority(&state, &peer_state, "https://peer.test");
     {
         let conn = state.pool.get().unwrap();
         annex_db::run_migrations(&conn).unwrap();
@@ -33,10 +38,10 @@ fn fixture() -> (Arc<AppState>, ed25519_dalek::SigningKey) {
         )
         .unwrap();
         conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,can_moderate) VALUES(1,'operator','HUMAN',1)",[]).unwrap();
-        conn.execute("INSERT INTO instances(id,base_url,public_key,label,status) VALUES(1,'https://peer.test',?1,'Peer','ACTIVE')",[hex::encode(peer.verifying_key().to_bytes())]).unwrap();
+        conn.execute("INSERT INTO instances(id,base_url,public_key,label,status) VALUES(1,'https://peer.test',?1,'Peer','ACTIVE')",[hex::encode(peer_key.verifying_key().to_bytes())]).unwrap();
         conn.execute("INSERT INTO federation_agreements(local_server_id,remote_instance_id,alignment_status,transfer_scope,agreement_json,active) VALUES(1,1,'ALIGNED','REFLECTION_SUMMARIES_ONLY','{}',1)",[]).unwrap();
     }
-    (Arc::new(state), peer)
+    (Arc::new(state), Arc::new(peer_state))
 }
 fn channel(state: &AppState, id: &str) {
     let conn = state.pool.get().unwrap();
@@ -60,7 +65,7 @@ fn channel(state: &AppState, id: &str) {
 }
 fn request(
     state: &AppState,
-    peer: &ed25519_dalek::SigningKey,
+    peer: &AppState,
     after: Option<String>,
     limit: usize,
 ) -> directory::DirectoryRequest {
@@ -68,7 +73,7 @@ fn request(
         version: 1,
         originating_server: "https://peer.test".into(),
         requesting_identity: authority::server_identity(&hex::encode(
-            peer.verifying_key().to_bytes(),
+            peer.signing_key.verifying_key().to_bytes(),
         ))
         .unwrap(),
         authority_identity: annex_server::device_certificates::server_identity(state),
@@ -82,10 +87,11 @@ fn request(
         created_at: annex_types::clock::Timestamp::now().timestamp(),
         signature: String::new(),
     };
-    request.signature = hex::encode(
-        peer.sign(authority::canonical_json(&request.signing_value()).as_bytes())
-            .to_bytes(),
-    );
+    request.signature = annex_server::federation_authority::sign(
+        peer,
+        "annex-channel-authority",
+        authority::canonical_json(&request.signing_value()).as_bytes(),
+    ).unwrap();
     request
 }
 async fn initialize(
@@ -116,14 +122,14 @@ async fn signed_directory_pages_are_bound_to_nonce_peer_policy_and_cursor() {
     let page = directory::receive(state.clone(), first.clone())
         .await
         .unwrap();
-    state
-        .signing_key
-        .verifying_key()
-        .verify_strict(
-            authority::canonical_json(&page.signing_value()).as_bytes(),
-            &ed25519_dalek::Signature::from_slice(&hex::decode(&page.signature).unwrap()).unwrap(),
-        )
-        .unwrap();
+    annex_server::federation_authority::verify_current(
+        &state,
+        &annex_server::device_certificates::server_identity(&state),
+        "annex-channel-authority",
+        authority::canonical_json(&page.signing_value()).as_bytes(),
+        &page.signature,
+    )
+    .unwrap();
     assert_eq!(
         page.request_sha256,
         authority::digest(&first.signing_value())

@@ -25,8 +25,8 @@ use ed25519_dalek::SigningKey;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
-fn dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 const CHANNEL_ID: &str = "chan-fed";

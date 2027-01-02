@@ -235,7 +235,6 @@ pub fn verify_bundle_author_signature(
 /// Produces the hex Ed25519 author signature for a bundle given the agent's
 /// 32-byte signing key. The counterpart to [`verify_bundle_author_signature`] —
 /// exposed so an agent client (and the tests) can sign bundles correctly.
-#[cfg(test)]
 pub fn sign_bundle_author(
     bundle: &ReflectionSummaryBundle,
     signing_key_bytes: &[u8; 32],
@@ -274,13 +273,13 @@ pub fn rtx_relay_signing_payload(
 /// per peer is not an optimisation — a per-peer attestation over a
 /// scope-stripped bundle would commit to the absence of the chain, and the next
 /// hop could then never tell a stripped bundle from one that never had a chain.
-#[cfg(test)]
 pub fn sign_origin_attestation(
     bundle: &ReflectionSummaryBundle,
     origin_server: &str,
     signing_key: &ed25519_dalek::SigningKey,
     max_hops: u8,
 ) -> OriginAttestation {
+    use ed25519_dalek::Signer;
     use sha2::{Digest, Sha256};
     let commitment = annex_rtx::reasoning_commitment(bundle.reasoning_chain.as_deref());
     let payload =
@@ -630,7 +629,7 @@ impl RtxService {
                 }
 
                 let count = deliveries.len();
-                crate::federation_authority::before_commit(&state)
+                crate::federation_authority::before_commit_on(&tx, &state)
                     .map_err(|_| ApiError::Unauthorized("author authority retired before publication".into()))?;
                 tx.commit().map_err(|e| ApiError::InternalServerError(format!("failed to commit RTX publication: {e}")))?;
                 Ok((count, deliveries))
@@ -1007,7 +1006,7 @@ pub async fn relay_rtx_bundle_onwards(
             let mut conn = state.pool.get()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let count = enqueue_rtx_bundle_onwards(&tx, &state, &bundle, &provenance).map_err(anyhow::Error::msg)?;
-            crate::federation_authority::before_commit(&state)?;
+            crate::federation_authority::before_commit_on(&tx, &state)?;
             tx.commit()?; Ok(count)
         }).map_err(|e| e.to_string())
     })

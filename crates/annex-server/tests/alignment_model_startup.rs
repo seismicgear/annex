@@ -18,6 +18,7 @@
 //! So a profile that takes the multi-tenant gates refuses to start without it —
 //! the same treatment as the dummy vkey, for the same reason.
 
+mod common;
 use annex_server::{config, startup::prepare_server, startup::StartupError};
 use std::sync::OnceLock;
 use tokio::sync::Mutex;
@@ -273,6 +274,8 @@ async fn a_changed_scorer_re_scores_the_verdicts_it_invalidated() {
     );
 
     std::env::set_var("ANNEX_SIGNING_KEY", "0a".repeat(32));
+    let _auth_cfg = common::ensure_test_authority_config_for_key(&ed25519_dalek::SigningKey::from_bytes(&[0x0au8; 32]));
+    std::env::set_var("ANNEX_DEVICE_AUTHORITY_CONFIG", &_auth_cfg);
     std::env::set_var("ANNEX_UPLOAD_DIR", dir.path());
     std::env::set_var("ANNEX_BUILD_PROFILE", "dev");
     let empty = tempfile::tempdir().expect("temp dir");
@@ -311,6 +314,8 @@ async fn a_second_start_with_the_same_scorer_does_not_re_score() {
     seed_stale_agent(&db_path);
 
     std::env::set_var("ANNEX_SIGNING_KEY", "0b".repeat(32));
+    let _auth_cfg = common::ensure_test_authority_config_for_key(&ed25519_dalek::SigningKey::from_bytes(&[0x0bu8; 32]));
+    std::env::set_var("ANNEX_DEVICE_AUTHORITY_CONFIG", &_auth_cfg);
     std::env::set_var("ANNEX_UPLOAD_DIR", dir.path());
     std::env::set_var("ANNEX_BUILD_PROFILE", "dev");
     let empty = tempfile::tempdir().expect("temp dir");

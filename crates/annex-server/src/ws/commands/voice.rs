@@ -136,6 +136,14 @@ pub(crate) async fn handle(ctx: &CommandContext<'_>, channel_id: String, text: S
         return;
     }
 
+    if ctx.state.tts_service.get_profile(&voice_profile_id).await.is_none() {
+        send_ws_error(
+            ctx.tx,
+            format!("TTS failed: voice profile '{voice_profile_id}' is not configured"),
+        );
+        return;
+    }
+
     let client = match svc.connect_agent_voice_client(ctx.identity, &channel_id).await {
         Ok(client) => client,
         Err(error) => {

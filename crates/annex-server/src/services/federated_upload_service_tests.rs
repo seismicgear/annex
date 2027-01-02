@@ -6,10 +6,10 @@ use annex_db::{create_pool, run_migrations, DbRuntimeSettings};
 use annex_types::ServerPolicy;
 use std::sync::{Mutex, RwLock};
 // Exact public identities generated through the live registry and certificate API.
-const ALICE: &str = "a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9";
-const ALICE_DEVICE: &str = "dd2c3e188c79af41e0306fe45d663659851ce03ed11856afe8cdc61d87934e41";
-const BOB: &str = "55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe";
-const BOB_DEVICE: &str = "fddf24e3925a6f7fa3735559b659672c50c1b8d3d9ed4c37c5f059f3b6d2b6c1";
+const ALICE: &str = "98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2";
+const ALICE_DEVICE: &str = "d19bf3f082782c87b783fe7134698aeff6e66d9f86afaf7cf9e9b8bf40bab3ff";
+const BOB: &str = "a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0";
+const BOB_DEVICE: &str = "913c39a8064707cf93ed36424268cfda6bdbdb0bb999a6d28d110dfbf37fceea";
 
 fn certified_fixture() -> serde_json::Value {
     serde_json::from_str(include_str!(
@@ -20,21 +20,34 @@ fn certified_fixture() -> serde_json::Value {
 fn install_certified_member(state: &AppState, index: usize) {
     let certificate: crate::device_certificates::DeviceCertificate =
         serde_json::from_value(certified_fixture()["certificates"][index].clone()).unwrap();
-    crate::device_certificates::verify_certificate(
-        &certificate,
-        &certificate.server_identity,
-        &certificate.pseudonym_id,
-        state.membership_vkey_v2.as_ref().unwrap(),
-    )
-    .unwrap();
-    state.pool.get().unwrap().execute("UPDATE member_device_keys SET device_certificate=?1,certificate_sha256=?2 WHERE server_id=1 AND pseudonym_id=?3 AND device_id=?4",
-        params![serde_json::to_string(&certificate).unwrap(),crate::device_certificates::certificate_digest(&certificate),certificate.pseudonym_id,certificate.device_id]).unwrap();
+    let f = certified_fixture();
+    let proof = &f["proofs"][&certificate.proof.sha256];
+    let conn = state.pool.get().unwrap();
+    crate::device_certificates::retain_proof(&conn, state, &certificate, proof).unwrap();
+    crate::device_certificates::verify_transfer_proof(state, &certificate, proof, None).unwrap();
+    state.pool.get().unwrap().execute("INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,ml_kem768_pub_hex,crypto_version,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,2,?5,?6)",
+        params![certificate.pseudonym_id,certificate.device_id,certificate.x25519_pub_hex,certificate.ml_kem768_pub_hex,serde_json::to_string(&certificate).unwrap(),crate::device_certificates::certificate_digest(&certificate)]).unwrap();
 }
 fn install_certified_manifest(state: &AppState) {
     use crate::services::channel_manifest::{self, SignedManifestEvent};
+    let f = certified_fixture();
     let conn = state.pool.get().unwrap();
+    for i in 0..f["certificates"].as_array().unwrap().len() {
+        let cert: crate::device_certificates::DeviceCertificate =
+            serde_json::from_value(f["certificates"][i].clone()).unwrap();
+        let proof = &f["proofs"][&cert.proof.sha256];
+        crate::device_certificates::retain_proof(&conn, state, &cert, proof).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO platform_identities(server_id,pseudonym_id,participant_type,active) VALUES(1,?1,'HUMAN',1)",
+            params![cert.pseudonym_id],
+        ).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,ml_kem768_pub_hex,crypto_version,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,2,?5,?6)",
+            params![cert.pseudonym_id, cert.device_id, cert.x25519_pub_hex, cert.ml_kem768_pub_hex, serde_json::to_string(&cert).unwrap(), crate::device_certificates::certificate_digest(&cert)],
+        ).unwrap();
+    }
     let mut projection = None;
-    for value in certified_fixture()["channels"]["general"]
+    for value in f["channels"]["general"]
         .as_array()
         .unwrap()
     {
@@ -42,7 +55,8 @@ fn install_certified_manifest(state: &AppState) {
         let next = channel_manifest::verify_transition(
             projection.as_ref(),
             &event,
-            state.membership_vkey_v2.as_ref().unwrap(),
+            &conn,
+            state,
         )
         .unwrap();
         channel_manifest::persist(&conn, state, "general", &event, &next).unwrap();
@@ -52,21 +66,22 @@ fn install_certified_manifest(state: &AppState) {
         .unwrap();
 }
 fn state(pool: annex_db::DbPool, root: &Path) -> AppState {
+    let f = certified_fixture();
+    crate::device_authority::install_test_authority(&f["authority"]).unwrap();
+    let seed_bytes = hex::decode(f["authority"]["server_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+    let seed: [u8; 32] = seed_bytes.try_into().unwrap();
     AppState {
         pool,
         merkle_tree: Arc::new(Mutex::new(annex_identity::MerkleTree::new(20).unwrap())),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).unwrap()),
         membership_vkey_v2: Some(Arc::new(
-            annex_identity::zk::parse_verification_key(&certified_fixture()["vkey"].to_string())
-                .unwrap(),
+            annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).unwrap(),
         )),
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&seed)),
         public_url: Arc::new(RwLock::new("http://localhost:3002".into())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: crate::middleware::RateLimiter::new(),
@@ -144,10 +159,9 @@ fn fixture() -> Fixture {
         [serde_json::to_string(&ServerPolicy::default()).unwrap()],
     )
     .unwrap();
-    conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,can_voice,can_moderate,can_invite,can_federate,can_bridge,active) VALUES(1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9','HUMAN',1,0,0,0,0,1)",[]).unwrap();
+    conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,can_voice,can_moderate,can_invite,can_federate,can_bridge,active) VALUES(1,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2','HUMAN',1,0,0,0,0,1)",[]).unwrap();
     conn.execute("INSERT INTO channels(channel_id,server_id,name,channel_type,federation_scope) VALUES('general',1,'General',json_quote('Text'),json_quote('Federated'))",[]).unwrap();
-    conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,'general','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9')",[]).unwrap();
-    conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex) VALUES(1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,?2)",params![ALICE_DEVICE.to_string(),certified_fixture()["certificates"][0]["x25519_pub_hex"].as_str().unwrap()]).unwrap();
+    conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,'general','98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2')",[]).unwrap();
     conn.execute("INSERT INTO messages(server_id,channel_id,message_id,sender_pseudonym,content) VALUES(1,'general','message','author','opaque')",[]).unwrap();
     let origin =
         ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
@@ -681,9 +695,9 @@ fn revoked_agreement_prevents_persisting_even_an_already_received_valid_chunk() 
 #[test]
 fn revoked_local_reader_prevents_committing_an_inflight_chunk() {
     for sql in [
-        "DELETE FROM channel_members WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE platform_identities SET active=0 WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+        "DELETE FROM channel_members WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE platform_identities SET active=0 WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
     ] {
         let f = fixture();
         record(&f);
@@ -909,15 +923,15 @@ fn origin_fixture() -> Fixture {
     let d = &f.accepted.descriptor;
     let device = ALICE_DEVICE.to_string();
     let conn = f.state.pool.get().unwrap();
-    conn.execute("INSERT INTO federated_identities(server_id,remote_instance_id,commitment_hex,pseudonym_id,vrp_topic) VALUES(1,1,'aa','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9','general')",[]).unwrap();
+    conn.execute("INSERT INTO federated_identities(server_id,remote_instance_id,commitment_hex,pseudonym_id,vrp_topic) VALUES(1,1,'aa','98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2','general')",[]).unwrap();
     conn.execute(
         "UPDATE channels SET e2e_enabled=1 WHERE channel_id='general'",
         [],
     )
     .unwrap();
     conn.execute("UPDATE channel_key_state SET current_epoch=1,required_epoch=1,current_key_id=?1 WHERE channel_id='general'",[&d.key_id]).unwrap();
-    conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'general',1,?1,1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?2)",params![d.key_id,device]).unwrap();
-    conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,1,?2,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,'controlled-test-wrap')",params![device,d.key_id]).unwrap();
+    conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'general',1,?1,1,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?2)",params![d.key_id,device]).unwrap();
+    conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?1,1,?2,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?1,'controlled-test-wrap')",params![device,d.key_id]).unwrap();
     conn.execute("UPDATE channel_authorities SET authority_identity=?1,authority_key_hex=?2,authority_url=?3,authority_peer_id=NULL,local_authority=1,head_seq=7,head_hash=?4 WHERE server_id=1 AND channel_id='general'",params![local,local_key,f.state.get_public_url(),f.accepted.accepted_event_hash]).unwrap();
     conn.execute("INSERT INTO channel_authority_attachment_bindings(server_id,channel_id,message_id,attachment_id,accepted_seq,accepted_hash,descriptor_json) VALUES(1,'general','message',?1,7,?2,?3)",params![d.attachment_id,f.accepted.accepted_event_hash,serde_json::to_string(d).unwrap()]).unwrap();
     let relative = format!("chat/files/{}.bin", d.attachment_id);
@@ -1038,6 +1052,8 @@ fn remote_origin_fixture() -> Fixture {
         "../../tests/fixtures/attachment-remote-reader-public.json"
     ))
     .unwrap();
+    crate::device_authority::install_test_authority(&public["authority"]).unwrap();
+    crate::device_authority_peer::install_test_peer(&local, &certified_fixture()["authority"]).unwrap();
     assert_eq!(public["authority_identity"], local);
     let mut projection = None;
     for value in public["channels"]["general"].as_array().unwrap() {
@@ -1045,7 +1061,8 @@ fn remote_origin_fixture() -> Fixture {
         let next = channel_manifest::verify_transition(
             projection.as_ref(),
             &event,
-            f.state.membership_vkey_v2.as_ref().unwrap(),
+            &conn,
+            &f.state,
         )
         .unwrap();
         channel_manifest::persist(&conn, &f.state, "general", &event, &next).unwrap();
@@ -1070,17 +1087,16 @@ fn remote_origin_fixture() -> Fixture {
         expires_at: issued_at + 120,
         signature: String::new(),
     };
-    attestation.signature = hex::encode(
-        f.peer_key
-            .sign(authority::canonical_json(&attestation.signing_value()).as_bytes())
-            .to_bytes(),
-    );
+    let mut peer_state = f.state.clone();
+    peer_state.signing_key = f.peer_key.clone();
+    attestation.signature = authority::sign(&peer_state, &attestation.signing_value()).unwrap();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
     let receipt = human_federation::accept(&tx, &f.state, &attestation).unwrap();
     receipt
         .verify(
+            &f.state,
             &attestation,
             &hex::encode(f.state.signing_key.verifying_key().to_bytes()),
         )
@@ -1110,7 +1126,8 @@ async fn certified_origin_browser_read_refuses_actual_authority_outage_without_l
     let address = listener.local_addr().unwrap();
     drop(listener);
     assert!(std::net::TcpStream::connect(address).is_err());
-    let authority_url = format!("http://{address}");
+    let authority_url = format!("https://{address}");
+    crate::device_authority_peer::install_test_peer_with_url(&local_identity(&f.state), &public["authority"], &authority_url).unwrap();
     let conn = f.state.pool.get().unwrap();
     conn.execute(
         "DELETE FROM federated_identities WHERE pseudonym_id=?1",
@@ -1147,7 +1164,8 @@ async fn certified_origin_browser_read_refuses_actual_authority_outage_without_l
         let next = channel_manifest::verify_transition(
             projection.as_ref(),
             &event,
-            f.state.membership_vkey_v2.as_ref().unwrap(),
+            &conn,
+            &f.state,
         )
         .unwrap();
         channel_manifest::persist(&conn, &f.state, "general", &event, &next).unwrap();
@@ -1204,8 +1222,8 @@ fn local_authority_replica_fixture() -> Fixture {
     )
     .unwrap();
     conn.execute("UPDATE channel_key_state SET current_epoch=1,required_epoch=1,current_key_id=?1 WHERE channel_id='general'",[&d.key_id]).unwrap();
-    conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'general',1,?1,1,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?2)",params![d.key_id,device]).unwrap();
-    conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,1,?2,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?1,'controlled-test-wrap')",params![device,d.key_id]).unwrap();
+    conn.execute("INSERT INTO channel_key_epochs(server_id,channel_id,epoch,key_id,committed_revision,committed_by_pseudonym,committed_by_device) VALUES(1,'general',1,?1,1,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?2)",params![d.key_id,device]).unwrap();
+    conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?1,1,?2,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?1,'controlled-test-wrap')",params![device,d.key_id]).unwrap();
     conn.execute("UPDATE channel_authorities SET authority_identity=?1,authority_key_hex=?2,authority_url=?3,authority_peer_id=NULL,local_authority=1,head_seq=7,head_hash=?4 WHERE server_id=1 AND channel_id='general'",params![identity,key,f.state.get_public_url(),f.accepted.accepted_event_hash]).unwrap();
     conn.execute("INSERT INTO channel_authority_attachment_bindings(server_id,channel_id,message_id,attachment_id,accepted_seq,accepted_hash,descriptor_json) VALUES(1,'general','message',?1,7,?2,?3)",params![d.attachment_id,f.accepted.accepted_event_hash,serde_json::to_string(d).unwrap()]).unwrap();
     drop(conn);
@@ -1224,10 +1242,10 @@ fn complete_prefix(f: &Fixture) -> Transfer {
 #[tokio::test]
 async fn verified_replica_finalization_and_browser_read_require_current_authority_entitlement() {
     for sql in [
-        "DELETE FROM channel_members WHERE channel_id='general' AND pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE platform_identities SET token_epoch=token_epoch+1 WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+        "DELETE FROM channel_members WHERE channel_id='general' AND pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE platform_identities SET token_epoch=token_epoch+1 WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
         "UPDATE federation_agreements SET active=0",
     ] {
         let f = local_authority_replica_fixture();
@@ -1332,12 +1350,11 @@ async fn authorized_member_retry_retargets_exact_prefix_and_invalidates_old_read
     let device = BOB_DEVICE.to_string();
     {
         let conn = f.state.pool.get().unwrap();
-        conn.execute("INSERT INTO platform_identities(server_id,pseudonym_id,participant_type,active) VALUES(1,'55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe','HUMAN',1)",[]).unwrap();
-        conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,'general','55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe')",[]).unwrap();
-        conn.execute("INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex) VALUES(1,'55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe',?1,?2)",params![device,certified_fixture()["certificates"][1]["x25519_pub_hex"].as_str().unwrap()]).unwrap();
-        conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','55120518bd6a31a9c76521d0fd5a14b9f0382ec11ef3710d801a6094a9d91abe',?1,1,?2,'a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9',?3,'controlled-test-wrap')",params![device,f.accepted.descriptor.key_id,ALICE_DEVICE.to_string()]).unwrap();
+        conn.execute("INSERT OR IGNORE INTO platform_identities(server_id,pseudonym_id,participant_type,active) VALUES(1,'a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0','HUMAN',1)",[]).unwrap();
+        conn.execute("INSERT INTO channel_members(server_id,channel_id,pseudonym_id) VALUES(1,'general','a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0')",[]).unwrap();
+        conn.execute("INSERT INTO channel_device_key_wraps(server_id,channel_id,recipient_pseudonym_id,recipient_device_id,epoch,key_id,sender_pseudonym_id,sender_device_id,wrapped_key_b64) VALUES(1,'general','a8069b10b30c8238a8cfeb6f2a1290910e51810b6c1545e7cdd1a281e59c4dc0',?1,1,?2,'98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2',?3,'controlled-test-wrap')",params![device,f.accepted.descriptor.key_id,ALICE_DEVICE.to_string()]).unwrap();
         conn.execute(
-            "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+            "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
             [],
         )
         .unwrap();
@@ -1400,9 +1417,9 @@ async fn actual_origin_reads_two_ranges_with_fresh_authority_permits_and_rejects
 #[tokio::test]
 async fn fresh_authority_refuses_later_chunk_after_member_device_or_epoch_entitlement_revocation() {
     for sql in [
-        "DELETE FROM channel_members WHERE channel_id='general' AND pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
-        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='a4e3db74fa4189195e2b75ce950a0ef56ebe4fe8b809960f1ed78d647ee4c4d9'",
+        "DELETE FROM channel_members WHERE channel_id='general' AND pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "UPDATE member_device_keys SET revoked_at=datetime('now') WHERE pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
+        "DELETE FROM channel_device_key_wraps WHERE recipient_pseudonym_id='98303f5f65a4f22b3c5cecb977cc10c2e6f5e48245c3a9fbee22daa573cedcb2'",
         "UPDATE federation_agreements SET active=0",
         "UPDATE federated_human_memberships SET expires_at=unixepoch()-1",
         "UPDATE federated_human_memberships SET channel_id='wrong-channel'",

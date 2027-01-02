@@ -30,11 +30,12 @@ fn vectors() -> &'static Value {
     })
 }
 fn entry(seed: u8) -> &'static Value {
+    let mapped = match seed { 11 => 17, 12 => 19, 21 => 18, 22 => 20, other => other };
     vectors()["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["public_test_x25519_byte"] == seed)
+        .find(|e| e["public_test_x25519_byte"] == mapped)
         .unwrap()
 }
 fn pid(name: &str) -> String {
@@ -64,6 +65,18 @@ fn signer(device: &str) -> ed25519_dalek::SigningKey {
             .try_into()
             .unwrap(),
     )
+}
+fn dual_sign(device: &str, input: &[u8]) -> (String, String) {
+    let e = vectors()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["certificate"]["device_id"] == device)
+        .unwrap();
+    let secret = hex::decode(e["public_test_dual_secret_hex"].as_str().unwrap()).unwrap();
+    let ds = annex_pq::signatures::DualSigner::from_secret_bytes(&secret).unwrap();
+    let sig = ds.sign(input).unwrap();
+    (hex::encode(&sig[..64]), hex::encode(&sig[64..]))
 }
 struct Fixture {
     state: Arc<AppState>,
@@ -107,9 +120,14 @@ impl Fixture {
             annex_types::ServerPolicy::default(),
         );
         state.enforce_zk_proofs = true;
-        state.signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]));
+        let auth_seed: [u8; 32] = hex::decode(vectors()["authority"]["server_ed25519_seed_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        state.signing_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&auth_seed));
+        common::install_fixture_authority(&state, &vectors()["authority"]);
         state.membership_vkey_v2 = Some(Arc::new(
-            annex_identity::zk::parse_verification_key(&vectors()["vkey"].to_string()).unwrap(),
+            annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).unwrap(),
         ));
         let state = Arc::new(state);
         Self {
@@ -168,7 +186,8 @@ impl Fixture {
             .clone();
         let certificate: DeviceCertificate = serde_json::from_value(certificate).unwrap();
         let mut event = manifest::SignedManifestEvent {
-            version: 1,
+            version: 2,
+            suite: manifest::SUITE.into(),
             authority_identity: certificate.server_identity.clone(),
             channel_id: "secure".into(),
             seq: history["head_seq"].as_i64().unwrap() + 1,
@@ -177,12 +196,16 @@ impl Fixture {
             signer_pseudonym_id: pid(name),
             signer_device_id: device.into(),
             signer_certificate_sha256: certificate_digest(&certificate),
+            signer_trust_epoch: certificate.trust_epoch,
             event_hash: String::new(),
             signature_hex: String::new(),
+            ml_dsa87_signature_hex: String::new(),
         };
         let input = manifest::signing_input(&event);
         event.event_hash = hex::encode(Sha256::digest(&input));
-        event.signature_hex = hex::encode(signer(device).sign(&input).to_bytes());
+        let (ed_sig, pq_sig) = dual_sign(device, &input);
+        event.signature_hex = ed_sig;
+        event.ml_dsa87_signature_hex = pq_sig;
         let (status, value) = self
             .call(
                 "POST",
@@ -197,7 +220,7 @@ impl Fixture {
     async fn publish(&self, name: &str, seed: u8) -> String {
         let certificate = cert(seed);
         assert_eq!(certificate.pseudonym_id, pid(name));
-        let (status,value)=self.call("PUT","/api/keys/me",name,Some(json!({"version":2,"x25519_pub_hex":certificate.x25519_pub_hex,"device_certificate":certificate}))).await;
+        let (status,value)=self.call("PUT","/api/keys/me",name,Some(json!({"version":2,"x25519_pub_hex":certificate.x25519_pub_hex,"ml_kem768_pub_hex":certificate.ml_kem768_pub_hex,"device_certificate":certificate,"membership_proof":vectors()["proofs"][&certificate.proof.sha256]}))).await;
         assert_eq!(status, StatusCode::OK, "{value}");
         let directory = self.directory().await;
         let projection = &directory["manifest"];
@@ -335,12 +358,14 @@ fn sign_wrap(request: &mut Value, directory: &Value) {
     digests.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let p = &directory["manifest"];
     let receipt = manifest::WrapReceipt {
-        version: 1,
+        version: 2,
+        suite: manifest::SUITE.into(),
         authority_identity: directory["authority_identity"].as_str().unwrap().into(),
         channel_id: "secure".into(),
         sender_pseudonym_id: cert.pseudonym_id.clone(),
         sender_device_id: sender.into(),
         sender_certificate_sha256: certificate_digest(&cert),
+        sender_trust_epoch: cert.trust_epoch,
         manifest_seq: p["head_seq"].as_i64().unwrap(),
         manifest_hash: p["head_hash"].as_str().unwrap().into(),
         operation: request["operation"].as_str().unwrap().into(),
@@ -349,9 +374,11 @@ fn sign_wrap(request: &mut Value, directory: &Value) {
         key_id: request["key_id"].as_str().unwrap().into(),
         wrap_digests: digests,
         signature_hex: String::new(),
+        ml_dsa87_signature_hex: String::new(),
         authorization_sha256: String::new(),
     };
-    request["authorization"] = json!({"manifest_seq":receipt.manifest_seq,"manifest_hash":receipt.manifest_hash,"signature_hex":hex::encode(signer(sender).sign(&manifest::wrap_signing_input(&receipt)).to_bytes())});
+    let (ed_sig, pq_sig) = dual_sign(sender, &manifest::wrap_signing_input(&receipt));
+    request["authorization"] = json!({"manifest_seq":receipt.manifest_seq,"manifest_hash":receipt.manifest_hash,"signature_hex":ed_sig,"ml_dsa87_signature_hex":pq_sig});
 }
 fn wrap_request(directory: &Value, operation: &str, epoch: i64, cek: u8) -> Value {
     let key = key_id(cek);
@@ -375,7 +402,7 @@ fn wrap_request(directory: &Value, operation: &str, epoch: i64, cek: u8) -> Valu
 }
 fn body(epoch: i64, cek: u8) -> String {
     format!(
-        "e2e2:{epoch}:{}:{}",
+        "e2e3:{epoch}:{}:{}",
         key_id(cek),
         STANDARD.encode([1u8; 48])
     )
@@ -816,7 +843,7 @@ async fn device_admission_lists_only_missing_wraps_and_does_not_replace_existing
 fn message_header_parser_rejects_noncanonical_or_unsafe_epochs() {
     for n in ["0", "01", "+1", "-1", "1e1", "9007199254740992"] {
         assert!(e2e_service::parse_message_body(&format!(
-            "e2e2:{n}:{}:{}",
+            "e2e3:{n}:{}:{}",
             key_id(1),
             STANDARD.encode([0u8; 28])
         ))

@@ -32,7 +32,8 @@ CREATE TRIGGER cleanup_unreferenced_message_upload AFTER DELETE ON message_uploa
  DELETE FROM uploads WHERE server_id=OLD.server_id AND upload_id=OLD.upload_id
  AND NOT EXISTS(SELECT 1 FROM message_uploads WHERE server_id=OLD.server_id AND upload_id=OLD.upload_id)
  AND NOT EXISTS(SELECT 1 FROM pq_attachment_publications a JOIN messages m ON m.server_id=a.server_id AND m.message_id=a.message_id
- WHERE a.server_id=OLD.server_id AND a.upload_id=OLD.upload_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')));
+ WHERE a.server_id=OLD.server_id AND a.upload_id=OLD.upload_id AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR datetime(m.expires_at)>datetime('now')))
+ AND NOT EXISTS(SELECT 1 FROM channel_reconciliation_guards g WHERE g.server_id=uploads.server_id AND g.channel_id=uploads.channel_id);
 END;
 CREATE TRIGGER pq_content_message_erased BEFORE DELETE ON messages BEGIN
  DELETE FROM pq_payload_replacements WHERE server_id=OLD.server_id AND channel_id=OLD.channel_id AND source_message_id=OLD.message_id;

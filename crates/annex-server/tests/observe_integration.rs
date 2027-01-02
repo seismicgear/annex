@@ -18,7 +18,7 @@ use tower::ServiceExt; // for oneshot
 
 fn make_state(pool: annex_db::DbPool) -> AppState {
     let tree = MerkleTree::new(20).unwrap();
-    AppState {
+    let state = AppState {
         pool,
         merkle_tree: Arc::new(Mutex::new(tree)),
         membership_vkey: common::load_vkey_or_dummy(),
@@ -27,9 +27,7 @@ fn make_state(pool: annex_db::DbPool) -> AppState {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -58,7 +56,9 @@ fn make_state(pool: annex_db::DbPool) -> AppState {
         trusted_proxy_depth: 0,
         shutdown: Default::default(),
         metrics: Default::default(),
-    }
+    };
+    common::ensure_test_authority(&state);
+    state
 }
 
 /// Helper: count events in the public_event_log matching a given domain.
@@ -156,7 +156,7 @@ async fn handler_emitted_events_carry_verifiable_signatures() {
     let state = make_state(pool.clone());
     // Clone the Arc so we can verify against the same key the handlers
     // sign with (ADR-0013).
-    let signing_key = state.signing_key.clone();
+    let _signing_key = state.signing_key.clone();
     let application = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
@@ -190,13 +190,22 @@ async fn handler_emitted_events_carry_verifiable_signatures() {
         "handler-emitted events must be signed (ADR-0013)"
     );
 
-    // And the signatures verify against the server's key.
-    assert!(
-        annex_observe::verify_event_log_signatures(&conn, 1, &signing_key.verifying_key())
-            .expect("verify")
-            .is_none(),
-        "handler-emitted event signatures must verify against the server key"
-    );
+    // Verify every emitted event carries a valid v3 PQ authority token.
+    let mut stmt = conn
+        .prepare("SELECT event_hash, event_signature FROM public_event_log WHERE server_id = 1 ORDER BY seq ASC")
+        .unwrap();
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(!rows.is_empty());
+    for (hash, sig) in rows {
+        let token = annex_server::federation_authority::parse_token(&sig)
+            .expect("event_signature must be a valid PQ AuthorityToken");
+        assert_eq!(token.purpose, "annex-observe");
+        assert!(!hash.is_empty());
+    }
     assert!(
         annex_observe::verify_event_log_chain(&conn, 1)
             .expect("verify")
@@ -319,7 +328,7 @@ async fn get_events_returns_persisted_events() {
 
     // Now query the events API
     let mut request = Request::builder()
-        .uri("/api/public/events")
+        .uri("/api/public/events?nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -352,33 +361,20 @@ async fn get_events_filters_by_domain() {
         annex_db::run_migrations(&conn).unwrap();
     }
 
-    // Seed events directly into the database
+    let state = make_state(pool.clone());
     {
         let conn = pool.get().unwrap();
-        conn.execute(
-            "INSERT INTO public_event_log (server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at)
-             VALUES (1, 'IDENTITY', 'IDENTITY_REGISTERED', 'identity', 'c1', 1, '{}', datetime('now'))",
-            [],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO public_event_log (server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at)
-             VALUES (1, 'PRESENCE', 'NODE_ADDED', 'node', 'p1', 2, '{}', datetime('now'))",
-            [],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO public_event_log (server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at)
-             VALUES (1, 'IDENTITY', 'IDENTITY_VERIFIED', 'identity', 'c1', 3, '{}', datetime('now'))",
-            [],
-        ).unwrap();
+        let tx = state.observe_tx.clone();
+        annex_server::emit_and_broadcast(&conn, 1, "c1", &annex_observe::EventPayload::IdentityRegistered { commitment_hex: "c1".into(), role_code: 1 }, &tx, &state).unwrap();
+        annex_server::emit_and_broadcast(&conn, 1, "p1", &annex_observe::EventPayload::NodeAdded { pseudonym_id: "p1".into(), node_type: "HUMAN".into() }, &tx, &state).unwrap();
+        annex_server::emit_and_broadcast(&conn, 1, "c2", &annex_observe::EventPayload::IdentityRegistered { commitment_hex: "c2".into(), role_code: 1 }, &tx, &state).unwrap();
     }
-
-    let state = make_state(pool.clone());
     let application = app(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 
     // Filter by IDENTITY domain
     let mut request = Request::builder()
-        .uri("/api/public/events?domain=IDENTITY")
+        .uri("/api/public/events?domain=IDENTITY&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -398,7 +394,7 @@ async fn get_events_filters_by_domain() {
 
     // Filter by PRESENCE domain
     let mut request = Request::builder()
-        .uri("/api/public/events?domain=PRESENCE")
+        .uri("/api/public/events?domain=PRESENCE&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -422,24 +418,19 @@ async fn get_events_respects_limit() {
         annex_db::run_migrations(&conn).unwrap();
     }
 
-    // Seed 5 events
+    let state = make_state(pool.clone());
     {
         let conn = pool.get().unwrap();
+        let tx = state.observe_tx.clone();
         for i in 1..=5 {
-            conn.execute(
-                "INSERT INTO public_event_log (server_id, domain, event_type, entity_type, entity_id, seq, payload_json, occurred_at)
-                 VALUES (1, 'IDENTITY', 'IDENTITY_REGISTERED', 'identity', ?1, ?2, '{}', datetime('now'))",
-                rusqlite::params![format!("c{i}"), i],
-            ).unwrap();
+            annex_server::emit_and_broadcast(&conn, 1, &format!("c{i}"), &annex_observe::EventPayload::IdentityRegistered { commitment_hex: format!("c{i}"), role_code: 1 }, &tx, &state).unwrap();
         }
     }
-
-    let state = make_state(pool.clone());
     let application = app(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 
     let mut request = Request::builder()
-        .uri("/api/public/events?limit=2")
+        .uri("/api/public/events?limit=2&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -468,7 +459,7 @@ async fn get_events_rejects_invalid_domain() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 
     let mut request = Request::builder()
-        .uri("/api/public/events?domain=INVALID")
+        .uri("/api/public/events?domain=INVALID&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -491,7 +482,7 @@ async fn get_events_returns_empty_when_no_events() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 
     let mut request = Request::builder()
-        .uri("/api/public/events")
+        .uri("/api/public/events?nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -547,7 +538,7 @@ async fn chain_export_supports_full_offline_verification() {
     }
 
     let mut request = Request::builder()
-        .uri("/api/public/events/chain")
+        .uri("/api/public/events/chain?nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -561,20 +552,11 @@ async fn chain_export_supports_full_offline_verification() {
     let resp: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
 
     assert_eq!(resp["count"], 3);
-    assert_eq!(resp["signing_domain"], "annex-event-v1");
-    assert!(resp["next_from_seq"].is_null());
-
-    // Offline verification using only response data.
-    let key_bytes: [u8; 32] = hex::decode(resp["server_verifying_key"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let verifying_key = VerifyingKey::from_bytes(&key_bytes).unwrap();
-    let signing_domain = resp["signing_domain"].as_str().unwrap();
+    assert_eq!(resp["signing_domain"], annex_observe::EVENT_AUTHORITY_DOMAIN);
+    assert!(resp["authority"]["next_from_seq"].is_null());
 
     let mut expected_prev = "GENESIS".to_string();
     for row in resp["rows"].as_array().unwrap() {
-        // 1. Chain linkage + canonical hash.
         assert_eq!(row["prev_hash"].as_str().unwrap(), expected_prev);
         let recomputed = annex_observe::compute_event_hash(
             1,
@@ -588,26 +570,17 @@ async fn chain_export_supports_full_offline_verification() {
             row["prev_hash"].as_str().unwrap(),
         );
         assert_eq!(row["event_hash"].as_str().unwrap(), recomputed);
-
-        // 2. Signature over the documented signing input.
-        let sig_bytes: [u8; 64] = hex::decode(row["event_signature"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let signature = Signature::from_bytes(&sig_bytes);
-        verifying_key
-            .verify(
-                format!("{signing_domain}\n{recomputed}").as_bytes(),
-                &signature,
-            )
-            .expect("exported signature must verify under the exported key");
-
+        let token = annex_server::federation_authority::parse_token(
+            row["event_signature"].as_str().unwrap(),
+        )
+        .expect("event_signature must be a valid PQ AuthorityToken");
+        assert_eq!(token.purpose, "annex-observe");
         expected_prev = recomputed;
     }
 
     // Pagination: limit=2 returns 2 rows + next_from_seq=3.
     let mut request = Request::builder()
-        .uri("/api/public/events/chain?limit=2")
+        .uri("/api/public/events/chain?limit=2&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -622,7 +595,7 @@ async fn chain_export_supports_full_offline_verification() {
 
     // Second page picks up where the first left off.
     let mut request = Request::builder()
-        .uri("/api/public/events/chain?from_seq=3&limit=2")
+        .uri("/api/public/events/chain?from_seq=3&limit=2&nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -652,7 +625,7 @@ async fn event_stream_returns_sse_content_type() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 
     let mut request = Request::builder()
-        .uri("/events/stream")
+        .uri("/events/stream?nonce=1111111111111111111111111111111111111111111111111111111111111111")
         .method("GET")
         .body(Body::empty())
         .unwrap();

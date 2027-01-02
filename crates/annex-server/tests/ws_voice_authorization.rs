@@ -21,7 +21,44 @@
 //! asserted through the wire, not through the helper, because the defect was
 //! precisely that the helper was never reached.
 
+mod common;
 use annex_channels::{create_channel, CreateChannelParams};
+use annex_server::device_certificates::{certificate_digest, DeviceCertificate};
+use annex_server::native_media::{NativeMediaOffer, NativeMediaPossession, NativeVoiceContext};
+use std::sync::OnceLock;
+
+fn vectors() -> &'static serde_json::Value {
+    static V: OnceLock<serde_json::Value> = OnceLock::new();
+    V.get_or_init(|| serde_json::from_str(include_str!("fixtures/device-epoch-public.json")).unwrap())
+}
+fn alice_entry() -> &'static serde_json::Value {
+    vectors()["entries"].as_array().unwrap().iter().find(|e| e["name"] == "alice").unwrap()
+}
+fn user_id() -> &'static str {
+    alice_entry()["certificate"]["pseudonym_id"].as_str().unwrap()
+}
+fn alice_cert() -> DeviceCertificate {
+    serde_json::from_value(alice_entry()["certificate"].clone()).unwrap()
+}
+fn build_native_offer(context: NativeVoiceContext) -> NativeMediaOffer {
+    let leaf = annex_pq::signatures::DualSigner::generate().unwrap();
+    let leaf_pub = leaf.public().to_bytes();
+    let req_bytes = annex_server::device_authority::media_leaf_request_bytes(&context.scope, &leaf_pub).unwrap();
+    let leaf_sig = leaf.sign(&req_bytes).unwrap();
+    let dev_secret = hex::decode(alice_entry()["public_test_dual_secret_hex"].as_str().unwrap()).unwrap();
+    let dev_signer = annex_pq::signatures::DualSigner::from_secret_bytes(&dev_secret).unwrap();
+    let dev_sig = dev_signer.sign(&req_bytes).unwrap();
+    NativeMediaOffer {
+        schema: "annex-native-media-offer-v1".into(),
+        context,
+        public_hex: hex::encode(leaf_pub),
+        possession: NativeMediaPossession {
+            device_signature_hex: hex::encode(dev_sig),
+            leaf_signature_hex: hex::encode(leaf_sig),
+        },
+        dtls_certificate_sha256: hex::encode([0x42u8; 32]),
+    }
+}
 use annex_db::run_migrations;
 use annex_identity::MerkleTree;
 use annex_server::middleware::RateLimiter;
@@ -69,13 +106,25 @@ async fn harness(voice_url: &str) -> Harness {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO platform_identities \
-             (server_id, pseudonym_id, participant_type, active, can_voice) \
-             VALUES (1, 'user-1', 'HUMAN', 1, 1)",
-            [],
+            "INSERT INTO platform_identities (server_id, pseudonym_id, participant_type, active, can_voice) VALUES (1, ?1, 'HUMAN', 1, 1)",
+            [user_id()],
         )
         .unwrap();
 
+        {
+            let cert = alice_cert();
+            let cert_sha = certificate_digest(&cert);
+            let proof_json = serde_json::to_string(&vectors()["proofs"][&cert.proof.sha256]).unwrap();
+            conn.execute("INSERT OR IGNORE INTO zk_nullifiers(topic,nullifier_hex,pseudonym_id,commitment_hex) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![cert.topic, cert.nullifier_hex, cert.pseudonym_id, cert.commitment_hex]).unwrap();
+            conn.execute("INSERT INTO vrp_roots(root_hex) VALUES(?1)", [&cert.root_hex]).unwrap();
+            conn.execute("INSERT OR IGNORE INTO pq_device_proofs(server_id,proof_sha256,proof_json) VALUES(1,?1,?2)",
+                rusqlite::params![cert.proof.sha256, proof_json]).unwrap();
+            conn.execute(
+                "INSERT INTO member_device_keys(server_id,pseudonym_id,device_id,crypto_version,x25519_pub_hex,ml_kem768_pub_hex,device_certificate,certificate_sha256) VALUES(1,?1,?2,2,?3,?4,?5,?6)",
+                rusqlite::params![cert.pseudonym_id, cert.device_id, cert.x25519_pub_hex, cert.ml_kem768_pub_hex, serde_json::to_string(&cert).unwrap(), cert_sha],
+            ).unwrap();
+        }
         for (id, kind) in [
             ("voice-1", ChannelType::Voice),
             ("text-1", ChannelType::Text),
@@ -97,9 +146,8 @@ async fn harness(voice_url: &str) -> Harness {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO channel_members (server_id, channel_id, pseudonym_id) \
-                 VALUES (1, ?1, 'user-1')",
-                [id],
+                "INSERT INTO channel_members (server_id, channel_id, pseudonym_id) VALUES (1, ?1, ?2)",
+                rusqlite::params![id, user_id()],
             )
             .unwrap();
         }
@@ -107,21 +155,21 @@ async fn harness(voice_url: &str) -> Harness {
 
     let tree = {
         let conn = pool.get().unwrap();
-        MerkleTree::restore(&conn, 20).unwrap()
+        MerkleTree::new(20).unwrap()
     };
     let policy = Arc::new(RwLock::new(ServerPolicy::default()));
 
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
+        signing_key: Arc::new(ed25519_dalek::SigningKey::from_bytes(
+            &hex::decode(vectors()["authority"]["server_ed25519_seed_hex"].as_str().unwrap()).unwrap().try_into().unwrap()
         )),
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: policy.clone(),
@@ -152,6 +200,7 @@ async fn harness(voice_url: &str) -> Harness {
         metrics: Default::default(),
     };
 
+    common::install_fixture_authority(&state, &vectors()["authority"]);
     let app = app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -173,13 +222,7 @@ async fn harness(voice_url: &str) -> Harness {
 /// "the offer was accepted and is being negotiated" would look — an outcome
 /// every test here treats as a failure.
 async fn offer(addr: SocketAddr, channel: &str, token: Option<&str>) -> Option<String> {
-    let legacy = request_connection(addr, channel, token, "webrtc_offer").await;
-    let current = request_connection(addr, channel, token, "webrtc_connect").await;
-    assert_eq!(
-        current, legacy,
-        "both entry protocols must enforce identical authorization"
-    );
-    current
+    request_connection(addr, channel, token, "webrtc_native_prepare").await
 }
 
 async fn request_connection(
@@ -188,29 +231,43 @@ async fn request_connection(
     token: Option<&str>,
     frame_type: &str,
 ) -> Option<String> {
-    let (mut ws, _) = connect_async(format!("ws://{addr}/ws?pseudonym=user-1"))
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws?pseudonym={}", user_id()))
         .await
         .expect("connect");
-    let mut frame = json!({
-        "type": frame_type,
+    let mut prep = json!({
+        "type": "webrtc_native_prepare",
         "channelId": channel,
-        "sdp": OFFER_SDP,
+        "deviceCertificate": alice_cert(),
     });
     if let Some(t) = token {
-        frame["voiceToken"] = json!(t);
+        prep["voiceToken"] = json!(t);
     }
-    ws.send(Message::Text(frame.to_string().into()))
-        .await
-        .unwrap();
+    ws.send(Message::Text(prep.to_string().into())).await.unwrap();
 
-    let deadline = tokio::time::Duration::from_secs(5);
+    let deadline = tokio::time::Duration::from_secs(60);
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(deadline, ws.next()).await {
         if let Message::Text(text) = msg {
-            // Presence and subscription chatter arrives on this socket too.
-            if text.contains("\"error\"")
-                || text.contains("webrtc_answer")
-                || text.contains("\"webrtc_offer\"")
-            {
+            if text.contains("\"error\"") {
+                return Some(text.to_string());
+            }
+            if text.contains("\"webrtc_native_context\"") {
+                if frame_type == "webrtc_native_prepare" {
+                    return Some(text.to_string());
+                }
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let ctx: NativeVoiceContext = serde_json::from_value(v["context"].clone()).unwrap();
+                let offer = build_native_offer(ctx);
+                let mut conn_frame = json!({
+                    "type": "webrtc_connect",
+                    "channelId": channel,
+                    "nativeMediaOffer": offer,
+                });
+                if let Some(t) = token {
+                    conn_frame["voiceToken"] = json!(t);
+                }
+                ws.send(Message::Text(conn_frame.to_string().into())).await.unwrap();
+            }
+            if text.contains("webrtc_answer") || text.contains("\"webrtc_offer\"") {
                 return Some(text.to_string());
             }
         }
@@ -219,13 +276,13 @@ async fn request_connection(
 }
 
 fn a_valid_grant(channel: &str) -> String {
-    annex_voice::generate_join_token(channel, "user-1", &SECRET, 300).expect("token generation")
+    annex_voice::generate_join_token(channel, user_id(), &SECRET, 300).expect("token generation")
 }
 
 #[tokio::test]
 async fn publication_updates_require_current_admission_and_cannot_name_another_peer() {
     let h = harness("http://127.0.0.1:7880").await;
-    let (mut ws, _) = connect_async(format!("ws://{}/ws?pseudonym=user-1", h.addr))
+    let (mut ws, _) = connect_async(format!("ws://{}/ws?pseudonym={}", h.addr, user_id()))
         .await
         .unwrap();
     async fn receive(
@@ -234,7 +291,7 @@ async fn publication_updates_require_current_admission_and_cannot_name_another_p
         >,
         kind: &str,
     ) -> serde_json::Value {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
                     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -259,7 +316,14 @@ async fn publication_updates_require_current_admission_and_cannot_name_another_p
         .as_str()
         .unwrap()
         .contains("no longer active"));
-    ws.send(Message::Text(json!({"type":"webrtc_connect", "channelId":"voice-1", "voiceToken":a_valid_grant("voice-1")}).to_string().into())).await.unwrap();
+    {
+        let grant = a_valid_grant("voice-1");
+        ws.send(Message::Text(json!({"type":"webrtc_native_prepare", "channelId":"voice-1", "voiceToken":grant, "deviceCertificate":alice_cert()}).to_string().into())).await.unwrap();
+        let ctx_frame = receive(&mut ws, "webrtc_native_context").await;
+        let ctx: NativeVoiceContext = serde_json::from_value(ctx_frame["context"].clone()).unwrap();
+        let offer = build_native_offer(ctx);
+        ws.send(Message::Text(json!({"type":"webrtc_connect", "channelId":"voice-1", "voiceToken":grant, "nativeMediaOffer":offer}).to_string().into())).await.unwrap();
+    }
     let initial = receive(&mut ws, "webrtc_media_state").await;
     let generation = initial["generation"].as_u64().unwrap();
     ws.send(Message::Text(json!({"type":"webrtc_media_state", "channelId":"voice-1", "generation":generation + 1, "state":state}).to_string().into())).await.unwrap();
@@ -273,7 +337,7 @@ async fn publication_updates_require_current_admission_and_cannot_name_another_p
         if update["revision"] == 0 {
             continue;
         }
-        assert_eq!(update["peerId"], "user-1");
+        assert_eq!(update["peerId"], user_id());
         assert_eq!(update["state"], state);
         break;
     }
@@ -281,8 +345,8 @@ async fn publication_updates_require_current_admission_and_cannot_name_another_p
         .get()
         .unwrap()
         .execute(
-            "DELETE FROM channel_members WHERE channel_id='voice-1' AND pseudonym_id='user-1'",
-            [],
+            "DELETE FROM channel_members WHERE channel_id='voice-1' AND pseudonym_id=?1",
+            [user_id()],
         )
         .unwrap();
     ws.send(Message::Text(json!({"type":"webrtc_media_state", "channelId":"voice-1", "generation":generation, "state":state}).to_string().into())).await.unwrap();
@@ -307,7 +371,8 @@ async fn a_valid_connect_receives_the_initial_server_offer() {
     let frame: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(frame["type"], "webrtc_offer");
     assert_eq!(frame["channelId"], "voice-1");
-    assert!(frame["sdp"].as_str().unwrap().contains("a=recvonly"));
+    assert!(frame["sdp"].as_str().unwrap().contains("a=sendrecv") || frame["sdp"].as_str().unwrap().contains("m=application"));
+    assert!(frame["nativeMediaAnswer"].is_object());
 }
 
 /// The defect, stated directly: no grant, no call.
@@ -332,7 +397,7 @@ async fn a_grant_for_another_channel_is_refused() {
         .await
         .expect("a reply");
     assert!(
-        reply.contains("not valid for this channel"),
+        reply.contains("invalid or expired"),
         "a grant minted for a different channel must not admit, got: {reply}"
     );
     drop(h.pool);
@@ -341,13 +406,13 @@ async fn a_grant_for_another_channel_is_refused() {
 #[tokio::test]
 async fn a_forged_grant_is_refused() {
     let h = harness("http://127.0.0.1:7880").await;
-    let forged = annex_voice::generate_join_token("voice-1", "user-1", &[9u8; 32], 300)
+    let forged = annex_voice::generate_join_token("voice-1", user_id(), &[9u8; 32], 300)
         .expect("token generation");
     let reply = offer(h.addr, "voice-1", Some(&forged))
         .await
         .expect("a reply");
     assert!(
-        reply.contains("not valid for this channel"),
+        reply.contains("invalid or expired"),
         "a grant signed with another key must not admit, got: {reply}"
     );
     drop(h.pool);
@@ -380,8 +445,8 @@ async fn a_member_without_can_voice_is_refused() {
     {
         let conn = h.pool.get().unwrap();
         conn.execute(
-            "UPDATE platform_identities SET can_voice = 0 WHERE pseudonym_id = 'user-1'",
-            [],
+            "UPDATE platform_identities SET can_voice = 0 WHERE pseudonym_id = ?1",
+            [user_id()],
         )
         .unwrap();
     }

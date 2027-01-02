@@ -1,3 +1,4 @@
+mod common;
 use annex_db::run_migrations;
 use annex_identity::{zk, MerkleTree};
 use annex_server::{api_ws, app, AppState};
@@ -8,7 +9,7 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use rand::{rngs::OsRng, RngCore};
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,6 +18,40 @@ use std::sync::{Arc, Mutex, RwLock};
 use tempfile::TempDir;
 use tower::ServiceExt; // for `oneshot`
 
+fn peer_state() -> Arc<AppState> {
+    let pool = annex_db::create_pool(":memory:", Default::default()).unwrap();
+    let mut s = common::build_app_state(pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    s.signing_key = common::default_test_peer_signing_key();
+    common::ensure_test_authority(&s);
+    Arc::new(s)
+}
+fn local_id_state() -> Arc<AppState> {
+    let pool = annex_db::create_pool(":memory:", Default::default()).unwrap();
+    let mut s = common::build_app_state(pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    s.signing_key = common::default_test_signing_key();
+    common::ensure_test_authority(&s);
+    Arc::new(s)
+}
+fn sign_join(channel_id: &str, pseudonym_id: &str) -> String {
+    let msg = format!("{channel_id}\n{pseudonym_id}");
+    annex_server::federation_authority::sign(&peer_state(), "annex-federation", msg.as_bytes()).unwrap()
+}
+async fn post_join_raw(app: axum::Router, uri: &str, payload: &serde_json::Value) -> (StatusCode, String) {
+    let wrapped = common::wrap_federation_request(&peer_state(), &local_id_state(), uri, &payload.to_string());
+    let resp = app.oneshot(
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("Content-Type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
+            .body(Body::from(wrapped))
+            .unwrap()
+    ).await.unwrap();
+    let hs = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (code, body) = common::unwrap_federation_response(hs, &bytes);
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body)
+}
 async fn setup_app() -> (axum::Router, Arc<AppState>, TempDir) {
     let temp_dir = TempDir::new().expect("failed to create temp dir");
     let db_path = temp_dir.path().join("test.db");
@@ -49,7 +84,7 @@ async fn setup_app() -> (axum::Router, Arc<AppState>, TempDir) {
     let tree = MerkleTree::restore(&conn, 20).expect("failed to restore tree");
 
     // 4. Setup Services (Dummy)
-    let membership_vkey = zk::generate_dummy_vkey();
+    let membership_vkey = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
     let (presence_tx, _) = tokio::sync::broadcast::channel(100);
 
     let voice_config = WebRtcConfig::new("http://localhost:7880", "devkey", "secret");
@@ -66,9 +101,7 @@ async fn setup_app() -> (axum::Router, Arc<AppState>, TempDir) {
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id,
-        signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::generate(
-            &mut rand_core_10::UnwrapErr(getrandom_04::SysRng),
-        )),
+        signing_key: common::default_test_signing_key(),
         public_url: std::sync::Arc::new(std::sync::RwLock::new(
             "http://localhost:3000".to_string(),
         )),
@@ -97,6 +130,9 @@ async fn setup_app() -> (axum::Router, Arc<AppState>, TempDir) {
         metrics: Default::default(),
     };
 
+    common::ensure_test_authority(&state);
+    let peer = peer_state();
+    common::enroll_peer_authority(&state, &peer, "https://remote.example.com");
     let router = app(state.clone());
     (router, Arc::new(state), temp_dir)
 }
@@ -178,10 +214,7 @@ async fn test_join_federated_channel() {
         .unwrap();
 
         // Setup remote instance keypair
-        let mut csprng = OsRng;
-        let mut key_bytes = [0u8; 32];
-        csprng.fill_bytes(&mut key_bytes);
-        let signing_key = SigningKey::from_bytes(&key_bytes);
+        let signing_key = (*common::default_test_peer_signing_key()).clone();
         let verifying_key = signing_key.verifying_key();
         let public_key_hex = hex::encode(verifying_key.as_bytes());
 
@@ -217,8 +250,7 @@ async fn test_join_federated_channel() {
         // Generate signature (newline-delimited to match server)
         let message = format!("{channel_id}\n{pseudonym_id}");
 
-        let signature = signing_key.sign(message.as_bytes());
-        let signature_hex = hex::encode(signature.to_bytes());
+        let signature_hex = sign_join(channel_id, pseudonym_id);
 
         json!({
             "originating_server": remote_base_url,
@@ -233,10 +265,10 @@ async fn test_join_federated_channel() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(uri)
+                .uri(&uri)
                 .header("Content-Type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
-                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .body(Body::from(common::wrap_federation_request(&peer_state(), &local_id_state(), &uri, &payload.to_string())))
                 .unwrap(),
         )
         .await
@@ -333,7 +365,7 @@ async fn a_peer_cannot_join_a_local_only_channel() {
         // a real agreement, a valid signature, an attested identity. Only
         // the channel's scope should stop it.
         let message = format!("{channel_id}\n{pseudonym_id}");
-        let signature_hex = hex::encode(signing_key.sign(message.as_bytes()).to_bytes());
+        let signature_hex = sign_join(channel_id, pseudonym_id);
 
         json!({
             "originating_server": remote_base_url,
@@ -347,10 +379,10 @@ async fn a_peer_cannot_join_a_local_only_channel() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(uri)
+                .uri(&uri)
                 .header("Content-Type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
-                .body(Body::from(payload.to_string()))
+                .body(Body::from(common::wrap_federation_request(&peer_state(), &local_id_state(), &uri, &payload.to_string())))
                 .unwrap(),
         )
         .await
@@ -408,7 +440,7 @@ async fn a_peer_cannot_join_a_channel_that_does_not_exist() {
         .unwrap();
 
         let message = format!("{channel_id}\n{pseudonym_id}");
-        let signature_hex = hex::encode(signing_key.sign(message.as_bytes()).to_bytes());
+        let signature_hex = sign_join(channel_id, pseudonym_id);
         json!({
             "originating_server": remote_base_url,
             "pseudonym_id": pseudonym_id,
@@ -421,10 +453,10 @@ async fn a_peer_cannot_join_a_channel_that_does_not_exist() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(uri)
+                .uri(&uri)
                 .header("Content-Type", "application/json")
                 .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
-                .body(Body::from(payload.to_string()))
+                .body(Body::from(common::wrap_federation_request(&peer_state(), &local_id_state(), &uri, &payload.to_string())))
                 .unwrap(),
         )
         .await
@@ -459,10 +491,7 @@ fn attested_peer(
     channel_id: &str,
     pseudonym_id: &str,
 ) -> serde_json::Value {
-    let mut csprng = OsRng;
-    let mut key_bytes = [0u8; 32];
-    csprng.fill_bytes(&mut key_bytes);
-    let signing_key = SigningKey::from_bytes(&key_bytes);
+    let signing_key = (*common::default_test_peer_signing_key()).clone();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     let remote_base_url = "https://remote.example.com";
@@ -490,7 +519,7 @@ fn attested_peer(
     .unwrap();
 
     let message = format!("{channel_id}\n{pseudonym_id}");
-    let signature_hex = hex::encode(signing_key.sign(message.as_bytes()).to_bytes());
+    let signature_hex = sign_join(channel_id, pseudonym_id);
     json!({
         "originating_server": remote_base_url,
         "pseudonym_id": pseudonym_id,
@@ -503,18 +532,8 @@ async fn federated_join(
     channel_id: &str,
     payload: serde_json::Value,
 ) -> StatusCode {
-    app.oneshot(
-        Request::builder()
-            .method("POST")
-            .uri(format!("/api/federation/channels/{channel_id}/join"))
-            .header("Content-Type", "application/json")
-            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))))
-            .body(Body::from(payload.to_string()))
-            .unwrap(),
-    )
-    .await
-    .unwrap()
-    .status()
+    let uri = format!("/api/federation/channels/{channel_id}/join");
+    post_join_raw(app, &uri, &payload).await.0
 }
 
 /// A locally deactivated identity must not be re-admitted through federation.

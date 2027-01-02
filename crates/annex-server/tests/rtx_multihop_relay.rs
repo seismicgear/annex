@@ -348,7 +348,7 @@ fn setup(transfer_scope: &str, known_middle: bool, require_chain: bool) -> Env {
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,

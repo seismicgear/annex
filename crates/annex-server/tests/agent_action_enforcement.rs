@@ -17,6 +17,7 @@
 //! test on the gate would have passed against the defect, because the gate was
 //! correct — it was simply never consulted.
 
+mod common;
 use annex_channels::{add_member, create_channel, CreateChannelParams};
 use annex_db::run_migrations;
 use annex_identity::MerkleTree;
@@ -90,18 +91,17 @@ async fn harness(channel_type: ChannelType) -> Harness {
         let conn = pool.get().unwrap();
         MerkleTree::restore(&conn, 20).unwrap()
     };
-    let signing_key =
-        ed25519_dalek::SigningKey::generate(&mut rand_core_10::UnwrapErr(getrandom_04::SysRng));
+    let signing_key = common::default_test_signing_key();
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::generate_dummy_vkey()),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
         server_id: 1,
-        signing_key: Arc::new(signing_key),
+        signing_key,
         public_url: Arc::new(RwLock::new("http://localhost:3000".to_string())),
         policy: Arc::new(RwLock::new(ServerPolicy::default())),
         rate_limiter: RateLimiter::new(),
@@ -130,6 +130,7 @@ async fn harness(channel_type: ChannelType) -> Harness {
         metrics: Default::default(),
     };
 
+    common::ensure_test_authority(&state);
     let app = app(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

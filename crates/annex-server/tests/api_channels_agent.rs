@@ -1,6 +1,5 @@
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_graph::get_edges;
-use annex_identity::zk::{G1Affine, G2Affine, VerifyingKey};
 use annex_identity::MerkleTree;
 use annex_server::{app, middleware, AppState};
 use annex_types::{ChannelType, EdgeKind, FederationScope, NodeType, ServerPolicy};
@@ -28,13 +27,7 @@ fn setup_test_app() -> (axum::Router, annex_db::DbPool, tempfile::NamedTempFile)
     .unwrap();
 
     let tree = MerkleTree::new(20).unwrap();
-    let vk = VerifyingKey {
-        alpha_g1: G1Affine::default(),
-        beta_g2: G2Affine::default(),
-        gamma_g2: G2Affine::default(),
-        delta_g2: G2Affine::default(),
-        gamma_abc_g1: vec![G1Affine::default()],
-    };
+    let vk = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
 
     let state = AppState {
         pool: pool.clone(),

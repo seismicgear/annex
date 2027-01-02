@@ -174,7 +174,7 @@ pub async fn get_events_handler(
         entity_id: query.entity_id, since: query.since, limit: Some(limit) };
     let value = tokio::task::spawn_blocking(move || -> anyhow::Result<EventsResponse> {
         let conn = state.pool.get_timeout(Duration::from_secs(2))?;
-        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let tx = annex_db::read_transaction(&conn)?;
         let events = query_events_authorized(&tx, state.server_id, &filter)?;
         let start = history_start(&tx, state.server_id)?;
         let authority = attest_page(&state, scope, start, None, &events)?;
@@ -194,7 +194,7 @@ pub async fn get_events_chain_handler(
     let scope = serde_json::json!(["chain", from, limit, nonce]);
     let value = tokio::task::spawn_blocking(move || -> anyhow::Result<ChainResponse> {
         let conn = state.pool.get_timeout(Duration::from_secs(2))?;
-        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let tx = annex_db::read_transaction(&conn)?;
         let start = history_start(&tx, state.server_id)?;
         let (rows, next) = {
             let mut statement = tx.prepare(
@@ -234,7 +234,7 @@ async fn committed_stream_page(
 ) -> anyhow::Result<Option<EventsResponse>> {
     tokio::task::spawn_blocking(move || -> anyhow::Result<Option<EventsResponse>> {
         let conn = state.pool.get_timeout(Duration::from_secs(2))?;
-        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)?;
+        let tx = annex_db::read_transaction(&conn)?;
         let events = if let Some(hint) = hint {
             let row = tx.query_row(
                 "SELECT id, server_id, domain, event_type, entity_type, entity_id, seq,

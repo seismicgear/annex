@@ -68,6 +68,7 @@ async fn test_get_path_success() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
@@ -169,6 +170,7 @@ async fn test_get_path_not_found() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));

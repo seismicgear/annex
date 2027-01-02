@@ -969,38 +969,112 @@ pub fn receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (
-        Value,
-        annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>,
-    ) {
+    fn fixture() -> (Value, AppState) {
         let f: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/signed-manifest-public.json"
         ))
         .unwrap();
-        let c: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/device-certificate-public.json"
-        ))
-        .unwrap();
-        (
-            f,
-            annex_identity::zk::parse_verification_key(&c["vkey"].to_string()).unwrap(),
-        )
+        let pool = annex_db::create_pool(":memory:", annex_db::DbRuntimeSettings::default()).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            annex_db::run_migrations(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO servers(id,slug,label,policy_json) VALUES(1,'test','Test',?1)",
+                [serde_json::to_string(&annex_types::ServerPolicy::default()).unwrap()],
+            )
+            .unwrap();
+            if let Some(proofs) = f["proofs"].as_object() {
+                for (sha, proof_val) in proofs {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO pq_device_proofs(server_id,proof_sha256,proof_json) VALUES(1,?1,?2)",
+                        params![sha, proof_val.to_string()],
+                    )
+                    .unwrap();
+                }
+            }
+            if let Some(events) = f["events"].as_array() {
+                for ev in events {
+                    if let Some(cert_val) = ev["operation"].get("certificate") {
+                        let cert: crate::device_certificates::DeviceCertificate =
+                            serde_json::from_value(cert_val.clone()).unwrap();
+                        let digest = crate::device_certificates::certificate_digest(&cert);
+                        conn.execute(
+                            "INSERT OR IGNORE INTO platform_identities(server_id,pseudonym_id,participant_type) VALUES(1,?1,'HUMAN')",
+                            params![cert.pseudonym_id],
+                        )
+                        .unwrap();
+                        conn.execute(
+                            "INSERT OR IGNORE INTO member_device_keys(server_id,pseudonym_id,device_id,x25519_pub_hex,ml_kem768_pub_hex,crypto_version,device_certificate,certificate_sha256) VALUES(1,?1,?2,?3,?4,2,?5,?6)",
+                            params![
+                                cert.pseudonym_id,
+                                cert.device_id,
+                                cert.x25519_pub_hex,
+                                cert.ml_kem768_pub_hex,
+                                serde_json::to_string(&cert).unwrap(),
+                                digest,
+                            ],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        crate::device_authority::install_test_authority(&f["authority"]).unwrap();
+        let seed_bytes = hex::decode(f["authority"]["server_ed25519_seed_hex"].as_str().unwrap()).unwrap();
+        let seed: [u8; 32] = seed_bytes.try_into().unwrap();
+        let desc = std::sync::Arc::new(
+            annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).unwrap(),
+        );
+        let state = AppState {
+            pool,
+            merkle_tree: std::sync::Arc::new(std::sync::Mutex::new(annex_identity::MerkleTree::new(20).unwrap())),
+            membership_vkey: desc.clone(),
+            membership_vkey_v2: Some(desc),
+            channel_eligibility_vkey: None,
+            link_pseudonyms_vkey: None,
+            federation_attestation_vkey: None,
+            server_id: 1,
+            signing_key: std::sync::Arc::new(ed25519_dalek::SigningKey::from_bytes(&seed)),
+            public_url: std::sync::Arc::new(std::sync::RwLock::new("http://localhost:3000".into())),
+            policy: std::sync::Arc::new(std::sync::RwLock::new(annex_types::ServerPolicy::default())),
+            rate_limiter: crate::middleware::RateLimiter::new(),
+            connection_manager: crate::api_ws::ConnectionManager::new(),
+            presence_tx: tokio::sync::broadcast::channel(16).0,
+            voice_service: std::sync::Arc::new(annex_voice::VoiceService::new(annex_voice::WebRtcConfig::default())),
+            tts_service: std::sync::Arc::new(annex_voice::TtsService::new("voices", "piper", "bark")),
+            stt_service: std::sync::Arc::new(annex_voice::SttService::new("unused", "unused")),
+            voice_sessions: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            observe_tx: tokio::sync::broadcast::channel(16).0,
+            upload_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            preview_cache: crate::api_link_preview::PreviewCache::new(),
+            cors_origins: vec![],
+            enforce_zk_proofs: false,
+            invite_base_url: "https://monolithannex.com/invite".into(),
+            ws_token_secret: std::sync::Arc::new([0u8; 32]),
+            voice_token_secret: std::sync::Arc::new([0u8; 32]),
+            federation_transport: Default::default(),
+            federation_config: crate::config::FederationConfig::default(),
+            storage_config: crate::config::StorageConfig::default(),
+            storage_health: std::sync::Arc::new(crate::storage_health::StorageHealth::new()),
+            trusted_proxy_depth: 0,
+            shutdown: Default::default(),
+            metrics: Default::default(),
+        };
+        (f, state)
     }
-    fn history(
-        f: &Value,
-        key: &annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>,
-    ) -> Vec<ManifestProjection> {
+    fn history(f: &Value, conn: &Connection, state: &AppState) -> Vec<ManifestProjection> {
         let mut p = Vec::new();
         for event in f["events"].as_array().unwrap() {
             let event: SignedManifestEvent = serde_json::from_value(event.clone()).unwrap();
-            p.push(verify_transition(p.last(), &event, key).unwrap());
+            p.push(verify_transition(p.last(), &event, conn, state).unwrap());
         }
         p
     }
     #[test]
     fn independently_generated_genuine_proofs_and_member_signatures_form_one_verified_lineage() {
-        let (f, key) = fixture();
-        let p = history(&f, &key);
+        let (f, state) = fixture();
+        let conn = state.pool.get().unwrap();
+        let p = history(&f, &conn, &state);
         assert_eq!(p.len(), 9);
         assert_eq!(p[0].members.len(), 1);
         assert_eq!(p[1].members.len(), 2);
@@ -1011,8 +1085,9 @@ mod tests {
     #[test]
     fn valid_device_signatures_cannot_grant_unauthorized_membership_roles_or_restore_revoked_devices(
     ) {
-        let (f, key) = fixture();
-        let p = history(&f, &key);
+        let (f, state) = fixture();
+        let conn = state.pool.get().unwrap();
+        let p = history(&f, &conn, &state);
         for name in [
             "non_moderator_removal",
             "private_self_join",
@@ -1021,15 +1096,16 @@ mod tests {
             let e: SignedManifestEvent =
                 serde_json::from_value(f["invalid_events"][name].clone()).unwrap();
             assert!(
-                verify_transition(Some(&p[e.seq as usize - 2]), &e, &key).is_err(),
+                verify_transition(Some(&p[e.seq as usize - 2]), &e, &conn, &state).is_err(),
                 "signed invalid operation {name}"
             );
         }
     }
     #[test]
     fn tampering_certificate_context_or_manifest_ancestry_fails_closed() {
-        let (f, key) = fixture();
-        let p = history(&f, &key);
+        let (f, state) = fixture();
+        let conn = state.pool.get().unwrap();
+        let p = history(&f, &conn, &state);
         let e: SignedManifestEvent = serde_json::from_value(f["events"][1].clone()).unwrap();
         for field in [
             "channel_id",
@@ -1043,7 +1119,7 @@ mod tests {
             changed[field] = json!("0".repeat(64));
             let changed = serde_json::from_value(changed).unwrap();
             assert!(
-                verify_transition(Some(&p[0]), &changed, &key).is_err(),
+                verify_transition(Some(&p[0]), &changed, &conn, &state).is_err(),
                 "{field}"
             );
         }
@@ -1052,13 +1128,14 @@ mod tests {
             certificate.ed25519_pub_hex = "42".repeat(32);
         }
         changed.event_hash = hash(&signing_input(&changed));
-        assert!(verify_transition(Some(&p[0]), &changed, &key).is_err());
+        assert!(verify_transition(Some(&p[0]), &changed, &conn, &state).is_err());
     }
     #[test]
     fn real_sealed_wrap_receipts_verify_only_at_their_named_member_signed_head() {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let (f, key) = fixture();
-        let p = history(&f, &key);
+        let (f, state) = fixture();
+        let conn = state.pool.get().unwrap();
+        let p = history(&f, &conn, &state);
         for bundle in f["authorizations"].as_array().unwrap() {
             let r: WrapReceipt = serde_json::from_value(bundle["receipt"].clone()).unwrap();
             let head = &p[r.manifest_seq as usize - 1];

@@ -62,6 +62,7 @@ async fn test_get_current_root_empty_tree() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
@@ -138,6 +139,7 @@ async fn test_get_current_root_after_registration() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));

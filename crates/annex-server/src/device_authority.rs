@@ -507,3 +507,89 @@ pub fn public_invitation()->Result<DeviceAuthorityInvitation>{
         })
     })?)
 }
+
+
+#[cfg(test)]
+static TEST_AUTHORITY_DIRS: OnceLock<Mutex<Vec<tempfile::TempDir>>> = OnceLock::new();
+#[cfg(test)]
+static TEST_AUTHORITY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+#[cfg(test)]
+pub fn install_test_authority(auth: &serde_json::Value) -> Result<Arc<DeviceAuthority>> {
+    let _guard = TEST_AUTHORITY_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let server_identity = auth["server_identity"].as_str().context("auth.server_identity")?.to_string();
+    let map = CURRENT.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(existing) = map.lock().map_err(|_| anyhow!("poisoned"))?.get(&server_identity).cloned() {
+        if !existing.stopped.load(Ordering::Acquire) && existing.with_current(|_| Ok(())).is_ok() {
+            return Ok(existing);
+        }
+    }
+    let root_public_hex = auth["root_public_hex"].as_str().context("auth.root_public_hex")?.to_string();
+    let root_sha256 = auth["root_sha256"].as_str().context("auth.root_sha256")?.to_string();
+    let issuer_secret_hex = auth["issuer_secret_hex"].as_str().context("auth.issuer_secret_hex")?;
+    let chain: DeviceAuthorityChain = serde_json::from_value(auth["chain"].clone()).context("auth.chain")?;
+    let head = chain.checkpoints.last().context("empty chain")?;
+    let head_digest = checkpoint_digest(head);
+
+    let custody_base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| std::path::PathBuf::from(h).join(".annex-test-custody"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = annex_pq::custody::create_owner_directory(&custody_base);
+    let dir = tempfile::tempdir_in(&custody_base).expect("custody tempdir");
+    let cfg_dir = dir.path().join("cfg");
+    let floor_dir = dir.path().join("floor");
+    let cur_dir = dir.path().join("current");
+    let cap_dir = dir.path().join("capsule");
+    let unl_dir = dir.path().join("unlock");
+    for d in [&cfg_dir, &floor_dir, &cur_dir, &cap_dir, &unl_dir] {
+        annex_pq::custody::create_owner_directory(d)?;
+    }
+    let floor_file = floor_dir.join("floor.json");
+    let floor_lock = floor_dir.join("floor.lock");
+    let current_file = cur_dir.join("current.json");
+    let current_lock = cur_dir.join("current.lock");
+    let signer_capsule = cap_dir.join("issuer.capsule");
+    let signer_unlock = unl_dir.join("issuer.unlock");
+    let cfg_file = cfg_dir.join("authority.json");
+
+    let floor = DeviceAuthorityFloor {
+        version: 2,
+        server_identity: server_identity.clone(),
+        root_sha256: root_sha256.clone(),
+        trust_epoch: head.trust_epoch,
+        checkpoint_sha256: head_digest.clone(),
+    };
+    AtomicFile::initialize(&floor_file, &floor_lock, MAX_AUTHORITY_BYTES)?
+        .publish(None, &serde_json::to_vec(&floor)?)?;
+    AtomicFile::initialize(&current_file, &current_lock, MAX_AUTHORITY_BYTES)?
+        .publish(None, &serde_json::to_vec(&chain)?)?;
+
+    let unlock_key = [0x42u8; 32];
+    annex_pq::custody::create_owner_file(&signer_unlock, &unlock_key)?;
+
+    let config = DeviceAuthorityConfiguration {
+        version: 2,
+        server_identity: server_identity.clone(),
+        root_public_hex,
+        root_sha256,
+        minimum_epoch: head.trust_epoch,
+        current_epoch: head.trust_epoch,
+        current_checkpoint_sha256: head_digest,
+        current_file,
+        current_lock,
+        floor_file,
+        floor_lock,
+        signer_capsule: signer_capsule.clone(),
+        signer_unlock,
+    };
+    let issuer_secret = decode_hex(issuer_secret_hex, 64)?;
+    let sealed = annex_pq::custody::seal_secret(&unlock_key, &signer_context(&config, head), &issuer_secret)?;
+    annex_pq::custody::create_owner_file(&signer_capsule, &sealed)?;
+    annex_pq::custody::create_owner_file(&cfg_file, &serde_json::to_vec(&config)?)?;
+
+    let authority = Arc::new(DeviceAuthority::open(&cfg_file, &server_identity)?);
+    TEST_AUTHORITY_DIRS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap().push(dir);
+    map.lock().map_err(|_| anyhow!("poisoned"))?.insert(server_identity, authority.clone());
+    Ok(authority)
+}

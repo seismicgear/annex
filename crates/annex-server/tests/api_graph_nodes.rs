@@ -1,3 +1,4 @@
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_identity::{
     derive_nullifier_hex, derive_pseudonym_id, generate_commitment, MerkleTree, RoleCode,
@@ -37,11 +38,7 @@ async fn test_graph_node_creation_on_verification() {
     let state = AppState {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
-        membership_vkey: Arc::new(annex_identity::zk::parse_verification_key(
-            &fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../zk/keys/membership_vkey.json"))
-                .expect("real membership verification key is required; install the pinned ceremony artifacts"),
-        ).expect("real membership verification key must be valid")),
+        membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
         membership_vkey_v2: None,
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
@@ -79,6 +76,7 @@ async fn test_graph_node_creation_on_verification() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
 

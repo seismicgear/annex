@@ -37,14 +37,7 @@ async fn test_get_identity_endpoints() {
     // (matches the harness in tests/common/mod.rs::load_vkey_or_dummy).
     // `enforce_zk_proofs = false` below makes the dummy acceptable, so this
     // test runs cleanly in fresh sandboxes without `node zk/scripts/dev-setup-groth16.js`.
-    let vkey_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../zk/keys/membership_vkey.json");
-    let vk = match std::fs::read_to_string(&vkey_path) {
-        Ok(json) => {
-            annex_identity::zk::parse_verification_key(&json).expect("failed to parse vkey")
-        }
-        Err(_) => annex_identity::zk::generate_dummy_vkey(),
-    };
+    let vk = annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor");
 
     let state = AppState {
         pool: pool.clone(),

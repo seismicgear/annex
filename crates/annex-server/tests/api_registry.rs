@@ -63,6 +63,7 @@ async fn test_register_identity_success() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     // 2. Execute
@@ -155,6 +156,7 @@ async fn test_register_duplicate_returns_idempotent_path() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
@@ -272,6 +274,7 @@ async fn test_register_invalid_role_failure() {
         shutdown: Default::default(),
         metrics: Default::default(),
     };
+    common::ensure_test_authority(&state);
     let app = app(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 12345));

@@ -1,3 +1,4 @@
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_federation::FederatedMessageEnvelope;
 use annex_identity::MerkleTree;
@@ -8,14 +9,39 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
 // Mock loading vkey
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn peer_state_for(key: &SigningKey) -> Arc<AppState> {
+    let pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
+    let mut s = common::build_app_state(pool, MerkleTree::new(20).unwrap(), ServerPolicy::default());
+    s.signing_key = Arc::new(key.clone());
+    common::ensure_test_authority(&s);
+    Arc::new(s)
+}
+async fn post_fed_msg(app: axum::Router, peer: &AppState, local: &AppState, env: &FederatedMessageEnvelope) -> (StatusCode, String) {
+    let wrapped = common::wrap_federation_request(peer, local, "/api/federation/messages", &serde_json::to_string(env).unwrap());
+    let mut req = Request::builder()
+        .uri("/api/federation/messages")
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(Body::from(wrapped))
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    let resp = app.oneshot(req).await.unwrap();
+    let hs = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let (code, body) = common::unwrap_federation_response(hs, &bytes);
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), body)
+}
+fn sign_fed(peer: &AppState, input: &str) -> String {
+    annex_server::federation_authority::sign(peer, "annex-federation", input.as_bytes()).unwrap()
+}
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 #[tokio::test]
@@ -37,10 +63,10 @@ async fn test_receive_federated_message() {
 
     // 2. Seed Remote Instance
     let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
-    let remote_signing_key = SigningKey::generate(&mut csprng);
+    let remote_signing_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key = remote_signing_key.verifying_key();
     let remote_public_key_hex = hex::encode(remote_public_key.as_bytes());
-    let remote_origin = "http://remote-server.com";
+    let remote_origin = "https://remote-server.com";
 
     conn.execute(
         "INSERT INTO instances (base_url, public_key, label, status) VALUES (?1, ?2, 'Remote Server', 'ACTIVE')",
@@ -92,7 +118,7 @@ async fn test_receive_federated_message() {
 
     // Setup App State
     let tree = MerkleTree::new(20).unwrap();
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = (*common::default_test_signing_key()).clone();
 
     let state = AppState {
         pool: pool.clone(),
@@ -134,6 +160,9 @@ async fn test_receive_federated_message() {
         metrics: Default::default(),
     };
 
+    let remote_state = peer_state_for(&remote_signing_key);
+    let local_state = peer_state_for(&state.signing_key);
+    common::enroll_peer_authority(&state, &remote_state, remote_origin);
     let app = app(state);
 
     // 6. Construct Envelope
@@ -146,8 +175,7 @@ async fn test_receive_federated_message() {
     let signature_input = format!(
         "{message_id}\n{channel_id}\n{content}\n{sender_pseudonym}\n{remote_origin}\n{attestation_ref}\n{created_at}"
     );
-    let signature = remote_signing_key.sign(signature_input.as_bytes());
-    let signature_hex = hex::encode(signature.to_bytes());
+    let signature_hex = sign_fed(&remote_state, &signature_input);
 
     let envelope = FederatedMessageEnvelope {
         envelope_version: None,
@@ -162,32 +190,8 @@ async fn test_receive_federated_message() {
     };
 
     // 7. POST Request
-    let request = Request::builder()
-        .uri("/api/federation/messages")
-        .method("POST")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&envelope).unwrap()))
-        .unwrap();
-
-    // ConnectInfo usually required by RateLimiter
-    let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
-    // We need to insert ConnectInfo into extensions manually or use `into_make_service_with_connect_info` in real app.
-    // In test `oneshot`, we can insert it.
-    let mut request = request;
-    request.extensions_mut().insert(ConnectInfo(addr));
-
-    let response = app.oneshot(request).await.unwrap();
-
-    if response.status() != StatusCode::OK {
-        let status = response.status();
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
-        panic!("Request failed with {status}: {body_str}");
-    }
-
-    assert_eq!(response.status(), StatusCode::OK);
+    let (status, body_str) = post_fed_msg(app, &remote_state, &local_state, &envelope).await;
+    assert_eq!(status, StatusCode::OK, "Request failed with {status}: {body_str}");
 
     // 8. Verify Persistence. Content is encrypted at rest, so the persisted
     // row's `content` is ciphertext (not the plaintext we sent) — assert the
@@ -254,9 +258,9 @@ async fn setup_relay_fixture(
     let local_server_id = conn.last_insert_rowid();
 
     let mut csprng = rand_core_10::UnwrapErr(getrandom_04::SysRng);
-    let remote_signing_key = SigningKey::generate(&mut csprng);
+    let remote_signing_key = (*common::default_test_peer_signing_key()).clone();
     let remote_public_key_hex = hex::encode(remote_signing_key.verifying_key().as_bytes());
-    let remote_origin = "http://remote-server.com".to_string();
+    let remote_origin = "https://remote-server.com".to_string();
 
     conn.execute(
         "INSERT INTO instances (base_url, public_key, label, status) VALUES (?1, ?2, 'Remote Server', 'ACTIVE')",
@@ -303,7 +307,7 @@ async fn setup_relay_fixture(
     drop(conn);
 
     let tree = MerkleTree::new(20).unwrap();
-    let signing_key = SigningKey::generate(&mut csprng);
+    let signing_key = (*common::default_test_signing_key()).clone();
 
     let state = AppState {
         pool: pool.clone(),
@@ -345,6 +349,8 @@ async fn setup_relay_fixture(
         metrics: Default::default(),
     };
 
+    let remote_state_init = peer_state_for(&remote_signing_key);
+    common::enroll_peer_authority(&state, &remote_state_init, &remote_origin);
     let app = app(state);
     (
         app,
@@ -381,7 +387,10 @@ async fn test_receive_federated_message_rejects_invalid_signature() {
     let signature_input = format!(
         "{message_id}\n{channel_id}\n{content}\n{sender_pseudonym}\n{remote_origin}\n{attestation_ref}\n{created_at}"
     );
-    let signature = attacker_key.sign(signature_input.as_bytes());
+    let attacker_state = peer_state_for(&attacker_key);
+    let remote_state = peer_state_for(&_remote_signing_key);
+    let local_state = peer_state_for(&common::default_test_signing_key());
+    let signature = sign_fed(&attacker_state, &signature_input);
 
     let envelope = FederatedMessageEnvelope {
         envelope_version: None,
@@ -391,24 +400,15 @@ async fn test_receive_federated_message_rejects_invalid_signature() {
         sender_pseudonym: sender_pseudonym.to_string(),
         originating_server: remote_origin.clone(),
         attestation_ref: attestation_ref.clone(),
-        signature: hex::encode(signature.to_bytes()),
+        signature,
         created_at: created_at.to_string(),
     };
 
-    let mut request = Request::builder()
-        .uri("/api/federation/messages")
-        .method("POST")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&envelope).unwrap()))
-        .unwrap();
-    let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
-    request.extensions_mut().insert(ConnectInfo(addr));
-
-    let response = app.oneshot(request).await.unwrap();
+    let (status, body) = post_fed_msg(app, &remote_state, &local_state, &envelope).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::UNAUTHORIZED,
-        "envelope signed by an attacker key must be rejected with 401",
+        "envelope signed by an attacker key must be rejected with 401: {body}",
     );
 
     // Persistence check: no row written.
@@ -444,7 +444,9 @@ async fn test_receive_federated_message_rejects_inactive_agreement() {
     let signature_input = format!(
         "{message_id}\n{channel_id}\n{content}\n{sender_pseudonym}\n{remote_origin}\n{attestation_ref}\n{created_at}"
     );
-    let signature = remote_signing_key.sign(signature_input.as_bytes());
+    let remote_state = peer_state_for(&remote_signing_key);
+    let local_state = peer_state_for(&common::default_test_signing_key());
+    let signature = sign_fed(&remote_state, &signature_input);
 
     let envelope = FederatedMessageEnvelope {
         envelope_version: None,
@@ -454,22 +456,13 @@ async fn test_receive_federated_message_rejects_inactive_agreement() {
         sender_pseudonym: sender_pseudonym.to_string(),
         originating_server: remote_origin.clone(),
         attestation_ref: attestation_ref.clone(),
-        signature: hex::encode(signature.to_bytes()),
+        signature,
         created_at: created_at.to_string(),
     };
 
-    let mut request = Request::builder()
-        .uri("/api/federation/messages")
-        .method("POST")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_string(&envelope).unwrap()))
-        .unwrap();
-    let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
-    request.extensions_mut().insert(ConnectInfo(addr));
-
-    let response = app.oneshot(request).await.unwrap();
+    let (status, _body) = post_fed_msg(app, &remote_state, &local_state, &envelope).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::FORBIDDEN,
         "envelope must be rejected with 403 when no active agreement exists",
     );
@@ -518,11 +511,9 @@ async fn test_receive_federated_message_receipt_and_message_are_atomic() {
     let signature_input = format!(
         "{message_id}\n{channel_id}\n{content}\n{sender_pseudonym}\n{remote_origin}\n{attestation_ref}\n{created_at}"
     );
-    let signature_hex = hex::encode(
-        remote_signing_key
-            .sign(signature_input.as_bytes())
-            .to_bytes(),
-    );
+    let remote_state = peer_state_for(&remote_signing_key);
+    let local_state = peer_state_for(&common::default_test_signing_key());
+    let signature_hex = sign_fed(&remote_state, &signature_input);
 
     let envelope = FederatedMessageEnvelope {
         envelope_version: None,
@@ -538,11 +529,12 @@ async fn test_receive_federated_message_receipt_and_message_are_atomic() {
     let body_json = serde_json::to_string(&envelope).unwrap();
 
     let post = |json: String| {
+        let wrapped = common::wrap_federation_request(&remote_state, &local_state, "/api/federation/messages", &json);
         let mut req = Request::builder()
             .uri("/api/federation/messages")
             .method("POST")
             .header("content-type", "application/json")
-            .body(Body::from(json))
+            .body(Body::from(wrapped))
             .unwrap();
         let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
         req.extensions_mut().insert(ConnectInfo(addr));
@@ -620,8 +612,11 @@ async fn test_receive_federated_message_receipt_and_message_are_atomic() {
     drop(conn);
 
     let response = app.clone().oneshot(post(body_json)).await.unwrap();
+    let hs = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let (inner_status, _) = common::unwrap_federation_response(hs, &bytes);
     assert_eq!(
-        response.status(),
+        StatusCode::from_u16(inner_status).unwrap(),
         StatusCode::FORBIDDEN,
         "captured-ID forgery (hash mismatch) must be rejected with 403",
     );

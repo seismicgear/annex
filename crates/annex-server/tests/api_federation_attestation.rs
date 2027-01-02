@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
 // Mock loading vkey (dummy one is fine for this test unless we need to verify a real proof)
-fn load_dummy_vkey() -> Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>> {
-    Arc::new(annex_identity::zk::generate_dummy_vkey())
+fn load_dummy_vkey() -> Arc<annex_identity::zk::ProofDescriptor> {
+    Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))
 }
 
 async fn setup_app() -> axum::Router {
@@ -419,7 +419,7 @@ async fn test_attest_membership_rejects_human_participant_type() {
 /// `(app, signing_key, base_url)` for v2 attestation tests.
 async fn setup_app_with_known_instance(
     base_url: &str,
-    membership_vkey_v2: Option<Arc<annex_identity::zk::VerifyingKey<annex_identity::zk::Bn254>>>,
+    membership_vkey_v2: Option<Arc<annex_identity::zk::ProofDescriptor>>,
 ) -> (axum::Router, SigningKey) {
     let pool = create_pool(":memory:", DbRuntimeSettings::default()).unwrap();
     let conn = pool.get().unwrap();
