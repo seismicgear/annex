@@ -78,16 +78,27 @@
 
 .annex-onboarding__content > .app { flex: 1 0 auto; min-height: 100%; height: auto; overflow: visible; background: transparent; }
 
-/* The ceremony layout: monolith field on the left, the existing setup panel on the right. */
+/* Split layout for all onboarding stages (1-5): monolith field on the left,
+   setup / ceremony panel on the right so stages 1-2 clearly show 1 & 2 monoliths
+   assembling without the setup card covering the canvas. */
 @media (min-width: 1080px) {
-  .annex-onboarding--ceremony .annex-onboarding__stage {
-    left: 30%;
+  .annex-onboarding .annex-onboarding__stage {
+    left: 28%;
     top: 48%;
-    width: min(720px, 56vw);
+    width: min(680px, 52vw);
   }
-  .annex-onboarding--ceremony .annex-onboarding__content .app-main.setup {
+  .annex-onboarding .annex-onboarding__stage.is-painted {
+    opacity: 0.92;
+  }
+  .annex-onboarding--failed .annex-onboarding__stage.is-painted {
+    opacity: 0.5;
+  }
+  .annex-onboarding .annex-onboarding__content .app-main.setup {
     justify-content: flex-end;
-    padding-right: clamp(3rem, 9vw, 9rem);
+    padding-right: clamp(2rem, 6vw, 6.5rem);
+  }
+  .annex-onboarding .annex-onboarding__content .startup-mode-selector {
+    margin: 0.35rem 0;
   }
 }
 
@@ -189,23 +200,23 @@
 .annex-step--done .annex-step__marker {
   border-color: rgba(var(--accent-rgb, 230, 57, 70), 0.7);
   background: rgba(var(--accent-rgb, 230, 57, 70), 0.22);
-  color: #ffb4b8;
+  color: var(--accent-text, #ffb4b8);
 }
 
 .annex-step--active { color: #fff; background: rgba(var(--accent-rgb, 230, 57, 70), 0.12); }
 .annex-step--active .annex-step__marker {
-  border-color: #ff6b74;
+  border-color: var(--accent, #e63946);
   color: #fff;
-  box-shadow: 0 0 14px rgba(255, 60, 70, 0.55);
+  box-shadow: 0 0 14px rgba(var(--accent-rgb, 230, 57, 70), 0.55);
   animation: annex-step-pulse 1.8s ease-in-out infinite;
 }
 
-.annex-step--error { color: #ffd0d3; background: rgba(var(--accent-rgb, 230, 57, 70), 0.2); }
+.annex-step--error { color: #ffd0d3; background: rgba(230, 57, 70, 0.2); }
 .annex-step--error .annex-step__marker { border-color: #ff4164; background: #b3202c; color: #fff; }
 
 @keyframes annex-step-pulse {
-  0%, 100% { box-shadow: 0 0 8px rgba(255, 60, 70, 0.35); }
-  50% { box-shadow: 0 0 18px rgba(255, 60, 70, 0.8); }
+  0%, 100% { box-shadow: 0 0 8px rgba(var(--accent-rgb, 230, 57, 70), 0.35); }
+  50% { box-shadow: 0 0 18px rgba(var(--accent-rgb, 230, 57, 70), 0.8); }
 }
 
 .annex-ceremony-caption {
@@ -217,7 +228,8 @@
   font-size: 0.78rem;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: rgba(255, 190, 190, 0.78);
+  color: var(--accent-text, rgba(255, 190, 190, 0.78));
+  opacity: 0.88;
   white-space: nowrap;
 }
 
@@ -298,7 +310,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid rgba(255, 107, 116, 0.85);
+  outline: 2px solid rgba(var(--accent-rgb, 230, 57, 70), 0.85);
   outline-offset: 2px;
 }
 

@@ -221,8 +221,8 @@
   display: inline-block;
   width: 16px;
   height: 16px;
-  border: 2px solid rgba(176, 124, 255, 0.25);
-  border-top-color: #b07cff;
+  border: 2px solid rgba(var(--accent-rgb, 230, 57, 70), 0.25);
+  border-top-color: var(--accent, #e63946);
   border-radius: 50%;
   animation: startup-spin 0.8s linear infinite;
   flex: 0 0 auto;
