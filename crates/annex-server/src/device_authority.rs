@@ -729,7 +729,7 @@ pub fn ensure_local_host_authority(
     let sealed = seal_secret(
         &unlock_key,
         &signer_context(&config, &checkpoint),
-        &issuer.to_secret_bytes(),
+        &issuer.secret_bytes(),
     )?;
     create_owner_file(&signer_capsule, &sealed)?;
     create_owner_file(&cfg_file, &serde_json::to_vec(&config)?)?;
