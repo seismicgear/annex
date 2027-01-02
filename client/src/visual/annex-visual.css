@@ -11,13 +11,15 @@
   pointer-events: none;
 }
 
-/* â”€â”€ Onboarding â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* Ã¢â€â‚¬Ã¢â€â‚¬ Onboarding Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 .annex-onboarding {
   position: relative;
   isolation: isolate;
   display: flex;
   flex-direction: column;
   flex: 1;
+  height: 100vh;
+  height: 100dvh;
   min-height: 100vh;
   min-height: 100dvh;
   background: #0a0a0a;
@@ -67,12 +69,13 @@
   display: flex;
   flex: 1;
   min-height: 0;
+  flex-direction: column;
   overflow-y: auto;
-  padding-bottom: 6.75rem;
+  padding-bottom: 0;
   box-sizing: border-box;
 }
 
-.annex-onboarding__content > .app { flex: 1; background: transparent; }
+.annex-onboarding__content > .app { flex: 1 0 auto; min-height: 100%; height: auto; overflow: visible; background: transparent; }
 
 /* The ceremony layout: monolith field on the left, the existing setup panel on the right. */
 @media (min-width: 1080px) {
@@ -139,14 +142,15 @@
 
 /* Step rail */
 .annex-step-rail {
-  position: absolute;
+  position: relative;
   z-index: 3;
-  left: 50%;
-  bottom: 3.4rem;
-  transform: translateX(-50%);
+  flex-shrink: 0;
+  align-self: center;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 0.35rem;
-  margin: 0;
+  margin: 0.65rem auto 0.5rem;
   padding: 0.45rem 0.6rem;
   list-style: none;
   border-radius: 999px;
@@ -204,12 +208,11 @@
 }
 
 .annex-ceremony-caption {
-  position: absolute;
+  position: relative;
   z-index: 3;
-  left: 50%;
-  bottom: 1.55rem;
-  transform: translateX(-50%);
-  margin: 0;
+  flex-shrink: 0;
+  align-self: center;
+  margin: 0 auto 0.9rem;
   font-size: 0.78rem;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -225,9 +228,9 @@
 }
 
 /* Leave room for the rail and caption under tall setup forms. */
-.annex-onboarding .product-legal-footer { margin-bottom: 5.2rem; }
+.annex-onboarding .product-legal-footer { margin-bottom: 0; padding: 0.5rem 1rem 0.65rem; }
 
-/* â”€â”€ Subtle treatment: session reconnect + empty states â”€â”€â”€â”€â”€ */
+/* Ã¢â€â‚¬Ã¢â€â‚¬ Subtle treatment: session reconnect + empty states Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 .annex-ambient {
   position: relative;
   isolation: isolate;
@@ -275,7 +278,7 @@
   letter-spacing: 0.02em;
 }
 
-/* â”€â”€ General polish â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+/* Ã¢â€â‚¬Ã¢â€â‚¬ General polish Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 :root {
   --annex-hairline: rgba(255, 255, 255, 0.07);
   --annex-accent-glow: rgba(230, 57, 70, 0.35);
