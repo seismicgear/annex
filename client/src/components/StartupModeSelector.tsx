@@ -1,5 +1,5 @@
 /**
- * Startup mode selector — shown on every deployment type (Tauri, web, Docker).
+ * Startup mode selector â€” shown on every deployment type (Tauri, web, Docker).
  *
  * Lets the user choose between:
  *   - Tauri: "Host a Server" (embedded Axum) or "Connect to a Server"
@@ -84,7 +84,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     readyCallback.current(degraded);
   }, []);
 
-  // ── Tauri host mode ──
+  // â”€â”€ Tauri host mode â”€â”€
   const applyHost = useCallback(
     async (skipSave: boolean) => {
       if (!inTauri || hostInFlight.current) return;
@@ -181,7 +181,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     [completeStartup, inTauri],
   );
 
-  // ── Connect to a remote server (shared by Tauri + web) ──
+  // â”€â”€ Connect to a remote server (shared by Tauri + web) â”€â”€
   const applyRemote = useCallback(
     async (url: string, skipSave: boolean) => {
       setError('');
@@ -264,7 +264,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
         await useIdentityStore.getState().selectIdentity(existing.identityId);
         completeStartup();
       } else {
-        // No existing identity for this server — route through remote
+        // No existing identity for this server â€” route through remote
         // registration so App.tsx Gate 3 creates a proper identity/server pair.
         const server = await useServersStore.getState().beginRemoteRegistration(normalized);
         if (!server) {
@@ -281,13 +281,13 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     [completeStartup, inTauri],
   );
 
-  // ── Use this server (web/Docker — current origin) ──
+  // â”€â”€ Use this server (web/Docker â€” current origin) â”€â”€
   const applyLocal = useCallback(
     async (skipSave: boolean) => {
       // Empty base URL = relative paths = current origin
       setApiBaseUrl('');
-      // Normally a no-op here — the client already points at the current
-      // origin — but stated rather than assumed, so the invariant "a change of
+      // Normally a no-op here â€” the client already points at the current
+      // origin â€” but stated rather than assumed, so the invariant "a change of
       // target is followed by a re-assertion" holds at every call site rather
       // than at the ones someone checked.
       await useIdentityStore.getState().reassertCredentials();
@@ -333,7 +333,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
               await applyRemote(selected.baseUrl, true);
               return;
             }
-            // Pre-fill the URL as a suggestion — let the user decide to connect.
+            // Pre-fill the URL as a suggestion â€” let the user decide to connect.
             // Auto-resuming a remote server that may be unreachable gives poor UX
             // (brief "Connecting..." flash then an error with no pre-filled URL).
             setRemoteUrl(prefs.startup_mode.server_url);
@@ -354,8 +354,8 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
             return;
           }
           // Auto-resume "use this server". The objection to auto-resuming a
-          // remote URL — a "Connecting..." flash followed by an error if the
-          // host is unreachable — does not apply here: `local` means the
+          // remote URL â€” a "Connecting..." flash followed by an error if the
+          // host is unreachable â€” does not apply here: `local` means the
           // current origin, which is by definition reachable because it just
           // served this page. Without this, a returning web user was asked to
           // re-pick a server they were already registered with on every single
@@ -415,7 +415,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     applyRemote(remoteUrl, false);
   };
 
-  // ── Render phases ──
+  // â”€â”€ Render phases â”€â”€
 
   if (phase === 'loading') {
     return (
@@ -487,7 +487,7 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
     // used to drop three things that one has: the label saying WHAT failed
     // (a bare exception string on an otherwise empty page tells a user
     // nothing), the primary-button styling every other action on this
-    // screen has, and an honest name for the button — `handleReset` clears
+    // screen has, and an honest name for the button â€” `handleReset` clears
     // the saved startup mode and returns to the chooser, which is not what
     // "Try Again" leads anyone to expect.
     return (
@@ -496,12 +496,28 @@ export function StartupModeSelector({ onReady, onJoinInvite }: Props) {
         <div className="error-message" role="alert">Startup failed: {error}</div>
         <p className="startup-description">
           The way you chose to run Annex could not start. Going back to the
-          chooser lets you pick a different one — connecting to an existing
+          chooser lets you pick a different one â€” connecting to an existing
           server does not depend on anything on this machine.
         </p>
-        <button className="primary-btn" onClick={handleReset}>
-          Back to setup options
-        </button>
+        <div className="startup-error-actions">
+          {inTauri && error.toLowerCase().includes('already has a founder') && (
+            <button
+              className="primary-btn"
+              onClick={() => {
+                setShowIdentityTools(true);
+                void handleReset();
+              }}
+            >
+              Restore founder identity
+            </button>
+          )}
+          <button
+            className={inTauri && error.toLowerCase().includes('already has a founder') ? 'secondary-btn' : 'primary-btn'}
+            onClick={handleReset}
+          >
+            Back to setup options
+          </button>
+        </div>
       </div>
     );
   }

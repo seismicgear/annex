@@ -593,3 +593,165 @@ pub fn install_test_authority(auth: &serde_json::Value) -> Result<Arc<DeviceAuth
     map.lock().map_err(|_| anyhow!("poisoned"))?.insert(server_identity, authority.clone());
     Ok(authority)
 }
+
+/// Provision or load a real on-disk PQ DeviceAuthority for a desktop-hosted
+/// local server when an external ANNEX_DEVICE_AUTHORITY_CONFIG was not
+/// provided. Uses the exact same TripleSigner root, DualSigner issuer, sealed
+/// capsule + independent OS-random unlock key, and AtomicFile floor/chain
+/// custody layout as operator-enrolled servers (no weakened gates).
+pub fn ensure_local_host_authority(
+    authority_root: &Path,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> Result<Arc<DeviceAuthority>> {
+    use annex_pq::custody::{create_owner_directory, create_owner_file, seal_secret};
+    use annex_pq::signatures::{DualSigner, TripleSigner};
+    use rand::RngCore;
+
+    let server_identity = format!(
+        "annex-server:{}",
+        hex::encode(Sha256::digest(signing_key.verifying_key().to_bytes()))
+    );
+    if std::env::var_os("ANNEX_DEVICE_AUTHORITY_CONFIG").is_some() {
+        let value = Arc::new(DeviceAuthority::from_environment(&server_identity)?);
+        let map = CURRENT.get_or_init(|| Mutex::new(BTreeMap::new()));
+        map.lock()
+            .map_err(|_| anyhow!("device authority cache poisoned"))?
+            .insert(server_identity, value.clone());
+        return Ok(value);
+    }
+
+    let cfg_dir = authority_root.join("cfg");
+    let floor_dir = authority_root.join("floor");
+    let cur_dir = authority_root.join("current");
+    let cap_dir = authority_root.join("capsule");
+    let unl_dir = authority_root.join("unlock");
+    let cfg_file = cfg_dir.join("authority.json");
+
+    if cfg_file.exists() {
+        if let Ok(existing) = DeviceAuthority::open(&cfg_file, &server_identity) {
+            let value = Arc::new(existing);
+            let map = CURRENT.get_or_init(|| Mutex::new(BTreeMap::new()));
+            map.lock()
+                .map_err(|_| anyhow!("device authority cache poisoned"))?
+                .insert(server_identity, value.clone());
+            return Ok(value);
+        }
+        // Existing local desktop authority expired or belonged to a reset key; re-provision cleanly.
+        let _ = std::fs::remove_dir_all(authority_root);
+    }
+
+    create_owner_directory(authority_root)?;
+    for d in [&cfg_dir, &floor_dir, &cur_dir, &cap_dir, &unl_dir] {
+        create_owner_directory(d)?;
+    }
+
+    let root = TripleSigner::generate()?;
+    let root_pub = root.public().to_bytes();
+    let root_public_hex = hex::encode(&root_pub);
+    let root_sha256 = root_fingerprint(&root_pub);
+
+    let issuer = DualSigner::generate()?;
+    let issuer_pub = issuer.public().to_bytes();
+    let issuer_public_hex = hex::encode(&issuer_pub);
+    let issuer_key_id = hex::encode(Sha256::digest(&issuer_pub));
+
+    let current_time = now()?;
+    let mut purposes: Vec<String> = PURPOSES.iter().map(|s| (*s).to_string()).collect();
+    purposes.sort();
+
+    let mut checkpoint = DeviceCheckpoint {
+        version: 2,
+        suite: SUITE.to_string(),
+        purpose: PURPOSE.to_string(),
+        server_identity: server_identity.clone(),
+        tenant: "desktop-host".to_string(),
+        audience: server_identity.clone(),
+        trust_epoch: 1,
+        previous_sha256: None,
+        not_before: current_time.saturating_sub(60),
+        expires_at: current_time + 30 * 86400,
+        operation: "issue".to_string(),
+        issuer_public_hex,
+        issuer_key_id,
+        authorized_purposes: purposes,
+        accepted_epochs: vec![1],
+        revoked_certificates: vec![],
+        next_root_public_hex: None,
+        signature_hex: String::new(),
+        next_root_signature_hex: None,
+    };
+    let input = checkpoint_input(&checkpoint);
+    checkpoint.signature_hex = hex::encode(root.sign(&input)?);
+    let head_digest = checkpoint_digest(&checkpoint);
+    let chain = DeviceAuthorityChain {
+        version: 2,
+        checkpoints: vec![checkpoint.clone()],
+    };
+
+    let floor_file = floor_dir.join("floor.json");
+    let floor_lock = floor_dir.join("floor.lock");
+    let current_file = cur_dir.join("current.json");
+    let current_lock = cur_dir.join("current.lock");
+    let signer_capsule = cap_dir.join("issuer.capsule");
+    let signer_unlock = unl_dir.join("issuer.unlock");
+
+    let floor = DeviceAuthorityFloor {
+        version: 2,
+        server_identity: server_identity.clone(),
+        root_sha256: root_sha256.clone(),
+        trust_epoch: 1,
+        checkpoint_sha256: head_digest.clone(),
+    };
+    AtomicFile::initialize(&floor_file, &floor_lock, MAX_AUTHORITY_BYTES)?
+        .publish(None, &serde_json::to_vec(&floor)?)?;
+    AtomicFile::initialize(&current_file, &current_lock, MAX_AUTHORITY_BYTES)?
+        .publish(None, &serde_json::to_vec(&chain)?)?;
+
+    let mut unlock_key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut unlock_key);
+    create_owner_file(&signer_unlock, &unlock_key)?;
+
+    let config = DeviceAuthorityConfiguration {
+        version: 2,
+        server_identity: server_identity.clone(),
+        root_public_hex,
+        root_sha256,
+        minimum_epoch: 1,
+        current_epoch: 1,
+        current_checkpoint_sha256: head_digest,
+        current_file,
+        current_lock,
+        floor_file,
+        floor_lock,
+        signer_capsule: signer_capsule.clone(),
+        signer_unlock,
+    };
+    let sealed = seal_secret(
+        &unlock_key,
+        &signer_context(&config, &checkpoint),
+        &issuer.to_secret_bytes(),
+    )?;
+    create_owner_file(&signer_capsule, &sealed)?;
+    create_owner_file(&cfg_file, &serde_json::to_vec(&config)?)?;
+
+    let value = Arc::new(DeviceAuthority::open(&cfg_file, &server_identity)?);
+    let map = CURRENT.get_or_init(|| Mutex::new(BTreeMap::new()));
+    map.lock()
+        .map_err(|_| anyhow!("device authority cache poisoned"))?
+        .insert(server_identity, value.clone());
+    Ok(value)
+}
+
+/// Convenience wrapper for desktop embedded-server startup: reads signing.key
+/// from data_dir and ensures data_dir/authority is provisioned and active.
+pub fn ensure_local_host_authority_for_data_dir(data_dir: &Path) -> Result<Arc<DeviceAuthority>> {
+    let key_file = data_dir.join("signing.key");
+    let hex_key = std::fs::read_to_string(&key_file)
+        .with_context(|| format!("failed to read server signing key at {}", key_file.display()))?;
+    let bytes = hex::decode(hex_key.trim()).context("invalid hex in signing.key")?;
+    let byte_array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| anyhow!("expected 32-byte signing key, got {}", v.len()))?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&byte_array);
+    ensure_local_host_authority(&data_dir.join("authority"), &signing_key)
+}

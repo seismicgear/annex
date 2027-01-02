@@ -12,7 +12,7 @@ use annex_server::{config, init_tracing, prepare_server, PreparedServer};
 use crate::app_state::{AppManagedState, ServerState};
 
 /// Start the embedded Axum server. Returns the server URL on success.
-/// Idempotent — returns existing URL if already running.
+/// Idempotent â€” returns existing URL if already running.
 #[tauri::command]
 pub(crate) async fn start_embedded_server(
     state: tauri::State<'_, AppManagedState>,
@@ -22,7 +22,7 @@ pub(crate) async fn start_embedded_server(
     //
     // "Running" has to mean "answering", not "we stored a URL once". The URL
     // is recorded below BEFORE the readiness poll, so a start that timed out
-    // left this state populated and every retry returned Ok immediately —
+    // left this state populated and every retry returned Ok immediately â€”
     // reporting success about a server that had never served a request. The
     // frontend then went on to fail every call with "Failed to fetch" and no
     // explanation, and the one honest error was the one the user had already
@@ -73,9 +73,9 @@ pub(crate) async fn start_embedded_server(
 
     // Apply the runtime WebRTC override (if `start_local_webrtc` ran first).
     // We deliberately do NOT plumb these via `std::env::set_var` because by
-    // the time we get here the Tauri runtime is multi-threaded — see
+    // the time we get here the Tauri runtime is multi-threaded â€” see
     // `app_state::WebRtcConfigOverride` for the full rationale. Reading
-    // from a `Mutex<Option<…>>` and assigning into the loaded `Config`
+    // from a `Mutex<Option<â€¦>>` and assigning into the loaded `Config`
     // struct is the equivalent operation, minus the UB.
     {
         let guard = state
@@ -110,6 +110,9 @@ pub(crate) async fn start_embedded_server(
     } = prepare_server(cfg)
         .await
         .map_err(|e| format!("server startup failed: {e}"))?;
+
+    annex_server::device_authority::ensure_local_host_authority_for_data_dir(&state.data_dir)
+        .map_err(|e| format!("device authority setup failed: {e}"))?;
 
     let addr = listener
         .local_addr()
@@ -172,7 +175,7 @@ pub(crate) async fn start_embedded_server(
         let _ = shutdown_result.send(Some(clean));
     });
 
-    // Budget: 150 attempts × 100ms = 15 seconds — generous for first-run
+    // Budget: 150 attempts Ã— 100ms = 15 seconds â€” generous for first-run
     // scenarios where database migrations and Merkle tree restoration can be
     // slow on modest hardware or cold disk caches.
     if !wait_for_health(&url, 150).await {
@@ -222,7 +225,7 @@ pub(crate) async fn stop_for_update(app: &tauri::AppHandle) -> Result<(), String
     Ok(())
 }
 
-/// Poll `{url}/health` until it answers, or `attempts` × 100ms elapse.
+/// Poll `{url}/health` until it answers, or `attempts` Ã— 100ms elapse.
 ///
 /// Without this the frontend can fire API requests before `axum::serve` has
 /// polled its first `accept()`, which surfaces as "Failed to fetch" on
