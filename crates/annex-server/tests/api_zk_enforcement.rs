@@ -604,7 +604,7 @@ async fn the_unauthenticated_bootstrap_routes_stay_open_under_enforcement() {
     let fixture = build(true).await;
     let health = with_conn_info(
         Request::builder()
-            .uri("/api/health")
+            .uri("/health")
             .method("GET")
             .body(Body::empty())
             .unwrap(),

@@ -1,3 +1,4 @@
+mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_federation::AttestationRequest;
 use annex_identity::MerkleTree;
@@ -76,6 +77,7 @@ async fn setup_app() -> axum::Router {
         metrics: Default::default(),
     };
 
+    common::ensure_test_authority(&state);
     app(state)
 }
 

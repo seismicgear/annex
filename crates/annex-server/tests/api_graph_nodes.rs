@@ -1,3 +1,4 @@
+#![allow(unused_imports)]
 mod common;
 use annex_db::{create_pool, DbRuntimeSettings};
 use annex_identity::{
@@ -39,7 +40,7 @@ async fn test_graph_node_creation_on_verification() {
         pool: pool.clone(),
         merkle_tree: Arc::new(Mutex::new(tree)),
         membership_vkey: Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor")),
-        membership_vkey_v2: None,
+        membership_vkey_v2: Some(Arc::new(annex_identity::zk::proof_descriptor(annex_identity::zk::Circuit::MembershipV2).expect("membership proof descriptor"))),
         channel_eligibility_vkey: None,
         link_pseudonyms_vkey: None,
         federation_attestation_vkey: None,
@@ -123,64 +124,47 @@ async fn test_graph_node_creation_on_verification() {
         .unwrap();
     let path_data: GetPathResponse = serde_json::from_slice(&body_bytes).unwrap();
 
-    // Real proof generation is required; absent artifacts cannot count as a pass.
-    let zk_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../zk");
-    let wasm_path = zk_dir.join("build/membership_js/membership.wasm");
-    let zkey_path = zk_dir.join("keys/membership_final.zkey");
-    let snarkjs_cmd = zk_dir.join("node_modules/snarkjs/build/cli.cjs");
-    for path in [&wasm_path, &zkey_path, &snarkjs_cmd] {
-        assert!(path.is_file(), "real proof prerequisite missing: {}; install the pinned ZK artifacts and npm dependencies", path.display());
-    }
-
-    let sk_bigint = num_bigint::BigInt::parse_bytes(sk.as_bytes(), 16).unwrap();
-    let input_json = serde_json::json!({
-        "sk": sk_bigint.to_string(),
-        "roleCode": role_code as u8,
-        "nodeId": node_id,
-        "leafIndex": path_data.leaf_index,
+    let topic = "annex:server:v1";
+    let mut ch_req = Request::builder()
+        .uri("/api/zk/challenge")
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "commitment": commitment_hex, "topic": topic }).to_string(),
+        ))
+        .unwrap();
+    ch_req.extensions_mut().insert(ConnectInfo(addr));
+    let ch_resp = app.clone().oneshot(ch_req).await.unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    let ch_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let challenge_hex = ch_json["challenge"].as_str().unwrap().to_string();
+    let topic_hash = annex_identity::zk::topic_hash_for_v2(topic).unwrap();
+    let witness = serde_json::json!({
+        "sk": format!("0x{sk}"),
+        "roleCode": (role_code as u8).to_string(),
+        "nodeId": node_id.to_string(),
+        "leafIndex": path_data.leaf_index.to_string(),
         "pathElements": path_data.path_elements.iter().map(|s| format!("0x{s}")).collect::<Vec<_>>(),
-        "pathIndexBits": path_data.path_indices
+        "pathIndexBits": path_data.path_indices.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+        "topicHash": topic_hash.to_string(),
+        "challenge": format!("0x{challenge_hex}"),
     });
-
-    let temp_dir = tempfile::tempdir().expect("create isolated proof directory");
-    let input_path = temp_dir.path().join("input.json");
-    let proof_path = temp_dir.path().join("proof.json");
-    let public_path = temp_dir.path().join("public.json");
-
-    fs::write(&input_path, input_json.to_string()).expect("failed to write input.json");
-    // .bin/snarkjs is a shell shim on Windows. The package entry point is portable.
-    let output = Command::new("node")
-        .arg(&snarkjs_cmd)
-        .arg("groth16")
-        .arg("fullprove")
-        .arg(&input_path)
-        .arg(&wasm_path)
-        .arg(&zkey_path)
-        .arg(&proof_path)
-        .arg(&public_path)
-        .current_dir(&zk_dir)
-        .output()
-        .expect("node must execute the real snarkjs proof generator");
-    assert!(
-        output.status.success(),
-        "real snarkjs proof generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let proof_str = fs::read_to_string(&proof_path).expect("failed to read proof.json");
-    let public_str = fs::read_to_string(&public_path).expect("failed to read public.json");
-    let proof: Value = serde_json::from_str(&proof_str).unwrap();
-    let public_signals: Vec<String> = serde_json::from_str(&public_str).unwrap();
-    let _ = fs::remove_file(input_path);
-    let _ = fs::remove_file(proof_path);
-    let _ = fs::remove_file(public_path);
+    let proved = annex_membership_proof::prove(annex_identity::zk::Circuit::MembershipV2, &witness)
+        .expect("real STARK MembershipV2 proof must succeed");
+    let proof = proved.proof;
+    let public_signals = proved.public_signals;
 
     // --- TEST IDEMPOTENCY / ROBUSTNESS ---
 
     // 1. Manually insert the graph node to simulate it already exists.
-    // We need to calculate pseudonym_id first.
-    let topic = "annex:server:v1";
-    let nullifier_hex = derive_nullifier_hex(&commitment_hex, topic).unwrap();
+    // Derive the v2 nullifier from the STARK public signals (signal index 3 is nullifier decimal).
+    let nullifier_bi = num_bigint::BigUint::parse_bytes(public_signals[3].as_bytes(), 10).unwrap();
+    let nullifier_hex = format!("{:064x}", nullifier_bi);
     let pseudonym_id = derive_pseudonym_id(topic, &nullifier_hex).unwrap();
 
     let conn = pool.get().unwrap();
@@ -199,6 +183,8 @@ async fn test_graph_node_creation_on_verification() {
         "root": path_data.root_hex,
         "commitment": commitment_hex,
         "topic": topic,
+        "protocolVersion": "v2",
+        "challengeHex": challenge_hex,
         "proof": proof,
         "publicSignals": public_signals
     });
